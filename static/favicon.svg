@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1d1b3f"/>
+      <stop offset="55%" stop-color="#0d0c1d"/>
+      <stop offset="100%" stop-color="#060510"/>
+    </linearGradient>
+    <linearGradient id="rim" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#6f85ff"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+    <linearGradient id="bull" x1="0" y1="1" x2="0" y2="0">
+      <stop offset="0%" stop-color="#18a34b"/>
+      <stop offset="100%" stop-color="#21c95e"/>
+    </linearGradient>
+    <linearGradient id="bolt" x1="0" y1="1" x2="1" y2="0">
+      <stop offset="0%" stop-color="#516af6"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
+    </linearGradient>
+  </defs>
+  <rect x="2" y="2" width="60" height="60" rx="15" fill="url(#bg)" stroke="url(#rim)" stroke-width="2.5"/>
+  <!-- Subtle radar arc -->
+  <path d="M13 44 A24 24 0 0 1 51 20" fill="none" stroke="rgba(111,133,255,0.22)" stroke-width="2" stroke-linecap="round"/>
+  <!-- Candle 1 (left pullback) -->
+  <line x1="21" y1="26" x2="21" y2="49" stroke="#ff622e" stroke-width="2.6" stroke-linecap="round"/>
+  <rect x="16.5" y="31" width="9" height="12" rx="2.2" fill="#ff622e"/>
+  <!-- Candle 2 (mid indigo base) -->
+  <line x1="33" y1="19" x2="33" y2="45" stroke="#6f85ff" stroke-width="2.6" stroke-linecap="round"/>
+  <rect x="28.5" y="24" width="9" height="15" rx="2.2" fill="url(#bolt)"/>
+  <!-- Candle 3 (right breakout bull) -->
+  <line x1="45" y1="12" x2="45" y2="39" stroke="#21c95e" stroke-width="2.6" stroke-linecap="round"/>
+  <rect x="40.5" y="16" width="9" height="17" rx="2.2" fill="url(#bull)"/>
+  <!-- Live radar pulse dot -->
+  <circle cx="48" cy="48" r="4.2" fill="#21c95e"/>
+  <circle cx="48" cy="48" r="7.2" fill="none" stroke="rgba(33,201,94,0.38)" stroke-width="1.6"/>
+</svg>

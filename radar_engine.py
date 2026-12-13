@@ -1,0 +1,2179 @@
+"""DNSBP Terminal V4.2 — Pure Mid-Cap Solana Swing Radar Engine:
+- 100% Mid-Cap Swing ($250K-$15M): Trending 6h/24h + Hot-Searches 1h/6h/24h + Smart Money/KOL + DexScreener Mid-Cap + CT Alpha
+- Zero-Junk DB + Anti-Duplicate Entry Siap <-> Paper <-> Riwayat Lifecycle
+- V4.2 Brain, Timing & Exit Intelligence: Support/Resistance Guards + Dynamic Support SL + Adaptive TP by MC + Soft BEP + Smart Time-Stop + 2-Tick Anti-Wick SL + Equal-Risk Sizing + Smart Watchlist Retention + Free 15m Reversal Detector + CT Alpha Pin Immunity
+- 2.5s Free Real-Time Jupiter v3 + 6s DexScreener + GeckoTerminal 15m/5m
+- Compact RAM-only SSE Delta Snapshot (~3 KB) & 429 Circuit Breaker
+"""
+
+from concurrent.futures import ThreadPoolExecutor
+import heapq
+import threading
+import time
+from collections import deque
+from typing import Any, Optional
+
+from alerts import format_scout_message, send_alerts
+from auditor import (
+    MODE_MIDCAP,
+    analyze_kline_15m,
+    analyze_kline_5m,
+    detect_velocity_spike,
+    evaluate_deep_audit,
+    evaluate_sniper_trigger,
+    ffloat,
+    fint,
+    max_mc_lp_for,
+    passes_volume_gate,
+    pct_val,
+    quick_screen_candidate,
+)
+from db import RadarDB
+from gmgn_client import GmgnClient, is_valid_sol_address
+from live_prices import LivePriceFeed, _get_json
+from narrative import evaluate_narrative, parse_ct_watchlist
+from solana_rpc import SolanaRpcPreChecker
+
+SKIP_BASE_TOKENS = {
+    "So11111111111111111111111111111111111111112",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+    "3NZ9JMVBmGAqocybic2c7LQCJScmgsAZ6vQqTDzcqmJh",
+    "cbLTC4T5NpzSUtQ7ekgEMZGaUPVJY1ko6BUikqa4gGf",
+    "ANTBTZQ1EUuTxUs3tfeampxdqTWPHmwyJmcWj4xoAyNe",
+}
+
+_HOT_INTERVALS = ("1h", "6h", "24h")
+
+
+class RadarEngine:
+    def __init__(self, db: RadarDB, client: GmgnClient):
+        self.db = db
+        self.client = client
+        self.price_feed = LivePriceFeed()
+        self.rpc_checker = SolanaRpcPreChecker()
+        self._io_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="v40-io")
+        self._web_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="v40-web")
+        self._stop_evt = threading.Event()
+        self._wake_evt = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._price_thread: Optional[threading.Thread] = None
+        self._state_lock = threading.Lock()
+        self._queue_lock = threading.Lock()
+        self._sniper_running = False
+        self._reversal_running = False
+        self._lp_drain_strikes: dict[int, tuple[int, int]] = {}
+        self._peak_cache: dict[str, float] = {}
+
+        # Live runtime state
+        self.running = False
+        self.paused = False
+        self.alert_seq = 0
+        self.state_rev = 1
+        self.last_alert: Optional[dict[str, Any]] = None
+        self.trending_midcap: list[dict[str, Any]] = []
+        self.logs: deque[dict[str, Any]] = deque(maxlen=100)
+        self.last_scan_ts: int = 0
+        self.scan_count: int = 0
+        self._focus_ca: str = ""
+        self._focus_ts: float = 0.0
+        self._radar_hb: float = 0.0
+        self._price_hb: float = 0.0
+
+        # Scheduling timestamps (monotonic — initialized to -1e9 so freshly booted OS/VPS runs immediately!)
+        self._last_midcap_tr_at = -1e9
+        self._midcap_tr_toggle = False
+        self._last_hot_at = -1e9
+        self._hot_idx = 0
+        self._last_sm_at = -1e9
+        self._last_kol_at = -1e9
+        self._last_dexs_disc_at = -1e9
+        self._last_sniper_at = -1e9
+        self._last_reversal_at = -1e9
+        self._last_lifecycle_at = -1e9
+        self._last_cleanup_at = -1e9
+        self._last_manual_scan_at = -1e9
+
+        # Priority Queue (max-heap via negative priority) + Confluence tracking under _queue_lock
+        self._audit_heap: list[tuple[float, int, str, str]] = []
+        self._heap_seq: int = 0
+        self._queued_prio: dict[str, float] = {}
+        self._candidate_sources: dict[str, set[str]] = {}
+        self._audited_ts: dict[str, float] = {}
+        self._watch_passive_until: dict[str, float] = {}
+        self._wakeup_hist: dict[str, tuple[float, int]] = {}
+        self._reversal_checked_at: dict[str, float] = {}
+        self._audit_cooldown_sec = 480.0
+        self._kline_cache: dict[str, tuple[float, float, dict[str, Any]]] = {}
+
+        # Protected by self._state_lock
+        self._manual_cache: dict[str, dict[str, Any]] = {}
+        self._supply_map: dict[str, float] = {}
+        self._session_filtered: int = 0
+        self._active_tracked: set[str] = set()
+
+    def _bump_state_rev(self) -> None:
+        with self._state_lock:
+            self.state_rev += 1
+
+    def clear_lp_drain_strike(self, trade_id: Optional[int]) -> None:
+        with self._state_lock:
+            if trade_id is None:
+                self._lp_drain_strikes.clear()
+            else:
+                self._lp_drain_strikes.pop(int(trade_id), None)
+
+    def clear_peak_cache(self, address: str) -> None:
+        with self._state_lock:
+            self._peak_cache.pop(address, None)
+
+    def _get_watchlist_prioritized(
+        self, settings: dict[str, Any], limit: int = 40, preloaded: Optional[list[dict[str, Any]]] = None
+    ) -> list[dict[str, Any]]:
+        """Keep CT Alpha pinned tokens prioritized ahead of LIMIT 40 so they never get evicted."""
+        all_w = preloaded if preloaded is not None else self.db.list_audits("WATCHLIST", limit=max(limit, 120))
+        ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
+        if not ct_set or len(all_w) <= limit:
+            return all_w[:limit]
+        pinned: list[dict[str, Any]] = []
+        rest: list[dict[str, Any]] = []
+        for a in all_w:
+            sym_c = str(a.get("symbol") or "").strip().lstrip("$").lower()
+            if (a["address"].lower() in ct_set) or (bool(sym_c) and sym_c in ct_set):
+                pinned.append(a)
+            else:
+                rest.append(a)
+        return (pinned + rest)[:limit]
+
+    def log(self, level: str, msg: str) -> None:
+        entry = {"ts": int(time.time()), "level": level, "msg": msg}
+        with self._state_lock:
+            self.logs.appendleft(entry)
+            self.state_rev += 1
+
+    def set_focus(self, address: str) -> None:
+        ca = (address or "").strip()
+        if not ca:
+            with self._state_lock:
+                self._focus_ca = ""
+                self._focus_ts = 0.0
+            return
+        if is_valid_sol_address(ca):
+            with self._state_lock:
+                self._focus_ca = ca
+                self._focus_ts = time.monotonic()
+
+    def _put_kline_cache(self, key: str, ttl: float, obj: dict[str, Any]) -> None:
+        now_m = time.monotonic()
+        with self._queue_lock:
+            if len(self._kline_cache) >= 150:
+                self._kline_cache = {k: v for k, v in self._kline_cache.items() if (now_m - v[0]) < v[1]}
+                if len(self._kline_cache) >= 150:
+                    for k in list(self._kline_cache.keys())[:40]:
+                        self._kline_cache.pop(k, None)
+            self._kline_cache[key] = (now_m, ttl, obj)
+
+    def _send_alert_async(self, settings: dict[str, Any], message: str) -> None:
+        if not ((settings.get("telegram_bot_token") and settings.get("telegram_chat_id")) or settings.get("discord_webhook_url")):
+            return
+        cfg = dict(settings)
+
+        def _worker() -> None:
+            try:
+                res = send_alerts(cfg, message)
+                for ch, r in res.items():
+                    self.log("info" if r["ok"] else "warn", f"Webhook {ch}: {r['info']}")
+            except Exception as exc:
+                self.log("warn", f"Webhook async err: {exc}")
+
+        threading.Thread(target=_worker, name="alert-dispatch", daemon=True).start()
+
+    def _mark_audited(self, addr: str, now_m: float) -> None:
+        with self._queue_lock:
+            if len(self._audited_ts) > 600:
+                cutoff = now_m - self._audit_cooldown_sec
+                self._audited_ts = {k: v for k, v in self._audited_ts.items() if v >= cutoff}
+            self._audited_ts[addr] = now_m
+
+    def _mark_watch_passive(self, addr: str, cooldown_sec: float = 1800.0) -> None:
+        now_m = time.monotonic()
+        with self._queue_lock:
+            if len(self._watch_passive_until) > 600:
+                self._watch_passive_until = {k: v for k, v in self._watch_passive_until.items() if v > now_m}
+            self._watch_passive_until[addr] = now_m + max(0.0, float(cooldown_sec))
+
+    def _apply_reject_cooldown(self, addr: str, reasons: list[str]) -> None:
+        """Extend _audited_ts cooldown after hard structural rejects or dead volume to save GMGN quota."""
+        joined = " | ".join(str(r or "") for r in reasons).lower()
+        target_cd = 0.0
+        if any(k in joined for k in (
+            "mass-deployer", "rug_ratio", "bundler", "top 10", "x hapus", "x ganti nama",
+            "bot ", "is_show_alert", "show_alert", "peringatan keamanan", "flag keamanan",
+            "honeypot", "mint", "freeze", "lp tidak terkunci", "lp tidak",
+            "dompet pribadi", "dev masih pegang", "tax tinggi", "pola dbc", "vault/lp", "transfer_in",
+        )):
+            target_cd = 3600.0
+        elif any(k in joined for k in ("volume 1j mati", "volume 1j terlalu mati", "lp terlalu tipis", "rasio mc/lp")):
+            target_cd = 1800.0
+        if target_cd > self._audit_cooldown_sec:
+            extra = target_cd - self._audit_cooldown_sec
+            self._mark_audited(addr, time.monotonic() + extra)
+
+    def start(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_evt.clear()
+        self.running = True
+        self._thread = threading.Thread(target=self._loop, name="radar-loop", daemon=True)
+        self._price_thread = threading.Thread(target=self._price_loop, name="live-price-loop", daemon=True)
+        self._thread.start()
+        self._price_thread.start()
+        cfg = self.db.get_settings()
+        self.log(
+            "info",
+            f"DNSBP Terminal V4.3 aktif (Pure Mid-Cap ${cfg['mc_min']:,.0f}-${cfg['mc_max']:,.0f}) — Post-TP1 BEP/Trailing + Dynamic Slippage + Equity Analytics.",
+        )
+
+    def stop(self) -> None:
+        self._stop_evt.set()
+        self._wake_evt.set()
+        self._io_pool.shutdown(wait=False)
+        self._web_pool.shutdown(wait=False)
+        self.running = False
+
+    def ensure_threads_alive(self) -> None:
+        """Self-healing 24/7 watchdog (thread-safe): restart background loops if either died unexpectedly."""
+        restarted: list[str] = []
+        with self._state_lock:
+            if not self.running or self._stop_evt.is_set():
+                return
+            if self._thread is not None and not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._loop, name="radar-loop", daemon=True)
+                self._thread.start()
+                restarted.append("radar-loop")
+            if self._price_thread is not None and not self._price_thread.is_alive():
+                self._price_thread = threading.Thread(target=self._price_loop, name="live-price-loop", daemon=True)
+                self._price_thread.start()
+                restarted.append("live-price-loop")
+        for name in restarted:
+            self.log("warn", f"Watchdog 24/7: {name} otomatis dimulai ulang.")
+
+    def trigger_scan_now(self) -> bool:
+        now_m = time.monotonic()
+        with self._state_lock:
+            if now_m - self._last_manual_scan_at < 15.0:
+                return False
+            self._last_manual_scan_at = now_m
+            self._last_midcap_tr_at = min(self._last_midcap_tr_at, now_m - 62.0)
+            self._last_hot_at = min(self._last_hot_at, now_m - 58.0)
+            self._last_dexs_disc_at = min(self._last_dexs_disc_at, now_m - 92.0)
+        self._wake_evt.set()
+        self.log("info", "Scan radar Mid-Cap V4.3 dipicu manual...")
+        return True
+
+    def toggle_pause(self) -> bool:
+        with self._state_lock:
+            self.paused = not self.paused
+            is_p = self.paused
+        self.log("warn" if is_p else "info", "Radar dijeda." if is_p else "Radar dilanjutkan.")
+        if not is_p:
+            self._wake_evt.set()
+        return is_p
+
+    # ---- Manual Audit (with Free DexScreener/GeckoTerminal Cooldown Fallback!), Re-Audit & Restore ----
+
+    def _build_narrative(self, info: dict[str, Any], settings: dict[str, Any]) -> dict[str, Any]:
+        link_obj = info.get("link") or {}
+        dev_obj = info.get("dev") or {}
+        fee_obj = (info.get("fee_distribution") or {}).get("platform_data") or {}
+        return evaluate_narrative(
+            address=str(info.get("address") or ""),
+            symbol=str(info.get("symbol") or ""),
+            name=str(info.get("name") or ""),
+            twitter_url=str(link_obj.get("twitter_username") or ""),
+            website_url=str(link_obj.get("website") or ""),
+            ct_watchlist_raw=str(settings.get("ct_alpha_watchlist") or ""),
+            allow_network=True,
+            dexscr_upd=bool(dev_obj.get("dexscr_update_link")),
+            fee_locked=bool(fee_obj.get("is_locked")),
+            cto_flag=bool(dev_obj.get("cto_flag")),
+        )
+
+    def _build_free_fallback_audit(self, addr: str, settings: dict[str, Any], reason: str) -> Optional[dict[str, Any]]:
+        """When GMGN is in 429 cooldown, build an instant live DexScreener + GeckoTerminal 15m preview (0 GMGN quota!)."""
+        ds = self.price_feed.fetch_dexs_quick(addr)
+        if not ds or ds.get("price", 0) <= 0:
+            return None
+        pool = ds.get("pair_address") or ""
+        ohlcv_15m = self.price_feed.fetch_ohlcv_15m(pool, limit=64) if pool else []
+        ohlcv_5m = self.price_feed.fetch_ohlcv_5m(pool, limit=24) if pool else []
+        narr = evaluate_narrative(
+            address=addr, symbol=ds["symbol"], name=ds["name"],
+            twitter_url=ds.get("twitter", ""), website_url=ds.get("website", ""),
+            ct_watchlist_raw=str(settings.get("ct_alpha_watchlist") or ""),
+            allow_network=True,
+        )
+        price = ds["price"]
+        mc = ds["mc"]
+        liq = ds["liquidity"]
+        supply = (mc / price) if (mc > 0 and price > 0) else 0.0
+        k15 = analyze_kline_15m(ohlcv_15m, price) if ohlcv_15m else None
+        k5 = analyze_kline_5m(ohlcv_5m, price) if ohlcv_5m else None
+        warn_msg = f"Preview Gratis (DexScreener/Gecko) — {reason}. Klik Re-Audit setelah cooldown selesai untuk forensik bundler & Top 15."
+        audit = {
+            "address": addr,
+            "symbol": ds["symbol"],
+            "name": ds["name"],
+            "logo": ds.get("logo", ""),
+            "supply": supply,
+            "verdict": "WATCHLIST",
+            "entry_stage": "NONE",
+            "mode": MODE_MIDCAP,
+            "score": 50,
+            "safety_score": 50,
+            "fuel_score": 50,
+            "price": price,
+            "signal_price": price,
+            "mc": round(mc, 2),
+            "signal_mc": round(mc, 2),
+            "liquidity": round(liq, 2),
+            "mc_lp_ratio": round(mc / liq, 2) if liq > 0 else 999.0,
+            "holders": 0,
+            "bundler_pct": 0.0,
+            "top10_pct": 0.0,
+            "bot_pct": 0.0,
+            "dev_hold_pct": 0.0,
+            "vol_5m": round(ds.get("vol_5m", 0), 2),
+            "vol_1h": round(ds.get("vol_1h", 0), 2),
+            "visiting_count": 0,
+            "smart_wallets": 0,
+            "kol_wallets": 0,
+            "transfer_in_cnt": 0,
+            "transfer_in_pct": 0.0,
+            "source_tag": "free_fallback",
+            "timing_status": "VOL_SEPI",
+            "hold_tag": "AUDIT LITE",
+            "peak_price": price,
+            "peak_mult": 1.0,
+            "updated_ts": int(time.time()),
+            "reasons": [warn_msg],
+            "detail": {
+                "gmgn_url": f"https://gmgn.ai/sol/token/{addr}",
+                "pool_address": pool,
+                "twitter": ds.get("twitter", ""),
+                "website": ds.get("website", ""),
+                "quote_symbol": "SOL",
+                "chg_5m": ds.get("chg_5m", 0),
+                "chg_1h": ds.get("chg_1h", 0),
+                "chg_6h": ds.get("chg_6h", 0),
+                "safety_score": 50,
+                "fuel_score": 50,
+                "hold_tag": "AUDIT LITE",
+                "trend_12h": (k15 or {}).get("trend_12h", "UNKNOWN"),
+                "narrative": narr,
+                "kline_5m": k5,
+                "kline_15m": k15,
+                "timing_note": warn_msg,
+                "red_flags": [],
+                "yellow_flags": [warn_msg],
+                "positives": [],
+                "holders_forensics": {"rows": [], "cex_holders": [], "cex_names": []},
+                "plan": {},
+            },
+        }
+        with self._state_lock:
+            self._manual_cache[addr] = audit
+            if len(self._manual_cache) > 20:
+                self._manual_cache.pop(next(iter(self._manual_cache)), None)
+            if supply > 0:
+                self._supply_map[addr] = supply
+        self.price_feed.fetch_batch([addr], force_dexs=True)
+        return audit
+
+    def manual_audit(self, address: str, source_tag: str = "manual_audit") -> dict[str, Any]:
+        addr = address.strip()
+        if not is_valid_sol_address(addr):
+            return {"ok": False, "error": "Format CA Solana tidak valid (harus Base58 32-44 karakter)."}
+        settings = self.db.get_settings()
+        is_reaudit = (source_tag == "re_audit")
+        self.set_focus(addr)
+        self.log("info", f"Bedah on-chain Mid-Cap CA {addr[:6]}…{addr[-4:]} (prioritas)")
+
+        info = self.client.token_info(addr, priority=True, force_fresh=is_reaudit)
+        if not info or not isinstance(info, dict) or not info.get("address"):
+            err_msg = self.client.last_error or "Token tidak ditemukan di GMGN Solana."
+            if (not is_reaudit) and (self.client.limiter.cooldown_remaining() > 0 or "cooldown" in err_msg.lower() or "rate" in err_msg.lower()):
+                fb = self._build_free_fallback_audit(addr, settings, err_msg)
+                if fb:
+                    self._bump_state_rev()
+                    return {"ok": True, "fallback": True, "audit": self._enrich_audit_live(fb, settings)}
+            return {"ok": False, "error": err_msg}
+
+        pool = info.get("biggest_pool_address") or (info.get("pool") or {}).get("pool_address") or ""
+        fut_narr = self._web_pool.submit(self._build_narrative, info, settings)
+        fut_ohlcv_15m = self._io_pool.submit(self.price_feed.fetch_ohlcv_15m, pool, 64) if pool else None
+        fut_dexs = self._io_pool.submit(self.price_feed.fetch_batch, [addr], True)
+
+        sec = self.client.token_security(addr, priority=True, force_fresh=is_reaudit)
+        holders = self.client.token_holders(addr, limit=15, priority=True, force_fresh=is_reaudit)
+
+        try:
+            narr = fut_narr.result(timeout=6.0)
+        except Exception:
+            narr = {}
+        try:
+            ohlcv_15m = fut_ohlcv_15m.result(timeout=6.0) if fut_ohlcv_15m else []
+        except Exception:
+            ohlcv_15m = []
+        try:
+            live_pre = (fut_dexs.result(timeout=6.0) or {}).get(addr) or {}
+        except Exception:
+            live_pre = {}
+
+        if not pool and live_pre.get("pair_address"):
+            pool = live_pre["pair_address"]
+            try:
+                ohlcv_15m = self.price_feed.fetch_ohlcv_15m(pool, limit=64)
+            except Exception:
+                pass
+
+        pair_created_ts = fint(live_pre.get("pair_created_ts"))
+        existing_db = self.db.get_audit(addr)
+
+        existing_is_full_watch = (
+            existing_db is not None
+            and existing_db.get("verdict") == "WATCHLIST"
+            and not bool((existing_db.get("detail") or {}).get("deferred_security"))
+        )
+        if existing_db is not None and (existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED") or existing_is_full_watch) and (sec is None or holders is None):
+            err_p = self.client.last_error or "Data keamanan/holder sementara gagal dimuat"
+            return {"ok": False, "error": f"Re-Audit dibatalkan agar data forensik lama tetap aman ({err_p})"}
+
+        audit = evaluate_deep_audit(
+            info=info,
+            sec=sec,
+            holders_data=holders,
+            settings=settings,
+            source_tag=source_tag,
+            manual_mode=(not is_reaudit),
+            kline_data=None,
+            kline_15m_data=ohlcv_15m if ohlcv_15m else None,
+            narrative=narr,
+            pair_created_ts=pair_created_ts,
+            live_vol_6h=ffloat(live_pre.get("vol_6h")),
+        )
+        mc = ffloat(audit.get("mc"))
+        sup_a = ffloat(audit.get("supply")) or (mc / ffloat(audit.get("price")) if ffloat(audit.get("price")) > 0 else 0.0)
+        if sup_a > 0:
+            with self._state_lock:
+                self._supply_map[addr] = sup_a
+
+        in_range = ffloat(settings["mc_min"]) <= mc <= ffloat(settings["mc_max"])
+
+        # Zero-Junk DB: NEVER store REJECTED tokens into SQLite! Keep transient inspection in _manual_cache.
+        audit["updated_ts"] = int(time.time())
+        if audit["verdict"] == "REJECTED":
+            if existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "WATCHLIST"):
+                why_r = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch saat audit ulang"
+                self.db.expire_audit(addr, f"Dicoret saat {'Re-Audit' if is_reaudit else 'Audit Manual'}: {why_r}")
+            audit["signal_price"] = audit["price"]
+            audit["signal_mc"] = audit["mc"]
+            audit["peak_price"] = audit["price"]
+            audit["peak_mult"] = 1.0
+            with self._state_lock:
+                self._manual_cache[addr] = audit
+                if len(self._manual_cache) > 20:
+                    self._manual_cache.pop(next(iter(self._manual_cache)), None)
+        elif existing_db is not None or in_range:
+            # Persist BOTH manual_audit AND re_audit (including Re-Audit on free_fallback previews!) when in_range or already in DB
+            preserve = existing_db is not None and existing_db.get("verdict") == "SCOUT_PASS"
+            is_new_m = self.db.upsert_audit(audit, preserve_signal_on_reaudit=preserve)
+            if is_new_m or existing_db is None or existing_db.get("verdict") != audit["verdict"]:
+                self.clear_peak_cache(addr)
+            with self._state_lock:
+                self._manual_cache.pop(addr, None)
+        else:
+            audit["signal_price"] = audit["price"]
+            audit["signal_mc"] = audit["mc"]
+            audit["peak_price"] = audit["price"]
+            audit["peak_mult"] = 1.0
+            with self._state_lock:
+                self._manual_cache[addr] = audit
+                if len(self._manual_cache) > 20:
+                    self._manual_cache.pop(next(iter(self._manual_cache)), None)
+
+        now_m = time.monotonic()
+        self._mark_audited(addr, now_m)
+        if audit["verdict"] == "REJECTED":
+            self._apply_reject_cooldown(addr, list(audit.get("reasons") or []))
+            with self._queue_lock:
+                self._watch_passive_until.pop(addr, None)
+        elif audit["verdict"] == "WATCHLIST" and (existing_db is not None or in_range):
+            self._mark_watch_passive(addr, 1800.0)
+        else:
+            with self._queue_lock:
+                self._watch_passive_until.pop(addr, None)
+        k15_m = (audit.get("detail") or {}).get("kline_15m") or {}
+        if fint(k15_m.get("candles")) >= 8 and ffloat(k15_m.get("support_12h")) > 0:
+            self._put_kline_cache(f"{addr}:15m", 45.0, k15_m)
+        self._bump_state_rev()
+        self.log(
+            "ok" if audit["verdict"] == "SCOUT_PASS" else "info",
+            f"Audit {audit['symbol']}: {audit['verdict']} (Aman {audit['safety_score']} / Bensin {audit['fuel_score']}, Skor {audit['score']})",
+        )
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        return {"ok": True, "in_range": in_range, "audit": self._enrich_audit_live(audit, settings, open_addrs)}
+
+    def force_trigger_sniper(self, address: str, open_paper: bool = True) -> dict[str, Any]:
+        addr = address.strip()
+        a = self.db.get_audit(addr)
+        if not a or a.get("verdict") != "SCOUT_PASS" or a.get("entry_stage") != "ARMED":
+            return {"ok": False, "error": "Token tidak berada dalam antrean Siap Bidik (ARMED)."}
+        settings = self.db.get_settings()
+        live = self.price_feed.get(addr) or {}
+        live_p = ffloat(live.get("price")) or ffloat(a.get("price"))
+        supply = ffloat(a.get("supply")) or (ffloat(a.get("mc")) / ffloat(a.get("price")) if ffloat(a.get("price")) > 0 else 0.0)
+        live_mc = (live_p * supply) if (live_p > 0 and supply > 0) else ffloat(live.get("mc") or a.get("mc"))
+        live_liq: Optional[float] = float(live["liquidity"]) if ("liquidity" in live) else None
+        if live_liq is None:
+            ds_q = self.price_feed.fetch_dexs_quick(addr)
+            if ds_q and ("liquidity" in ds_q):
+                live_liq = float(ds_q["liquidity"])
+        if live_liq is not None and live_liq <= 0.0:
+            return {"ok": False, "error": "LP token terdeteksi $0 (indikasi rug pull) — promosi dibatalkan."}
+        k15_use = None
+        with self._queue_lock:
+            c15 = self._kline_cache.get(f"{addr}:15m")
+            if c15 and (time.monotonic() - c15[0]) < 180.0 and fint((c15[2] or {}).get("candles")) >= 8 and ffloat((c15[2] or {}).get("support_12h")) > 0:
+                k15_use = c15[2]
+        if k15_use is None:
+            k15_use = (a.get("detail") or {}).get("kline_15m")
+        promoted = self.db.promote_armed_to_triggered(
+            addr, live_p, live_mc, "Entry dipicu manual dari antrean Siap Bidik", settings=settings, kline_15m=k15_use
+        )
+        if not promoted:
+            return {"ok": False, "error": "Gagal mempromosikan sinyal."}
+        with self._state_lock:
+            self._manual_cache.pop(addr, None)
+        self.clear_peak_cache(addr)
+        pt = None
+        paper_err = ""
+        if open_paper and settings.get("auto_paper_trade", True):
+            pt = self.db.open_paper_trade(promoted, settings, live_price=live_p, live_mc=live_mc, live_liq=live_liq, is_auto=False)
+            if not pt:
+                paper_err = self.db.last_paper_error
+                if paper_err:
+                    self.log("info", f"Force-Trigger Paper {promoted['symbol']} dilewati: {paper_err}")
+        self._bump_state_rev()
+        dest = "Paper Trade" if pt else "Entry Siap"
+        self.log("ok", f"Force-Trigger: {promoted['symbol']} -> {dest} @ MC ${live_mc:,.0f}")
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        latest = self.db.get_audit(addr) or promoted
+        return {"ok": True, "audit": self._enrich_audit_live(latest, settings, open_addrs), "paper_trade": pt, "paper_error": paper_err}
+
+    def restore_token(self, address: str) -> dict[str, Any]:
+        addr_c = address.strip()
+        res = self.db.restore_audit(addr_c)
+        if not res:
+            return {"ok": False, "error": "Token tidak ditemukan di Riwayat."}
+        with self._state_lock:
+            self._manual_cache.pop(addr_c, None)
+        with self._queue_lock:
+            self._watch_passive_until.pop(addr_c, None)
+            self._audited_ts.pop(addr_c, None)
+            self._wakeup_hist.pop(addr_c, None)
+            self._wakeup_hist.pop(f"spk:{addr_c}", None)
+            self._wakeup_hist.pop(f"rev:{addr_c}", None)
+            self._reversal_checked_at.pop(addr_c, None)
+        self.clear_peak_cache(addr_c)
+        self._bump_state_rev()
+        self.log("info", f"Token {res['symbol']} dipulihkan ke Watchlist.")
+        return {"ok": True, "audit": res}
+
+    def get_any_audit(self, address: str) -> Optional[dict[str, Any]]:
+        a = self.db.get_audit(address)
+        with self._state_lock:
+            m = self._manual_cache.get(address)
+            m_copy = dict(m) if m else None
+        if m_copy and m_copy.get("verdict") == "REJECTED":
+            if (not a) or int(m_copy.get("updated_ts") or 0) >= int(a.get("updated_ts") or 0):
+                return m_copy
+        if a:
+            return a
+        return m_copy
+
+    def get_kline_chart(self, address: str, tf: str = "15m") -> dict[str, Any]:
+        addr = address.strip()
+        if not is_valid_sol_address(addr):
+            return {"ok": False, "error": "Invalid Solana CA"}
+        tf_norm = "5m" if str(tf or "").strip().lower() == "5m" else "15m"
+        cache_key = f"{addr}:{tf_norm}"
+        now_m = time.monotonic()
+        with self._queue_lock:
+            cached = self._kline_cache.get(cache_key)
+        audit = self.get_any_audit(addr)
+        live = self.price_feed.get(addr)
+        cur_p = ffloat((live or {}).get("price")) or ffloat((audit or {}).get("price"))
+        pool = (live or {}).get("pair_address") or ((audit or {}).get("detail") or {}).get("pool_address") or ""
+
+        kline_obj = None
+        if cached and (now_m - cached[0]) < cached[1]:
+            kline_obj = cached[2]
+        else:
+            if not pool:
+                ds_live = self.price_feed.fetch_batch([addr], force_dexs=True).get(addr) or {}
+                pool = ds_live.get("pair_address") or ""
+                if not cur_p:
+                    cur_p = ffloat(ds_live.get("price"))
+
+            if tf_norm == "15m":
+                ohlcv = self.price_feed.fetch_ohlcv_15m(pool, limit=64) if pool else []
+                kline_obj = analyze_kline_15m(ohlcv, cur_p) if ohlcv else {"candles": 0, "points": [], "summary": ""}
+                ttl = 45.0 if ohlcv else 55.0
+            else:
+                ohlcv = self.price_feed.fetch_ohlcv_5m(pool, limit=36) if pool else []
+                kline_obj = analyze_kline_5m(ohlcv, cur_p) if ohlcv else {"candles": 0, "points": [], "summary": ""}
+                ttl = 32.0 if ohlcv else 50.0
+
+            self._put_kline_cache(cache_key, ttl, kline_obj)
+
+        pts = list((kline_obj or {}).get("points") or [])
+        ohlcv = [list(row) for row in ((kline_obj or {}).get("ohlcv") or [])]
+        live_pts = self.price_feed.get_history(addr)
+        if live_pts:
+            last_k_ts = pts[-1][0] if pts else 0
+            for ts, p in live_pts:
+                if ts > last_k_ts and p > 0:
+                    pts.append([ts, p])
+        elif cur_p > 0 and pts:
+            pts.append([int(time.time()), cur_p])
+
+        if ohlcv and cur_p > 0:
+            last_c = list(ohlcv[-1])
+            step_sec = 300 if tf_norm == "5m" else 900
+            now_ts = int(time.time())
+            if (now_ts - int(last_c[0])) < step_sec * 2:
+                last_c[2] = max(float(last_c[2]), cur_p)
+                last_c[3] = min(float(last_c[3]), cur_p) if float(last_c[3]) > 0 else cur_p
+                last_c[4] = cur_p
+                ohlcv[-1] = last_c
+            else:
+                prev_cl = float(last_c[4])
+                ohlcv.append([now_ts, prev_cl, max(prev_cl, cur_p), min(prev_cl, cur_p), cur_p, 0.0])
+
+        k15 = kline_obj if tf_norm == "15m" else (((audit or {}).get("detail") or {}).get("kline_15m") or {})
+        if not k15 or not k15.get("support_12h"):
+            with self._queue_lock:
+                c15 = self._kline_cache.get(f"{addr}:15m")
+                if c15:
+                    k15 = c15[2]
+
+        return {
+            "ok": True,
+            "address": addr,
+            "tf": tf_norm,
+            "points": pts[-96:],
+            "ohlcv": ohlcv[-72:],
+            "summary": (kline_obj or {}).get("summary", ""),
+            "live_price": cur_p,
+            "support_12h": ffloat((k15 or {}).get("support_12h")),
+            "resistance_12h": ffloat((k15 or {}).get("resistance_12h")),
+            "trend_12h": str((k15 or {}).get("trend_12h") or ""),
+            "change_12h_pct": ffloat((k15 or {}).get("change_12h_pct")),
+            "dist_support_pct": ffloat((k15 or {}).get("dist_support_pct")),
+            "dist_resistance_pct": ffloat((k15 or {}).get("dist_resistance_pct")),
+        }
+
+    def archive_token(self, address: str) -> None:
+        self.db.set_archived(address.strip(), True)
+        self._bump_state_rev()
+        self.log("info", f"Token {address[:6]}… dipindahkan ke Riwayat.")
+
+    # ---- Dedicated 2.5s Free Real-Time Price + 18s Rebound Watcher + 30s Auto-Lifecycle Loop ----
+
+    def _price_loop(self) -> None:
+        while not self._stop_evt.is_set():
+            self._price_hb = time.monotonic()
+            t0 = time.monotonic()
+            try:
+                self._price_tick()
+            except Exception as exc:
+                self.log("warn", f"Live price tick warn: {exc}")
+            elapsed = time.monotonic() - t0
+            self._stop_evt.wait(timeout=max(0.8, 2.5 - elapsed))
+
+    def _price_tick(self) -> None:
+        settings = self.db.get_settings()
+        armed = self.db.list_audits("SCOUT_PASS", limit=25, entry_stage="ARMED")
+        triggered = self.db.list_audits("SCOUT_PASS", limit=30, entry_stage="ENTRY_TRIGGERED")
+        watch_all = self.db.list_audits("WATCHLIST", limit=120)
+        watch = self._get_watchlist_prioritized(settings, limit=40, preloaded=watch_all)
+        opens = self.db.get_open_paper_trades()
+
+        addr_supply: dict[str, float] = {}
+        addrs: list[str] = []
+
+        with self._state_lock:
+            focus_ca = self._focus_ca if (self._focus_ca and (time.monotonic() - self._focus_ts) < 300.0) else ""
+            active_tr = list(self.trending_midcap)
+            manuals = list(self._manual_cache.values())
+
+        if focus_ca:
+            addrs.append(focus_ca)
+            fa = self.get_any_audit(focus_ca)
+            if fa:
+                sup = ffloat(fa.get("supply")) or (ffloat(fa.get("mc")) / ffloat(fa.get("price")) if ffloat(fa.get("price")) > 0 else 0.0)
+                if sup > 0:
+                    addr_supply[focus_ca] = sup
+
+        for t in opens:
+            addrs.append(t["address"])
+            if t["entry_price"] > 0 and t["entry_mc"] > 0:
+                addr_supply[t["address"]] = t["entry_mc"] / t["entry_price"]
+        for a in armed + triggered + watch + manuals:
+            addrs.append(a["address"])
+            if a.get("supply", 0) > 0:
+                addr_supply[a["address"]] = a["supply"]
+            elif a.get("price", 0) > 0 and a.get("mc", 0) > 0:
+                addr_supply[a["address"]] = a["mc"] / a["price"]
+
+        for tr in active_tr[:10]:
+            ta = tr.get("address")
+            if ta:
+                addrs.append(ta)
+                if tr.get("price", 0) > 0 and tr.get("mc", 0) > 0:
+                    addr_supply.setdefault(ta, tr["mc"] / tr["price"])
+
+        with self._state_lock:
+            self._supply_map.update(addr_supply)
+            self._active_tracked = set(addrs)
+
+        if not addrs:
+            return
+
+        updates = self.price_feed.fetch_batch(addrs)
+        if not updates:
+            return
+
+        for a in armed + triggered + watch:
+            addr_a = a["address"]
+            u = updates.get(addr_a)
+            if u and u.get("price", 0) > 0:
+                lp_a = float(u["price"])
+                prev_pk = max(float(a.get("peak_price") or 0.0), self._peak_cache.get(addr_a, 0.0))
+                if lp_a > prev_pk:
+                    self._peak_cache[addr_a] = lp_a
+                    self.db.update_peak_mult(addr_a, lp_a)
+
+        lp_drain_pct = max(10.0, ffloat(settings.get("lp_drain_exit_pct", 40.0))) / 100.0
+        for t in opens:
+            u = updates.get(t["address"])
+            if not u or u.get("price", 0) <= 0:
+                continue
+            price = float(u["price"])
+            sup = addr_supply.get(t["address"], 0.0)
+            mc = (price * sup) if sup > 0 else (ffloat(u.get("mc")) or t["current_mc"])
+            raw_liq: Optional[float] = float(u["liquidity"]) if ("liquidity" in u) else None
+            # Require 2 distinct fresh DexScreener low-LP fetches (ignore Jupiter-only stale liquidity echoes; $0 rug exits immediately!)
+            eff_liq = raw_liq
+            tid = int(t["id"])
+            entry_liq = float(t.get("entry_liq") or 0.0)
+            dexs_ts = fint(u.get("dexs_ts"))
+            if raw_liq is not None and entry_liq > 0:
+                if raw_liq <= 0.0:
+                    eff_liq = 0.0
+                elif raw_liq <= entry_liq * (1.0 - lp_drain_pct):
+                    with self._state_lock:
+                        prev_s, prev_dts = self._lp_drain_strikes.get(tid, (0, 0))
+                        if dexs_ts == 0 or dexs_ts > prev_dts:
+                            strikes = prev_s + 1
+                            self._lp_drain_strikes[tid] = (strikes, dexs_ts)
+                        else:
+                            strikes = prev_s
+                    if strikes < 2:
+                        eff_liq = None  # Confirm on next fresh DexScreener fetch before emergency exit
+                else:
+                    self.clear_lp_drain_strike(tid)
+            live_vol_1h: Optional[float] = float(u["vol_1h"]) if ("vol_1h" in u) else None
+            upd = self.db.update_paper_trade_price(
+                tid, price, mc, live_liq=eff_liq, live_vol_1h=live_vol_1h, settings=settings, sl_min_confirm_sec=6.0
+            )
+            if upd and upd.get("status") != "OPEN":
+                self.clear_lp_drain_strike(tid)
+            if upd and upd.get("events"):
+                self._bump_state_rev()
+                for ev in upd["events"]:
+                    ev_l = ev.lower()
+                    is_neg_ev = any(k in ev_l for k in ("gap-down", "cut loss", "emergency exit", "time-stop"))
+                    lvl = "warn" if is_neg_ev else ("ok" if any(k in ev_l for k in ("tp", "trailing", "bep")) else "warn")
+                    self.log(lvl, f"Paper {t['symbol']}: {ev}")
+                    self._send_alert_async(
+                        settings,
+                        f"📈 PAPER MID-CAP {t['symbol']}\n{ev}\nMC Live: ${mc:,.0f} | Peak: {upd['peak_mult']:.2f}x\nhttps://gmgn.ai/sol/token/{t['address']}",
+                    )
+
+        now_m = time.monotonic()
+        # Non-blocking Stage-2 Rebound Watcher (runs on background thread so 2.5s prices & Paper SL/TP NEVER stall!)
+        if armed and (now_m - self._last_sniper_at >= 22.0):
+            with self._state_lock:
+                can_run_sniper = not self._sniper_running
+                if can_run_sniper:
+                    self._sniper_running = True
+                    self._last_sniper_at = now_m
+            if can_run_sniper:
+                threading.Thread(
+                    target=self._run_sniper_async,
+                    args=(list(armed), dict(addr_supply), dict(settings)),
+                    name="sniper-watcher",
+                    daemon=True,
+                ).start()
+
+        if now_m - self._last_lifecycle_at >= 30.0:
+            self._last_lifecycle_at = now_m
+            self._lifecycle_tick(watch_all, triggered, opens, addr_supply, settings, armed_list=armed)
+
+        # V4.2 Non-blocking Free 15m Reversal Detector for DOWNTREND Watchlist tokens (0 GMGN quota, every 10m!)
+        if watch and (now_m - self._last_reversal_at >= 600.0):
+            dt_watch = [
+                a for a in watch
+                if str(a.get("hold_tag") or (a.get("detail") or {}).get("hold_tag") or "").upper() == "DOWNTREND"
+            ]
+            if dt_watch:
+                with self._state_lock:
+                    can_run_rev = not self._reversal_running
+                    if can_run_rev:
+                        self._reversal_running = True
+                        self._last_reversal_at = now_m
+                if can_run_rev:
+                    open_set = {t["address"] for t in opens}
+                    threading.Thread(
+                        target=self._run_reversal_scan_async,
+                        args=(list(dt_watch), dict(settings), open_set),
+                        name="reversal-15m",
+                        daemon=True,
+                    ).start()
+
+        if now_m - self._last_cleanup_at >= 1800.0:
+            self._last_cleanup_at = now_m
+            cleaned = self.db.cleanup_old_records()
+            keep_set = set(addrs)
+            pruned_ram = self.price_feed.prune_stale(keep_addresses=keep_set, max_age_sec=21600)
+            with self._state_lock:
+                if len(self._supply_map) > 400:
+                    self._supply_map = {k: v for k, v in self._supply_map.items() if k in keep_set}
+                if len(self._peak_cache) > 400:
+                    self._peak_cache = {k: v for k, v in self._peak_cache.items() if k in keep_set}
+            with self._queue_lock:
+                self._wakeup_hist = {k: v for k, v in self._wakeup_hist.items() if (now_m - v[0]) < 7200.0}
+                self._reversal_checked_at = {k: v for k, v in self._reversal_checked_at.items() if (now_m - v) < 7200.0}
+                self._kline_cache = {k: v for k, v in self._kline_cache.items() if (now_m - v[0]) < v[1]}
+            if cleaned["deleted_rejected"] or cleaned["deleted_expired"] or pruned_ram:
+                self.log("info", f"Auto-Cleanup 24/7: hapus {cleaned['deleted_expired']} Riwayat tua, {pruned_ram} cache RAM.")
+
+    def _run_sniper_async(self, armed_list: list[dict[str, Any]], addr_supply: dict[str, float], settings: dict[str, Any]) -> None:
+        try:
+            self._sniper_tick(armed_list, addr_supply, settings)
+        except Exception as exc:
+            self.log("warn", f"Sniper watcher warn: {exc}")
+        finally:
+            with self._state_lock:
+                self._sniper_running = False
+
+    def _run_reversal_scan_async(
+        self, dt_watch: list[dict[str, Any]], settings: dict[str, Any], open_addrs: set[str]
+    ) -> None:
+        try:
+            self._reversal_scan_tick(dt_watch, settings, open_addrs)
+        except Exception as exc:
+            self.log("warn", f"Reversal 15m scanner warn: {exc}")
+        finally:
+            with self._state_lock:
+                self._reversal_running = False
+
+    def _reversal_scan_tick(
+        self, dt_watch: list[dict[str, Any]], settings: dict[str, Any], open_addrs: set[str]
+    ) -> None:
+        """V4.2 Free 15m Reversal Detector (0 GMGN quota): oldest-first + pre-gated so zero starvation & zero GMGN waste!"""
+        min_vol_1h = ffloat(settings.get("min_vol_1h", 25000))
+        min_vol_5m = ffloat(settings.get("min_vol_5m", 2000))
+        adapt_vol_1h = ffloat(settings.get("adaptive_min_vol_1h", 15000))
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
+        recent_closed_sec = int(rev_hours * 3600)
+        min_v5_req = min(min_vol_5m, max(750.0, min_vol_5m * 0.50)) if min_vol_5m > 0 else 0.0
+        ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
+        now_m = time.monotonic()
+        checked = 0
+        # Rotate fairly (least-recently-checked first, oldest tie-breaker) so DOWNTREND #7..#40 are NEVER starved!
+        with self._queue_lock:
+            chk_snap = dict(self._reversal_checked_at)
+        ordered_dt = sorted(
+            dt_watch,
+            key=lambda x: (chk_snap.get(x["address"], -1e9), int(x.get("updated_ts") or 0)),
+        )
+        for a in ordered_dt:
+            if self._stop_evt.is_set() or checked >= 6:
+                break
+            addr = a["address"]
+            if (now_m - chk_snap.get(addr, -1e9)) < 1800.0:
+                continue
+            if addr in open_addrs or fint(a.get("holders")) < 800:
+                continue
+            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+                continue
+            live = self.price_feed.get(addr) or {}
+            live_p_rev = ffloat(live.get("price"))
+            sup_rev = ffloat(a.get("supply")) or (ffloat(a.get("mc")) / ffloat(a.get("price")) if ffloat(a.get("price")) > 0 else 0.0)
+            live_mc_rev = (live_p_rev * sup_rev) if (live_p_rev > 0 and sup_rev > 0) else ffloat(live.get("mc") or a.get("mc"))
+            if live_mc_rev > 0 and not (mc_min <= live_mc_rev <= mc_max):
+                continue
+            live_v1h = ffloat(live.get("vol_1h")) if ("vol_1h" in live) else ffloat(a.get("vol_1h"))
+            live_v5 = ffloat(live.get("vol_5m")) if ("vol_5m" in live) else ffloat(a.get("vol_5m"))
+            live_v6h = ffloat(live.get("vol_6h")) if ("vol_6h" in live) else ffloat((a.get("detail") or {}).get("vol_6h"))
+            live_liq = ffloat(live.get("liquidity")) if ("liquidity" in live) else ffloat(a.get("liquidity"))
+            live_c6 = ffloat(live.get("chg_6h")) if ("chg_6h" in live) else ffloat((a.get("detail") or {}).get("chg_6h"))
+            live_c1 = ffloat(live.get("chg_1h")) if ("chg_1h" in live) else ffloat((a.get("detail") or {}).get("chg_1h"))
+            # Skip if 6h/1h is still in deep crash (auditor would immediately re-tag DOWNTREND even if 15m is SIDEWAYS!)
+            if live_c6 <= -20.0 and live_c1 <= -4.0:
+                continue
+            # Must plausibly clear passes_volume_gate & fuel gate before spending Gecko/GMGN calls
+            can_clear_v1h = (
+                live_v1h >= min_vol_1h * 0.85
+                or (adapt_vol_1h > 0 and live_v1h >= adapt_vol_1h * 0.85 and (live_liq >= 150_000.0 or live_v6h >= 120_000.0))
+            )
+            if not can_clear_v1h or (min_v5_req > 0 and live_v5 < min_v5_req):
+                continue
+            sym_c = str(a.get("symbol") or "").strip().lstrip("$").lower()
+            is_ct = bool(ct_set and ((addr.lower() in ct_set) or (bool(sym_c) and sym_c in ct_set)))
+            has_fuel_plausible = (
+                fint(a.get("smart_wallets")) >= 15
+                or fint(a.get("kol_wallets")) >= 2
+                or fint(a.get("visiting_count")) >= 40
+                or is_ct
+                or bool((a.get("detail") or {}).get("cex_names"))
+            )
+            if not has_fuel_plausible:
+                continue
+            # Pre-check wakeup history & audit cooldown BEFORE calling GeckoTerminal or incrementing checked!
+            rev_key = f"rev:{addr}"
+            with self._queue_lock:
+                if (now_m - self._audited_ts.get(addr, -1e9)) < 90.0:
+                    continue
+                last_r, r_att = self._wakeup_hist.get(rev_key, (-1e9, 0))
+                if (now_m - last_r) >= 7200.0:
+                    r_att = 0
+                if not ((r_att < 2) and ((now_m - last_r) >= 600.0)):
+                    continue
+            pool = live.get("pair_address") or (a.get("detail") or {}).get("pool_address") or ""
+            live_p = ffloat(live.get("price")) or ffloat(a.get("price"))
+            if not pool or live_p <= 0:
+                continue
+            checked += 1
+            with self._queue_lock:
+                self._reversal_checked_at[addr] = now_m
+            ohlcv15 = self.price_feed.fetch_ohlcv_15m(pool, limit=64)
+            if not ohlcv15:
+                continue
+            k15 = analyze_kline_15m(ohlcv15, live_p)
+            if fint(k15.get("candles")) < 12 or ffloat(k15.get("support_12h")) <= 0:
+                continue
+            new_trend = str(k15.get("trend_12h") or "UNKNOWN")
+            if new_trend not in ("UPTREND", "SIDEWAYS"):
+                continue
+            buys_5m = fint(live.get("buys_5m"))
+            sells_5m = fint(live.get("sells_5m"))
+            chg_5m = ffloat(live.get("chg_5m"))
+            if (buys_5m + sells_5m) >= 4 and buys_5m < sells_5m and chg_5m < 0.5:
+                continue
+            self._put_kline_cache(f"{addr}:15m", 45.0, k15)
+            if self._enqueue_candidate(addr, "watchlist:reversal_15m", None, settings, base_prio=62.0, open_addrs=open_addrs):
+                with self._queue_lock:
+                    self._wakeup_hist[rev_key] = (now_m, r_att + 1)
+                sym = a.get("symbol", "?")
+                self.log("ok", f"🔄 REVERSAL 15M {sym}: Tren 12j berbalik DOWNTREND -> {new_trend} ({k15.get('change_12h_pct', 0):+.1f}%) -> prioritas Re-Audit!")
+
+    def _lifecycle_tick(
+        self,
+        watch_list: list[dict[str, Any]],
+        triggered_list: list[dict[str, Any]],
+        open_trades: list[dict[str, Any]],
+        addr_supply: dict[str, float],
+        settings: dict[str, Any],
+        armed_list: Optional[list[dict[str, Any]]] = None,
+    ) -> None:
+        now = int(time.time())
+        open_addrs = {t["address"] for t in open_trades}
+        watch_exp_sec = ffloat(settings.get("watchlist_expire_mins", 45.0)) * 60.0
+        entry_exp_sec = ffloat(settings.get("entry_expire_hours", 4.0)) * 3600.0
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        min_vol_5m = ffloat(settings.get("min_vol_5m", 2000))
+        min_vol_1h = ffloat(settings.get("min_vol_1h", 25000))
+        adapt_vol_1h = ffloat(settings.get("adaptive_min_vol_1h", 15000))
+        min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
+        sl_pct = ffloat(settings.get("sl_pct", 20.0))
+
+        now_m = time.monotonic()
+        ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
+        rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
+        recent_closed_sec = int(rev_hours * 3600)
+        keep_v1h_floor = max(min_watch_vol, (max(12_000.0, adapt_vol_1h * 0.80) if adapt_vol_1h > 0 else min_vol_1h * 0.80))
+        fast_spike_tags = ("", "VOL SEPI", "AUDIT LITE", "ARUS JUAL", "PANTAU", "PISAU JATUH")
+        for a in watch_list:
+            addr = a["address"]
+            if addr in open_addrs:
+                continue
+            sym = a.get("symbol", "?")
+            sym_clean = str(sym or "").strip().lstrip("$").lower()
+            is_ct_pinned = bool(ct_set and ((addr.lower() in ct_set) or (bool(sym_clean) and sym_clean in ct_set)))
+            live = self.price_feed.get(addr) or {}
+            age_sec = now - int(a.get("updated_ts") or now)
+
+            live_p = ffloat(live.get("price"))
+            sup = addr_supply.get(addr, 0.0)
+            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else ffloat(live.get("mc") or a.get("mc"))
+            live_liq = ffloat(live.get("liquidity")) if ("liquidity" in live) else ffloat(a.get("liquidity"))
+            live_v5 = ffloat(live.get("vol_5m")) if ("vol_5m" in live) else ffloat(a.get("vol_5m"))
+            live_v1h = ffloat(live.get("vol_1h")) if ("vol_1h" in live) else ffloat(a.get("vol_1h"))
+            live_v6h = ffloat(live.get("vol_6h")) if ("vol_6h" in live) else ffloat((a.get("detail") or {}).get("vol_6h"))
+            live_c5 = ffloat(live.get("chg_5m"))
+            buys_5m = fint(live.get("buys_5m"))
+            sells_5m = fint(live.get("sells_5m"))
+            buys_1h = fint(live.get("buys_1h"))
+            sells_1h = fint(live.get("sells_1h"))
+            hold_tag = str(a.get("hold_tag") or (a.get("detail") or {}).get("hold_tag") or "").upper()
+
+            row_uts = int(a.get("updated_ts") or 0)
+            if live_mc > 0 and live_mc < mc_min * 0.65:
+                if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC jatuh ke ${live_mc:,.0f}", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                    self._bump_state_rev()
+                    self.log("info", f"Riwayat (Expired) {sym}: MC jatuh ke ${live_mc:,.0f}")
+                continue
+            if (not is_ct_pinned) and live_mc > 0 and live_mc > mc_max * 1.25:
+                if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC melewati batas atas Mid-Cap (${live_mc:,.0f})", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                    self._bump_state_rev()
+                    self.log("info", f"Riwayat (Expired) {sym}: MC lewat batas atas Mid-Cap (${live_mc:,.0f})")
+                continue
+            # V4.2 CT Alpha Pin Immunity + Smart Watchlist Retention + 24/7 Anti-Zombie Hard TTL!
+            if not is_ct_pinned:
+                has_live_feed = bool(live and ffloat(live.get("price")) > 0)
+                established_keep = (
+                    (live_liq >= 150_000.0 or live_v6h >= 120_000.0)
+                    and live_v1h >= keep_v1h_floor
+                )
+                eff_watch_exp_sec = max(watch_exp_sec, 180.0 * 60.0) if established_keep else watch_exp_sec
+                hard_watch_ttl = max(eff_watch_exp_sec * 2.0, 6.0 * 3600.0) if has_live_feed else max(watch_exp_sec, 3.0 * 3600.0)
+                if age_sec >= hard_watch_ttl:
+                    if self.db.expire_audit(addr, f"Watchlist kedaluwarsa (batas pantau {int(hard_watch_ttl/3600)}j terlampaui)", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                        self._bump_state_rev()
+                        self.log("info", f"Riwayat (Expired) {sym}: batas pantau Watchlist {int(hard_watch_ttl/3600)}j selesai")
+                    continue
+                if age_sec >= eff_watch_exp_sec and (live_v5 < max(250.0, min_vol_5m * 0.25) or live_v1h < min_watch_vol):
+                    if self.db.expire_audit(addr, f"Watchlist kedaluwarsa ({int(eff_watch_exp_sec/60)}m volume sepi: 5m ${live_v5:,.0f})", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                        self._bump_state_rev()
+                        self.log("info", f"Riwayat (Expired) {sym}: volume Watchlist mati > {int(eff_watch_exp_sec/60)}m")
+                    continue
+
+            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+                continue
+
+            holders_cnt = fint(a.get("holders"))
+            in_mc_live = (live_mc <= 0.0) or (mc_min <= live_mc <= mc_max)
+            # V4.1 #2a: Instant Watchlist Velocity Spike Detector (0 GMGN quota until spike fires!)
+            # Gate on recoverable hold tags + plausible 1h volume so we never burn GMGN quota on guaranteed watch-lite re-rejects.
+            can_clear_v1h = (
+                live_v1h >= min_vol_1h * 0.85
+                or (adapt_vol_1h > 0 and live_v1h >= adapt_vol_1h * 0.85 and (live_liq >= 150_000.0 or live_v6h >= 120_000.0))
+            )
+            is_spike, spk_mult = detect_velocity_spike(live_v5, live_v1h, live_c5, buys_5m, sells_5m, settings)
+            if in_mc_live and is_spike and age_sec >= 60 and holders_cnt >= 800 and (hold_tag in fast_spike_tags) and can_clear_v1h:
+                spk_key = f"spk:{addr}"
+                with self._queue_lock:
+                    last_s, s_att = self._wakeup_hist.get(spk_key, (-1e9, 0))
+                    if (now_m - last_s) >= 7200.0:
+                        s_att = 0
+                    can_spk = (s_att < 2) and ((now_m - last_s) >= 300.0)
+                if can_spk and self._enqueue_candidate(addr, "watchlist:velocity_spike", None, settings, base_prio=70.0, open_addrs=open_addrs):
+                    with self._queue_lock:
+                        self._wakeup_hist[spk_key] = (now_m, s_att + 1)
+                    self.log("ok", f"⚡ VELOCITY SPIKE {sym}: Vol 5m ${live_v5:,.0f} ({spk_mult:.1f}x rata-rata, {live_c5:+.1f}% 5m) -> prioritas Re-Audit!")
+                    continue
+
+            # V4.1 #2b: Standard OR Adaptive Mid-Cap Watchlist Wakeup (V4.3: throttle ARUS JUAL >= 15m + require green 5m to prevent 3m ETCHY ping-pong!)
+            if hold_tag == "ARUS JUAL":
+                min_wake_age = 900
+            elif hold_tag in fast_spike_tags:
+                min_wake_age = 180
+            else:
+                min_wake_age = 1800
+            arus_jual_ok = (hold_tag != "ARUS JUAL") or (live_c5 > 0.0 and buys_5m > sells_5m)
+            min_v5_adapt = min(min_vol_5m, max(750.0, min_vol_5m * 0.55))
+            std_wake = (live_v5 >= min_vol_5m * 1.15 and live_v1h >= min_vol_1h)
+            adapt_wake = (
+                adapt_vol_1h > 0
+                and live_v1h >= adapt_vol_1h
+                and (live_liq >= 150_000.0 or live_v6h >= 120_000.0)
+                and live_v5 >= min_v5_adapt
+                and ((buys_1h + sells_1h) < 4 or buys_1h >= sells_1h)
+            )
+            if (
+                in_mc_live
+                and age_sec >= min_wake_age
+                and arus_jual_ok
+                and holders_cnt >= 800
+                and (std_wake or adapt_wake)
+                and buys_5m >= sells_5m
+                and buys_5m >= 4
+            ):
+                with self._queue_lock:
+                    last_w, attempts = self._wakeup_hist.get(addr, (-1e9, 0))
+                    if (now_m - last_w) >= 7200.0:
+                        attempts = 0
+                    min_wait = 900.0 * (2 ** min(attempts, 2))
+                    can_wake = (attempts < 2) and ((now_m - last_w) >= min_wait)
+                if can_wake and self._enqueue_candidate(addr, "watchlist:wakeup", None, settings, base_prio=45.0, open_addrs=open_addrs):
+                    with self._queue_lock:
+                        self._wakeup_hist[addr] = (now_m, attempts + 1)
+                    tag_w = "Adaptive" if (adapt_wake and not std_wake) else "Bangun"
+                    self.log("ok", f"Watchlist {tag_w}: {sym} (Vol 1h ${live_v1h:,.0f}, 5m ${live_v5:,.0f}, LP ${live_liq:,.0f}) -> antrean re-audit!")
+
+        for a in triggered_list:
+            addr = a["address"]
+            if addr in open_addrs:
+                continue
+            sym = a.get("symbol", "?")
+            trig_ts = int(a.get("triggered_ts") or a.get("updated_ts") or now)
+            base_p = ffloat(a.get("signal_price")) or ffloat(a.get("price"))
+            live = self.price_feed.get(addr) or {}
+            live_p = ffloat(live.get("price"))
+            delta_pct = ((live_p / base_p) - 1.0) * 100.0 if (live_p > 0 and base_p > 0) else 0.0
+            plan = (a.get("detail") or {}).get("plan") or {}
+            plan_sl = ffloat(plan.get("sl_price"))
+            eff_sl_pct = ffloat(plan.get("sl_pct") or sl_pct)
+            sl_breached = live_p > 0 and (
+                (plan_sl > 0 and live_p <= plan_sl)
+                or (plan_sl <= 0 and delta_pct <= -eff_sl_pct)
+            )
+
+            trig_uts = int(a.get("updated_ts") or 0)
+            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+                if self.db.expire_audit(addr, f"Entry Siap dibersihkan: masih dalam Anti-Revenge Cooldown {rev_hours:.0f}j", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
+                    self._bump_state_rev()
+                    self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Entry Siap (cooldown {rev_hours:.0f}j aktif)")
+            elif sl_breached:
+                if self.db.expire_audit(addr, f"Entry Siap batal: harga jebol SL ({delta_pct:+.1f}%)", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
+                    self._bump_state_rev()
+                    self.log("warn", f"Riwayat (SL Hit) {sym}: turun {delta_pct:.1f}% dari harga Entry Siap")
+            elif (now - trig_ts) >= entry_exp_sec:
+                if self.db.expire_audit(addr, f"Jendela Entry Siap berakhir ({int(entry_exp_sec/3600)}j, Peak {a.get('peak_mult',1):.2f}x)", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
+                    self._bump_state_rev()
+                    self.log("info", f"Riwayat (Expired) {sym}: jendela entry {int(entry_exp_sec/3600)} jam selesai.")
+
+        armed_exp_sec = max(entry_exp_sec, 6.0 * 3600.0)
+        for a in (armed_list or []):
+            addr = a["address"]
+            if addr in open_addrs:
+                continue
+            sym = a.get("symbol", "?")
+            armed_ts = int(a.get("armed_ts") or a.get("updated_ts") or now)
+            arm_uts = int(a.get("updated_ts") or 0)
+            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+                if self.db.expire_audit(addr, f"Siap Bidik dibersihkan: masih dalam Anti-Revenge Cooldown {rev_hours:.0f}j", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
+                    self._bump_state_rev()
+                    self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Siap Bidik (cooldown {rev_hours:.0f}j aktif)")
+            elif (now - armed_ts) >= armed_exp_sec:
+                if self.db.expire_audit(addr, f"Siap Bidik kedaluwarsa ({int(armed_exp_sec/3600)}j tanpa pantulan bersih)", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
+                    self._bump_state_rev()
+                    self.log("info", f"Riwayat (Expired) {sym}: antrean Siap Bidik selesai > {int(armed_exp_sec/3600)} jam.")
+
+    def _sniper_tick(self, armed_list: list[dict[str, Any]], addr_supply: dict[str, float], settings: dict[str, Any]) -> None:
+        min_alert_sc = fint(settings.get("min_alert_score", 76))
+        for a in armed_list[:25]:
+            addr = a["address"]
+            sym = a.get("symbol", "?")
+            live = self.price_feed.get(addr) or {}
+            live_p = ffloat(live.get("price"))
+            if live_p <= 0:
+                continue
+            sup = addr_supply.get(addr, 0.0)
+            live_mc = (live_p * sup) if sup > 0 else (ffloat(live.get("mc")) or ffloat(a.get("mc")))
+            live_liq: Optional[float] = float(live["liquidity"]) if ("liquidity" in live) else None
+            chg_5m = ffloat(live.get("chg_5m"))
+            buys_5m = fint(live.get("buys_5m"))
+            sells_5m = fint(live.get("sells_5m"))
+            vol_5m: Optional[float] = float(live["vol_5m"]) if ("vol_5m" in live) else None
+            pool = live.get("pair_address") or (a.get("detail") or {}).get("pool_address") or ""
+            ohlcv = self.price_feed.fetch_ohlcv_5m(pool, limit=18) if pool else []
+
+            now_m = time.monotonic()
+            k15_use: Optional[dict[str, Any]] = None
+            need_refresh_15m = False
+            with self._queue_lock:
+                c15 = self._kline_cache.get(f"{addr}:15m")
+            if c15:
+                c15_data = c15[2] or {}
+                c15_valid = fint(c15_data.get("candles")) >= 8 and ffloat(c15_data.get("support_12h")) > 0
+                c15_age = now_m - c15[0]
+                if c15_valid and c15_age < 180.0:
+                    k15_use = c15_data
+                elif c15_valid and c15_age >= 180.0:
+                    need_refresh_15m = True
+                elif (not c15_valid) and c15_age >= 60.0:
+                    need_refresh_15m = True
+            else:
+                need_refresh_15m = True
+
+            if k15_use is None and need_refresh_15m and pool:
+                ohlcv15 = self.price_feed.fetch_ohlcv_15m(pool, limit=64)
+                if ohlcv15:
+                    k15_fresh = analyze_kline_15m(ohlcv15, live_p)
+                    if fint(k15_fresh.get("candles")) >= 8 and ffloat(k15_fresh.get("support_12h")) > 0:
+                        self._put_kline_cache(f"{addr}:15m", 45.0, k15_fresh)
+                        k15_use = k15_fresh
+
+            if k15_use is None:
+                stored_k15 = (a.get("detail") or {}).get("kline_15m") or {}
+                if fint(stored_k15.get("candles")) >= 8 and ffloat(stored_k15.get("support_12h")) > 0:
+                    k15_use = stored_k15
+
+            action, note = evaluate_sniper_trigger(
+                a, live_p, live_mc, live_liq, chg_5m, buys_5m, sells_5m, vol_5m, ohlcv, settings, kline_15m=k15_use
+            )
+            if action == "TRIGGER":
+                promoted = self.db.promote_armed_to_triggered(addr, live_p, live_mc, note, settings=settings, kline_15m=k15_use)
+                if promoted:
+                    self.clear_peak_cache(addr)
+                    with self._state_lock:
+                        self.alert_seq += 1
+                        self.state_rev += 1
+                        self.last_alert = {
+                            "seq": self.alert_seq,
+                            "symbol": sym,
+                            "address": addr,
+                            "mc": round(live_mc, 2),
+                            "score": promoted["score"],
+                            "stage": "ENTRY_TRIGGERED",
+                            "ts": int(time.time()),
+                        }
+                    self.log("ok", f"🎯 ENTRY TERPICU: {sym} @ MC ${live_mc:,.0f} — {note}")
+                    if settings.get("auto_paper_trade", True):
+                        eff_liq: Optional[float] = live_liq
+                        if eff_liq is None:
+                            ds_q = self.price_feed.fetch_dexs_quick(addr)
+                            if ds_q and ("liquidity" in ds_q):
+                                eff_liq = float(ds_q["liquidity"])
+                        pt = self.db.open_paper_trade(
+                            promoted, settings, live_price=live_p, live_mc=live_mc, live_liq=eff_liq, is_auto=True
+                        )
+                        if pt:
+                            self._bump_state_rev()
+                            self.log("ok", f"Paper Trade Mid-Cap dibuka pas pantulan: {sym} ${pt['initial_usd']:.0f} @ MC ${pt['entry_mc']:,.0f}")
+                        elif self.db.last_paper_error:
+                            self.log("info", f"Auto Paper {sym} dilewati: {self.db.last_paper_error}")
+                    if promoted["score"] >= min_alert_sc:
+                        msg = format_scout_message(promoted, stage_label="ENTRY MID-CAP TERKONFIRMASI")
+                        self._send_alert_async(settings, msg)
+            elif action == "DISARM":
+                if self.db.disarm_audit(addr, note):
+                    self._bump_state_rev()
+                    self.log("warn", f"Batal Bidik → Riwayat ({sym}): {note}")
+            else:
+                self.db.update_sniper_note(addr, note)
+
+    # ---- Background Pure Mid-Cap Radar Loop (Calm 10 req/min + Circuit Breaker) ----
+
+    def _loop(self) -> None:
+        while not self._stop_evt.is_set():
+            self._radar_hb = time.monotonic()
+            if self.paused:
+                self._wake_evt.wait(timeout=2.0)
+                self._wake_evt.clear()
+                continue
+            cd = self.client.limiter.cooldown_remaining()
+            if cd > 0:
+                self._wake_evt.wait(timeout=min(5.0, cd + 0.5))
+                self._wake_evt.clear()
+                continue
+            try:
+                self._tick()
+            except Exception as exc:
+                self.log("err", f"Error loop radar: {exc}")
+            self._wake_evt.wait(timeout=4.0)
+            self._wake_evt.clear()
+
+    def _tick(self) -> None:
+        now_m = time.monotonic()
+        settings = self.db.get_settings()
+        mc_min = fint(settings.get("mc_min", 250000))
+        mc_max = fint(settings.get("mc_max", 15000000))
+
+        # 1. GMGN Mid-Cap Trending 6h / 24h (server-filtered) + Marquee Ribbon
+        if now_m - self._last_midcap_tr_at >= 60.0:
+            self._midcap_tr_toggle = not self._midcap_tr_toggle
+            interval = "6h" if self._midcap_tr_toggle else "24h"
+            ok_mc = self._fetch_midcap_trending(interval, settings)
+            self._last_midcap_tr_at = now_m if ok_mc else (now_m - 45.0)
+
+        # 2. GMGN Mid-Cap Hot-Searches rotating 1h -> 6h -> 24h
+        if now_m - self._last_hot_at >= 55.0:
+            self._last_hot_at = now_m
+            h_int = _HOT_INTERVALS[self._hot_idx % len(_HOT_INTERVALS)]
+            self._hot_idx += 1
+            self._fetch_hot_searches(h_int, mc_min, mc_max, settings)
+
+        # 3. GMGN Smart Money & KOL Mid-Cap Buys (>= $200)
+        if now_m - self._last_sm_at >= 65.0:
+            self._last_sm_at = now_m
+            self._fetch_track("smartmoney", settings)
+
+        if now_m - self._last_kol_at >= 70.0:
+            self._last_kol_at = now_m
+            self._fetch_track("kol", settings)
+
+        # 4. FREE DexScreener Top Active / Boosted Mid-Cap Discovery (0 GMGN quota!)
+        if now_m - self._last_dexs_disc_at >= 90.0:
+            self._last_dexs_disc_at = now_m
+            self._fetch_dexs_midcap_boosts(settings)
+
+        # 5. Deep Audit highest-priority candidate ONLY when quota remaining >= 3
+        if self.client.limiter.status()["remaining"] >= 3:
+            cur_settings = self.db.get_settings()
+            next_item = self._pop_highest_priority()
+            if next_item:
+                self._run_auto_audit(next_item[0], next_item[1], cur_settings)
+
+    def _compute_priority(self, src_tag: str, cand: Optional[dict[str, Any]], base_prio: float = 0.0) -> float:
+        p = base_prio
+        s = (src_tag or "").lower()
+        if "velocity_spike" in s:
+            p += 58.0
+        elif "wakeup" in s:
+            p += 42.0
+        elif "kol_buy" in s:
+            p += 30.0
+        elif "smartmoney_buy" in s:
+            p += 24.0
+        elif "hot_search" in s:
+            p += 22.0
+        elif "midcap" in s or "trending" in s:
+            p += 18.0
+        elif "dexs" in s:
+            p += 14.0
+        if cand:
+            p += min(35.0, ffloat(cand.get("smart")) * 1.2)
+            p += min(32.0, ffloat(cand.get("kol")) * 6.0)
+            p += min(25.0, ffloat(cand.get("visiting")) * 0.35)
+        return p
+
+    def _pop_highest_priority(self) -> Optional[tuple[str, str]]:
+        with self._queue_lock:
+            while self._audit_heap:
+                neg_p, _, addr, src_tag = heapq.heappop(self._audit_heap)
+                cur_best = self._queued_prio.get(addr)
+                if cur_best is None:
+                    continue
+                if (-neg_p) < cur_best - 1e-6:
+                    continue
+                self._queued_prio.pop(addr, None)
+                srcs = self._candidate_sources.pop(addr, None)
+                if srcs and len(srcs) >= 2:
+                    src_tag = f"{src_tag} (+{len(srcs)-1}x)"
+                return addr, src_tag
+        return None
+
+    def _enqueue_candidate(
+        self,
+        addr: str,
+        src_tag: str,
+        quick_cand: Optional[dict[str, Any]],
+        settings: dict[str, Any],
+        base_prio: float = 0.0,
+        open_addrs: Optional[set[str]] = None,
+    ) -> bool:
+        if not is_valid_sol_address(addr) or addr in SKIP_BASE_TOKENS:
+            return False
+
+        # Never waste GMGN quota re-auditing a token that is currently OPEN in Paper Trade
+        if open_addrs is None:
+            open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        if addr in open_addrs:
+            return False
+
+        now_m = time.monotonic()
+        is_active_wake = any(k in src_tag for k in ("velocity_spike", "reversal_15m", "wakeup"))
+        with self._queue_lock:
+            if (not is_active_wake) and now_m < self._watch_passive_until.get(addr, 0.0):
+                return False
+            cd_req = (
+                60.0 if ("velocity_spike" in src_tag)
+                else (90.0 if ("reversal_15m" in src_tag) else (180.0 if ("wakeup" in src_tag) else self._audit_cooldown_sec))
+            )
+            if (now_m - self._audited_ts.get(addr, -1e9)) < cd_req:
+                return False
+
+        if quick_cand is not None:
+            passed, _ = quick_screen_candidate(quick_cand, settings)
+            if not passed:
+                mc = ffloat(quick_cand.get("mc"))
+                if ffloat(settings.get("mc_min", 250000)) <= mc <= ffloat(settings.get("mc_max", 15000000)):
+                    self._mark_audited(addr, now_m)
+                    with self._state_lock:
+                        self._session_filtered += 1
+                return False
+
+        prio = self._compute_priority(src_tag, quick_cand, base_prio=base_prio)
+        src_bucket = src_tag.split(":")[0]
+        with self._queue_lock:
+            is_new = addr not in self._queued_prio
+            if is_new and len(self._queued_prio) >= 35:
+                min_addr = min(self._queued_prio, key=self._queued_prio.__getitem__)
+                if prio <= self._queued_prio[min_addr]:
+                    return False
+                self._queued_prio.pop(min_addr, None)
+                self._candidate_sources.pop(min_addr, None)
+                if len(self._audit_heap) > 200:
+                    self._audit_heap = [x for x in self._audit_heap if x[2] in self._queued_prio]
+                    heapq.heapify(self._audit_heap)
+            srcs = self._candidate_sources.setdefault(addr, set())
+            srcs.add(src_bucket)
+            if len(srcs) >= 2:
+                prio += 32.0 * (len(srcs) - 1)
+            prev_p = self._queued_prio.get(addr, -1.0)
+            upgraded = (not is_new) and (prio > prev_p + 1.0)
+            if prio > prev_p:
+                self._queued_prio[addr] = prio
+                self._heap_seq += 1
+                heapq.heappush(self._audit_heap, (-prio, self._heap_seq, addr, src_tag))
+            return is_new or upgraded
+
+    def _fetch_midcap_trending(self, interval: str, settings: dict[str, Any]) -> bool:
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        min_liq = ffloat(settings.get("min_liquidity", 30000))
+        raw = self.client.market_trending(
+            interval,
+            mc_min=int(mc_min),
+            mc_max=int(mc_max),
+            min_liq=int(min_liq),
+            filters=["renounced", "frozen", "has_social"],
+            limit=60,
+        )
+        if not isinstance(raw, dict):
+            return False
+        rank = (raw.get("data") or {}).get("rank") or []
+        vol_div = 24.0 if interval == "24h" else (6.0 if interval == "6h" else 1.0)
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        items = []
+        added = 0
+        for t in rank[:60]:
+            a = t.get("address")
+            if not a:
+                continue
+            mc = ffloat(t.get("market_cap"))
+            if not (mc_min <= mc <= mc_max):
+                continue
+            liq = ffloat(t.get("liquidity"))
+            bnd = pct_val(t.get("bundler_rate"))
+            if len(items) < 10:
+                items.append({
+                    "rank": len(items) + 1,
+                    "address": a,
+                    "symbol": t.get("symbol", "?"),
+                    "name": t.get("name", ""),
+                    "logo": t.get("logo") or "",
+                    "price": ffloat(t.get("price")),
+                    "mc": round(mc, 0),
+                    "liq": round(liq, 0),
+                    "bundler_pct": round(bnd, 1),
+                    "chg1h": round(ffloat(t.get("price_change_percent1h")), 1),
+                    "visiting": fint(t.get("visiting_count")),
+                    "gmgn_url": f"https://gmgn.ai/sol/token/{a}",
+                })
+            v1_raw = ffloat(t.get("volume_1h"))
+            v_est = v1_raw if v1_raw > 0 else (ffloat(t.get("volume")) / vol_div if t.get("volume") is not None else None)
+            cand = {
+                "symbol": t.get("symbol", "?"),
+                "name": t.get("name", ""),
+                "logo": t.get("logo") or "",
+                "price": ffloat(t.get("price")),
+                "mc": mc,
+                "liq": liq,
+                "holders": fint(t.get("holder_count")),
+                "bundler": bnd,
+                "top10": pct_val(t.get("top_10_holder_rate")),
+                "bot": pct_val(t.get("bot_degen_rate")),
+                "dev_hold": pct_val(t.get("dev_team_hold_rate")),
+                "rug_ratio": t.get("rug_ratio"),
+                "creator_created_count": fint(t.get("creator_created_count")),
+                "twitter_del_post_token_count": fint(t.get("twitter_del_post_token_count")),
+                "twitter_rename_count": fint(t.get("twitter_rename_count")),
+                "vol_1h": v_est,
+                "vol_is_avg": (v1_raw <= 0 and interval == "24h"),
+                "visiting": fint(t.get("visiting_count")),
+                "smart": fint(t.get("smart_degen_count")),
+                "kol": fint(t.get("renowned_count")),
+            }
+            if self._enqueue_candidate(a, f"trending:{interval}:midcap", cand, settings, base_prio=20.0, open_addrs=open_addrs):
+                added += 1
+
+        with self._state_lock:
+            if items:
+                self.trending_midcap = items
+            self.last_scan_ts = int(time.time())
+            self.scan_count += 1
+            self.state_rev += 1
+        top_syms = ", ".join(f"#{x['rank']} {x['symbol']}" for x in items[:4])
+        self.log("info", f"Meta Mid-Cap {interval.upper()} diperbarui ({len(items)} ticker, +{added} kandidat): {top_syms or '-'}")
+        return True
+
+    def _fetch_hot_searches(self, interval: str, mc_min: int, mc_max: int, settings: dict[str, Any]) -> None:
+        min_liq = max(10000, fint(settings.get("min_liquidity", 30000)))
+        raw = self.client.market_hot_searches(interval, mc_min=mc_min, mc_max=mc_max, min_liq=min_liq)
+        if not isinstance(raw, list) or not raw:
+            return
+        toks = (raw[0] or {}).get("tokens") or []
+        vol_div = 24.0 if interval == "24h" else (6.0 if interval == "6h" else 1.0)
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        added = 0
+        for t in toks:
+            addr = t.get("address")
+            mc_hot = ffloat(t.get("market_cap"))
+            if not addr or mc_hot <= 0:
+                continue
+            v1_raw = ffloat(t.get("volume_1h"))
+            v_est = v1_raw if v1_raw > 0 else (ffloat(t.get("volume")) / vol_div if t.get("volume") is not None else None)
+            cand = {
+                "symbol": t.get("symbol", "?"),
+                "name": t.get("name", ""),
+                "logo": t.get("logo") or "",
+                "price": ffloat(t.get("price")),
+                "mc": ffloat(t.get("market_cap")),
+                "liq": ffloat(t.get("liquidity")),
+                "holders": fint(t.get("holder_count")),
+                "bundler": pct_val(t.get("bundler_rate")),
+                "top10": pct_val(t.get("top_10_holder_rate")),
+                "bot": pct_val(t.get("bot_degen_rate")),
+                "dev_hold": pct_val(t.get("dev_team_hold_rate")),
+                "rug_ratio": t.get("rug_ratio"),
+                "creator_created_count": 0,
+                "twitter_del_post_token_count": fint(t.get("twitter_del_post_token_count")),
+                "twitter_rename_count": fint(t.get("twitter_rename_count")),
+                "vol_1h": v_est,
+                "vol_is_avg": (v1_raw <= 0 and interval == "24h"),
+                "visiting": fint(t.get("visiting_count")),
+                "smart": fint(t.get("smart_degen_count")),
+                "kol": fint(t.get("renowned_count")),
+            }
+            if self._enqueue_candidate(addr, f"hot_search:{interval}", cand, settings, base_prio=18.0, open_addrs=open_addrs):
+                added += 1
+        if added:
+            self.log("info", f"Hot-Searches {interval.upper()} Mid-Cap: +{added} kandidat masuk antrean.")
+
+    def _fetch_track(self, mode_track: str, settings: dict[str, Any]) -> None:
+        raw = self.client.track_kol() if mode_track == "kol" else self.client.track_smartmoney()
+        if not isinstance(raw, dict):
+            return
+        txs = raw.get("list") or []
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        buys_seen = 0
+        for tx in txs:
+            if (tx.get("side") or "").lower() != "buy":
+                continue
+            buys_seen += 1
+            if buys_seen > 50:
+                break
+            addr = tx.get("base_address")
+            if not addr or addr in SKIP_BASE_TOKENS:
+                continue
+            tok = tx.get("base_token") or {}
+            supply = ffloat(tok.get("total_supply") or tok.get("circulating_supply"))
+            price_usd = ffloat(tx.get("price_usd"))
+            amt_usd = ffloat(tx.get("amount_usd"))
+            mc = (price_usd * supply) if (price_usd > 0 and supply > 0) else ffloat(tok.get("market_cap") or tx.get("market_cap"))
+            if mc_min <= mc <= mc_max and amt_usd >= 200.0:
+                mi = tx.get("maker_info") or {}
+                who = mi.get("twitter_username") or mode_track.upper()
+                self._enqueue_candidate(addr, f"{mode_track}_buy:{who}", None, settings, open_addrs=open_addrs)
+
+    def _fetch_dexs_midcap_boosts(self, settings: dict[str, Any]) -> None:
+        """FREE DexScreener Top Boosted Solana Mid-Cap discovery (0 GMGN quota)."""
+        boosts = _get_json("https://api.dexscreener.com/token-boosts/top/v1", timeout=6)
+        if not isinstance(boosts, list):
+            return
+        sol_addrs = []
+        for item in boosts:
+            if isinstance(item, dict) and str(item.get("chainId") or "").lower() == "solana":
+                ca = str(item.get("tokenAddress") or "").strip()
+                if is_valid_sol_address(ca) and ca not in SKIP_BASE_TOKENS and ca not in sol_addrs:
+                    sol_addrs.append(ca)
+            if len(sol_addrs) >= 28:
+                break
+        if not sol_addrs:
+            return
+        pairs = _get_json("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(sol_addrs), timeout=6)
+        if not isinstance(pairs, list):
+            return
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        min_liq = ffloat(settings.get("min_liquidity", 30000))
+        min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
+
+        best: dict[str, dict[str, Any]] = {}
+        for p in pairs:
+            if not isinstance(p, dict):
+                continue
+            ca = (p.get("baseToken") or {}).get("address") or ""
+            if not ca:
+                continue
+            liq = ffloat((p.get("liquidity") or {}).get("usd"))
+            prev = best.get(ca)
+            if prev is None or liq > ffloat((prev.get("liquidity") or {}).get("usd")):
+                best[ca] = p
+
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        added = 0
+        for ca, p in best.items():
+            mc = ffloat(p.get("marketCap") or p.get("fdv"))
+            liq = ffloat((p.get("liquidity") or {}).get("usd"))
+            v1h = ffloat((p.get("volume") or {}).get("h1"))
+            if not (mc_min <= mc <= mc_max) or liq < min_liq or v1h < min_watch_vol:
+                continue
+            cand = {
+                "symbol": (p.get("baseToken") or {}).get("symbol") or "?",
+                "mc": mc,
+                "liq": liq,
+                "vol_1h": v1h,
+            }
+            if self._enqueue_candidate(ca, "dexs:midcap", cand, settings, base_prio=14.0, open_addrs=open_addrs):
+                added += 1
+        if added:
+            self.log("info", f"DexScreener Mid-Cap (Gratis): +{added} kandidat masuk antrean.")
+
+    def _run_auto_audit(self, addr: str, src_tag: str, settings: dict[str, Any]) -> None:
+        self._mark_audited(addr, time.monotonic())
+        # Guard: skip if token is OPEN in Paper Trade, manually archived, or closed in Paper within cooldown
+        open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
+        if addr in open_addrs:
+            return
+        pre_existing = self.db.get_audit(addr)
+        if pre_existing and int(pre_existing.get("archived") or 0) == 1:
+            return
+        rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
+        recent_closed_sec = int(rev_hours * 3600)
+        if recent_closed_sec > 0 and not any(k in src_tag for k in ("wakeup", "velocity_spike", "reversal_15m")) and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+            return
+
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        min_liq = ffloat(settings.get("min_liquidity", 30000))
+        min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
+
+        # 1. 70ms FREE DexScreener Pre-Gate for raw Track/Wakeup candidates (0 GMGN quota!)
+        if any(k in src_tag for k in ("kol_buy", "smartmoney_buy")):
+            ds_q = self.price_feed.fetch_dexs_quick(addr)
+            if ds_q:
+                if ds_q["mc"] > 0 and not (mc_min * 0.85 <= ds_q["mc"] <= mc_max * 1.15):
+                    return
+                if ("liquidity" in ds_q) and ffloat(ds_q["liquidity"]) < min_liq * 0.80:
+                    return
+                if ds_q.get("vol_1h", 0) < min_watch_vol:
+                    with self._state_lock:
+                        self._session_filtered += 1
+                    return
+
+        # 2. Optional Solana RPC On-Chain Pre-Check (<150ms, 0 GMGN quota!)
+        rpc_url = str(settings.get("solana_rpc_url") or "").strip()
+        if rpc_url:
+            rpc_res = self.rpc_checker.check_token(rpc_url, addr)
+            if rpc_res and not rpc_res["passed"]:
+                with self._state_lock:
+                    self._session_filtered += 1
+                self.log("warn", f"RPC Pre-Check DISARING {addr[:6]}…: {rpc_res['reasons'][0]} (0 kuota GMGN)")
+                return
+
+        info = self.client.token_info(addr)
+        if not isinstance(info, dict) or not info.get("address"):
+            return
+
+        price_obj = info.get("price") or {}
+        pool_obj = info.get("pool") or {}
+        dev_obj = info.get("dev") or {}
+        stat_obj = info.get("stat") or {}
+        tags_obj = info.get("wallet_tags_stat") or {}
+        price = ffloat(price_obj.get("price"))
+        supply = ffloat(info.get("circulating_supply") or info.get("total_supply"))
+        mc = price * supply if (price > 0 and supply > 0) else 0.0
+        liq = ffloat(info.get("liquidity") or pool_obj.get("liquidity"))
+        live_snap = self.price_feed.get(addr) or {}
+        if "liquidity" in live_snap and (int(time.time()) - fint(live_snap.get("ts"))) <= 180:
+            live_lp_snap = ffloat(live_snap.get("liquidity"))
+            if live_lp_snap < liq:
+                liq = live_lp_snap
+        vol_1h = ffloat(price_obj.get("volume_1h"))
+        vol_5m = ffloat(price_obj.get("volume_5m"))
+        vol_6h = ffloat(price_obj.get("volume_6h"))
+
+        if not (mc_min <= mc <= mc_max):
+            self._mark_watch_passive(addr, 1800.0)
+            pre_oob = self.db.get_audit(addr)
+            if pre_oob and pre_oob.get("verdict") == "WATCHLIST" and mc > 0 and (mc > mc_max * 1.25 or mc < mc_min * 0.65):
+                ct_oob = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
+                sym_oob = str(pre_oob.get("symbol") or "").strip().lstrip("$").lower()
+                if not (ct_oob and ((addr.lower() in ct_oob) or (bool(sym_oob) and sym_oob in ct_oob))):
+                    if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC di luar rentang Mid-Cap (${mc:,.0f})", expected_verdict="WATCHLIST"):
+                        self._bump_state_rev()
+            return
+
+        bundler_pct = pct_val(stat_obj.get("top_bundler_trader_percentage"))
+        bot_pct = pct_val(stat_obj.get("top_bot_degen_percentage") or stat_obj.get("bot_degen_rate"))
+        top10_stat = pct_val(stat_obj.get("top_10_holder_rate") or dev_obj.get("top_10_holder_rate"))
+        max_t10 = ffloat(settings.get("max_top10_pct", 24.0))
+        dev_hold = max(pct_val(stat_obj.get("dev_team_hold_rate")), pct_val(stat_obj.get("creator_hold_rate")))
+        rug_ratio = pct_val(dev_obj.get("rug_ratio") or stat_obj.get("creator_rug_ratio") or info.get("rug_ratio"))
+        cre_cnt = fint(stat_obj.get("creator_created_count"))
+        del_post = fint(dev_obj.get("twitter_del_post_token_count"))
+        renames = len(dev_obj.get("twitter_name_change_history") or [])
+        holders_c = fint(info.get("holder_count") or stat_obj.get("holder_count"))
+        mature_mid = holders_c >= 1500 and liq >= 100_000 and dev_hold < 1.0
+
+        fast_reds: list[str] = []
+        max_mc_lp = max_mc_lp_for(mc, liq)
+        if liq < min_liq:
+            fast_reds.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f})")
+        if liq > 0 and mc > 0 and (mc / liq) > max_mc_lp:
+            fast_reds.append(f"Rasio MC/LP bahaya ({mc/liq:.1f}x > {max_mc_lp:.0f}x — illiquid)")
+        if min_watch_vol > 0 and vol_1h < min_watch_vol:
+            fast_reds.append(f"Volume 1j mati (${vol_1h:,.0f} < ${min_watch_vol:,.0f})")
+        if bundler_pct >= ffloat(settings.get("max_bundler_pct", 25.0)):
+            fast_reds.append(f"Bundler {bundler_pct:.1f}% >= {ffloat(settings.get('max_bundler_pct', 25.0)):.0f}%")
+        if bot_pct >= ffloat(settings.get("max_bot_pct", 70.0)):
+            fast_reds.append(f"Bot {bot_pct:.1f}% terlalu tinggi")
+        # Raw GMGN top10_stat includes CEX & LP vaults, so only fast-reject extreme > 58% before Top-15 holder forensics!
+        t10_fast_cap = max(58.0, max_t10 + 34.0)
+        if top10_stat > t10_fast_cap:
+            fast_reds.append(f"Top 10 holder terlalu padat ({top10_stat:.1f}% > {t10_fast_cap:.0f}%)")
+        if dev_hold >= ffloat(settings.get("max_dev_hold_pct", 3.0)):
+            fast_reds.append(f"Dev masih pegang {dev_hold:.2f}%")
+        if rug_ratio >= 70.0 and not mature_mid:
+            fast_reds.append(f"Riwayat dev rug_ratio ekstrem ({rug_ratio:.0f}%)")
+        if cre_cnt >= 50 and not mature_mid:
+            fast_reds.append(f"Dev mass-deployer ({cre_cnt} token)")
+        if del_post >= 2 and not mature_mid:
+            fast_reds.append(f"X hapus {del_post} post token lama")
+        if renames >= 3:
+            fast_reds.append(f"Akun X ganti nama {renames}x")
+
+        existing_db = self.db.get_audit(addr)
+        if fast_reds:
+            sym_r = str(info.get("symbol") or "?")
+            self._apply_reject_cooldown(addr, fast_reds)
+            if existing_db and existing_db.get("verdict") in ("SCOUT_PASS", "WATCHLIST"):
+                self.db.expire_audit(addr, f"Dicoret saat audit ulang: {fast_reds[0]}")
+                self._bump_state_rev()
+            else:
+                with self._state_lock:
+                    self._session_filtered += 1
+            self.log("warn", f"DISARING {sym_r} (${mc:,.0f}): {fast_reds[0]}")
+            return
+
+        # 3. Quota Turbo: Defer security+holders (+2 GMGN calls & 0 Gecko calls!) if vol, sell-flow, or fuel is clearly insufficient!
+        live_pre = self.price_feed.get(addr) or {}
+        eff_vol_6h = max(vol_6h, ffloat(live_pre.get("vol_6h")))
+        buy_v1h = ffloat(price_obj.get("buy_volume_1h"))
+        sell_v1h = ffloat(price_obj.get("sell_volume_1h"))
+        buys_1h = fint(price_obj.get("buys_1h"))
+        sells_1h = fint(price_obj.get("sells_1h"))
+        sell_heavy_pre = (
+            (sell_v1h > 0 and (buy_v1h <= 0 or sell_v1h > buy_v1h * 1.45))
+            or (sell_v1h <= 0 and buy_v1h <= 0 and sells_1h >= 12 and sells_1h > buys_1h * 1.6)
+        )
+        sm_w = fint(tags_obj.get("smart_wallets"))
+        kol_w = fint(tags_obj.get("renowned_wallets"))
+        vis_c = fint(info.get("visiting_count"))
+        ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
+        sym_clean = str(info.get("symbol") or "").strip().lstrip("$").lower()
+        ct_hit = bool(ct_set and ((addr.lower() in ct_set) or (bool(sym_clean) and sym_clean in ct_set)))
+        existing_has_cex = bool(existing_db and ((existing_db.get("detail") or {}).get("cex_names")))
+        cex_fuel_pre = existing_has_cex and (sm_w >= 5 or vis_c >= 15)
+        holders_pre_ok = holders_c >= 800
+        has_fuel_pre = ((sm_w >= 15) or (kol_w >= 2) or (vis_c >= 40) or ct_hit or cex_fuel_pre) and holders_pre_ok
+        vol_ok_pre, _, _ = passes_volume_gate(vol_1h, vol_5m, eff_vol_6h, liq, buy_v1h, sell_v1h, settings)
+        low_vol_pre = not vol_ok_pre
+
+        if low_vol_pre or sell_heavy_pre or not has_fuel_pre:
+            if existing_db and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED"):
+                self._mark_watch_passive(addr, 1800.0)
+                return
+            # NEVER clobber an existing full WATCHLIST forensic audit (with CEX/Top15/15m chart) with a watch-lite stub!
+            if existing_db and existing_db.get("verdict") == "WATCHLIST" and not bool((existing_db.get("detail") or {}).get("deferred_security")):
+                self._mark_watch_passive(addr, 1800.0)
+                return
+            audit = evaluate_deep_audit(
+                info=info, sec=None, holders_data=None,
+                settings=settings, source_tag=f"{src_tag} (watch-lite)",
+                manual_mode=False,
+                kline_15m_data=None,
+                deferred_security=True,
+                live_vol_6h=eff_vol_6h,
+            )
+            if audit["verdict"] == "REJECTED":
+                self._apply_reject_cooldown(addr, list(audit.get("reasons") or []))
+                with self._state_lock:
+                    self._session_filtered += 1
+                why_r = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch"
+                self.log("warn", f"DISARING {audit['symbol']} (${mc:,.0f}): {why_r}")
+                return
+            audit["verdict"] = "WATCHLIST"
+            audit["entry_stage"] = "NONE"
+            self.db.upsert_audit(audit, preserve_signal_on_reaudit=False, preserve_updated_ts=True)
+            self._mark_watch_passive(addr, 1800.0)
+            with self._state_lock:
+                self._manual_cache.pop(addr, None)
+            self.clear_peak_cache(addr)
+            self._bump_state_rev()
+            why_w = audit["reasons"][0] if audit["reasons"] else "Menunggu volume/bensin"
+            self.log("info", f"Watchlist Hemat {audit['symbol']} (${mc:,.0f}, {audit.get('hold_tag') or 'PANTAU'}): {why_w}")
+            return
+
+        # 4. Full Deep Audit with PARALLEL Non-GMGN I/O (15m OHLCV on _io_pool + Web check on dedicated _web_pool!)
+        pool = info.get("biggest_pool_address") or pool_obj.get("pool_address") or ""
+        fut_narr = self._web_pool.submit(self._build_narrative, info, settings)
+        fut_ohlcv_15m = self._io_pool.submit(self.price_feed.fetch_ohlcv_15m, pool, 64) if pool else None
+
+        sec = self.client.token_security(addr)
+        if sec is None and self.client.limiter.cooldown_remaining() > 0:
+            return  # Abort cleanly during 429 cooldown without wasting holders call or writing DATA KURANG
+        holders = self.client.token_holders(addr, limit=15)
+        if holders is None and self.client.limiter.cooldown_remaining() > 0:
+            return
+        try:
+            narr = fut_narr.result(timeout=6.0)
+        except Exception:
+            narr = {}
+        try:
+            ohlcv_15m = fut_ohlcv_15m.result(timeout=6.0) if fut_ohlcv_15m else []
+        except Exception:
+            ohlcv_15m = []
+        live_pre = self.price_feed.get(addr) or live_pre
+        eff_vol_6h = max(vol_6h, ffloat(live_pre.get("vol_6h")))
+        pair_created_ts = fint(live_pre.get("pair_created_ts"))
+
+        existing_is_full_watch = (
+            existing_db is not None
+            and existing_db.get("verdict") == "WATCHLIST"
+            and not bool((existing_db.get("detail") or {}).get("deferred_security"))
+        )
+        if ((existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED")) or existing_is_full_watch) and (sec is None or holders is None):
+            return
+
+        audit = evaluate_deep_audit(
+            info=info,
+            sec=sec,
+            holders_data=holders,
+            settings=settings,
+            source_tag=src_tag,
+            manual_mode=False,
+            kline_data=None,
+            kline_15m_data=ohlcv_15m if ohlcv_15m else None,
+            narrative=narr,
+            pair_created_ts=pair_created_ts,
+            live_vol_6h=eff_vol_6h,
+        )
+        sym = audit["symbol"]
+        if audit["verdict"] == "REJECTED":
+            why = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch"
+            self._apply_reject_cooldown(addr, list(audit.get("reasons") or []))
+            if existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "WATCHLIST"):
+                self.db.expire_audit(addr, f"Dicoret saat audit ulang: {why}")
+                self._bump_state_rev()
+            else:
+                with self._state_lock:
+                    self._session_filtered += 1
+            self.log("warn", f"DISARING {sym} (${audit['mc']:,.0f}): {why}")
+            return
+
+        is_new_pass = self.db.upsert_audit(
+            audit, preserve_signal_on_reaudit=False, preserve_updated_ts=(audit["verdict"] == "WATCHLIST")
+        )
+        with self._state_lock:
+            self._manual_cache.pop(addr, None)
+        if is_new_pass or (existing_db is not None and existing_db.get("verdict") != audit["verdict"]):
+            self.clear_peak_cache(addr)
+        k15_a = (audit.get("detail") or {}).get("kline_15m") or {}
+        if fint(k15_a.get("candles")) >= 8 and ffloat(k15_a.get("support_12h")) > 0:
+            self._put_kline_cache(f"{addr}:15m", 45.0, k15_a)
+        self._bump_state_rev()
+        min_alert_sc = fint(settings.get("min_alert_score", 76))
+
+        if audit["verdict"] == "SCOUT_PASS":
+            stage = audit.get("entry_stage", "ENTRY_TRIGGERED")
+            if stage == "ARMED":
+                self.log(
+                    "info",
+                    f"🎯 SIAP BIDIK (ARMED): {sym} (MC ${audit['mc']:,.0f}, Aman {audit['safety_score']}/Bensin {audit['fuel_score']}, {audit['timing_status']})",
+                )
+            else:
+                self.log(
+                    "ok",
+                    f"🚀 ENTRY SIAP MID-CAP: {sym} (MC ${audit['mc']:,.0f}, LP ${audit['liquidity']:,.0f}, Aman {audit['safety_score']}/Bensin {audit['fuel_score']}, Skor {audit['score']})",
+                )
+                if is_new_pass:
+                    with self._state_lock:
+                        self.alert_seq += 1
+                        self.last_alert = {
+                            "seq": self.alert_seq,
+                            "symbol": sym,
+                            "address": addr,
+                            "mc": audit["mc"],
+                            "score": audit["score"],
+                            "stage": "ENTRY_TRIGGERED",
+                            "ts": int(time.time()),
+                        }
+                    if settings.get("auto_paper_trade", True):
+                        # Match single-pair DexScreener LP AND preserve genuine $0.0 rug pulls (never mask $0 with stale GMGN LP!)
+                        entry_liq: Optional[float] = float(live_pre["liquidity"]) if ("liquidity" in live_pre) else None
+                        if entry_liq is None:
+                            ds_q = self.price_feed.fetch_dexs_quick(addr)
+                            if ds_q and ("liquidity" in ds_q):
+                                entry_liq = float(ds_q["liquidity"])
+                        if entry_liq is None:
+                            entry_liq = ffloat(pool_obj.get("liquidity")) or audit["liquidity"]
+                        pt = self.db.open_paper_trade(audit, settings, live_liq=entry_liq, is_auto=True)
+                        if pt:
+                            self._bump_state_rev()
+                            self.log("ok", f"Paper Trade Mid-Cap dibuka: {sym} ${pt['initial_usd']:.0f} @ MC ${pt['entry_mc']:,.0f} (keluar dari Entry Siap)")
+                        elif self.db.last_paper_error:
+                            self.log("info", f"Auto Paper {sym} dilewati: {self.db.last_paper_error}")
+                    if audit["score"] >= min_alert_sc:
+                        msg = format_scout_message(audit, stage_label="ENTRY MID-CAP TERKONFIRMASI")
+                        self._send_alert_async(settings, msg)
+        else:
+            self._mark_watch_passive(addr, 1800.0)
+            self.log("info", f"Watchlist {sym} (${audit['mc']:,.0f}, {audit.get('hold_tag') or 'PANTAU'}, Aman {audit['safety_score']}/Bensin {audit['fuel_score']})")
+
+    def _enrich_audit_live(self, a: dict[str, Any], settings: dict[str, Any], open_paper_addrs: Optional[set[str]] = None) -> dict[str, Any]:
+        item = dict(a)
+        addr = item["address"]
+        live = self.price_feed.get(addr)
+        base_p = ffloat(item.get("signal_price")) or ffloat(item.get("price"))
+        audit_p = ffloat(item.get("price"))
+        audit_mc = ffloat(item.get("mc"))
+        supply = ffloat(item.get("supply")) or (audit_mc / audit_p if audit_p > 0 else 0.0)
+
+        live_p = ffloat((live or {}).get("price")) or audit_p
+        if live_p > 0 and supply > 0:
+            live_mc = live_p * supply
+        else:
+            live_mc = ffloat((live or {}).get("mc")) or audit_mc
+
+        mult = (live_p / base_p) if (base_p > 0 and live_p > 0) else 1.0
+        delta_pct = (mult - 1.0) * 100.0
+        plan = (item.get("detail") or {}).get("plan") or {}
+        sl_pct = ffloat(plan.get("sl_pct") or settings.get("sl_pct", 20.0))
+
+        if item.get("verdict") == "EXPIRED":
+            live_status = "EXPIRED"
+        elif item.get("verdict") == "ENTERED":
+            live_status = "IN_PAPER"
+        elif item.get("entry_stage") == "ARMED":
+            live_status = "ARMED"
+        elif mult >= 3.0:
+            live_status = "3X_HIT"
+        elif mult >= 2.0:
+            live_status = "2X_HIT"
+        elif delta_pct <= -sl_pct:
+            live_status = "SL_HIT"
+        else:
+            live_status = "LIVE"
+
+        item["live_price"] = live_p
+        item["live_mc"] = round(live_mc, 2)
+        item["live_mult"] = round(mult, 2)
+        item["live_delta_pct"] = round(delta_pct, 1)
+        item["peak_mult"] = round(max(ffloat(item.get("peak_mult"), 1.0), mult), 2)
+        item["live_status"] = live_status
+        item["in_paper"] = bool(open_paper_addrs and addr in open_paper_addrs)
+        item["hold_tag"] = str(item.get("hold_tag") or (item.get("detail") or {}).get("hold_tag") or "")
+        item["live_source"] = (live or {}).get("source", "GMGN")
+        item["live_ts"] = (live or {}).get("ts", item.get("updated_ts", 0))
+        if live:
+            if "liquidity" in live:
+                item["live_liquidity"] = round(ffloat(live["liquidity"]), 2)
+            if "vol_1h" in live and ffloat(live.get("vol_1h")) > 0:
+                item["live_vol_1h"] = round(ffloat(live["vol_1h"]), 2)
+            if "chg_5m" in live:
+                item["live_chg_5m"] = round(ffloat(live["chg_5m"]), 1)
+            if "chg_1h" in live:
+                item["live_chg_1h"] = round(ffloat(live["chg_1h"]), 1)
+            if "chg_6h" in live:
+                item["live_chg_6h"] = round(ffloat(live["chg_6h"]), 1)
+            if "buys_5m" in live:
+                item["live_buys_5m"] = fint(live.get("buys_5m"))
+                item["live_sells_5m"] = fint(live.get("sells_5m"))
+            if live.get("pair_address"):
+                item["pair_address"] = live["pair_address"]
+        item["spark"] = [p for _, p in self.price_feed.get_history(addr)[-24:]]
+        return item
+
+    def _enrich_trending_ribbon(self, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        out = []
+        for t in items:
+            row = dict(t)
+            live = self.price_feed.get(t["address"])
+            if live and live.get("price", 0) > 0:
+                p = float(live["price"])
+                orig_p = ffloat(t.get("price"))
+                orig_mc = ffloat(t.get("mc"))
+                if orig_p > 0 and orig_mc > 0:
+                    row["mc"] = round(orig_mc * (p / orig_p), 0)
+                elif ffloat(live.get("mc")) > 0:
+                    row["mc"] = round(ffloat(live["mc"]), 0)
+                row["price"] = p
+                if "chg_5m" in live:
+                    row["chg5m"] = round(ffloat(live["chg_5m"]), 1)
+            out.append(row)
+        return out
+
+    def delta_snapshot(self, focus_ca: str = "") -> dict[str, Any]:
+        """Zero-SQLite RAM-only ~2-4 KB SSE delta packet for 2s browser live updates."""
+        if focus_ca:
+            self.set_focus(focus_ca)
+        self.ensure_threads_alive()
+        with self._state_lock:
+            s_rev = self.state_rev
+            active_tr = list(self.trending_midcap)
+            f_ca = focus_ca or self._focus_ca
+            tracked = set(self._active_tracked)
+            sup_map = dict(self._supply_map)
+
+        if f_ca:
+            tracked.add(f_ca)
+        for tr in active_tr:
+            tracked.add(tr["address"])
+
+        prices_out: dict[str, Any] = {}
+        for addr in tracked:
+            live = self.price_feed.get(addr)
+            if not live or live.get("price", 0) <= 0:
+                continue
+            p = float(live["price"])
+            sup = sup_map.get(addr, 0.0)
+            mc = round(p * sup, 2) if sup > 0 else round(ffloat(live.get("mc")), 2)
+            prices_out[addr] = {
+                "p": p,
+                "mc": mc,
+                "lp": round(ffloat(live["liquidity"]), 2) if "liquidity" in live else None,
+                "v1h": round(ffloat(live["vol_1h"]), 2) if ("vol_1h" in live and ffloat(live["vol_1h"]) > 0) else None,
+                "c5": round(ffloat(live["chg_5m"]), 1) if "chg_5m" in live else None,
+                "c1": round(ffloat(live["chg_1h"]), 1) if "chg_1h" in live else None,
+                "c6": round(ffloat(live["chg_6h"]), 1) if "chg_6h" in live else None,
+                "ts": live.get("ts", 0),
+                "src": live.get("source", ""),
+            }
+
+        tr_deltas = {}
+        for tr in self._enrich_trending_ribbon(active_tr):
+            tr_deltas[tr["address"]] = {
+                "mc": tr.get("mc", 0),
+                "chg5m": tr.get("chg5m", tr.get("chg1h", 0)),
+            }
+
+        return {
+            "ts": int(time.time()),
+            "delta_seq": self.price_feed.delta_seq,
+            "state_rev": s_rev,
+            "rate_limit": self.client.limiter.status(),
+            "price_feed": self.price_feed.status(),
+            "prices": prices_out,
+            "trending": tr_deltas,
+        }
+
+    def snapshot(self, focus_ca: str = "") -> dict[str, Any]:
+        if focus_ca:
+            self.set_focus(focus_ca)
+        self.ensure_threads_alive()
+        settings = self.db.get_settings()
+
+        with self._state_lock:
+            active_tr = list(self.trending_midcap)
+            logs = list(self.logs)
+            alert_seq = self.alert_seq
+            last_alert = self.last_alert
+            s_rev = self.state_rev
+            manuals_copy = list(self._manual_cache.values())
+            filtered_cnt = self._session_filtered
+        with self._queue_lock:
+            q_len = len(self._queued_prio)
+
+        all_paper_full = self.db.list_all_paper_trades(limit=None, hydrate_events=False)
+        opens = [t for t in all_paper_full if t["status"] == "OPEN"]
+        open_addrs = {t["address"] for t in opens}
+        all_paper = self.db.hydrate_paper_rows(all_paper_full[:80])
+
+        sigs = [
+            self._enrich_audit_live(a, settings, open_addrs)
+            for a in self.db.list_audits("SCOUT_PASS", limit=30, entry_stage="ENTRY_TRIGGERED")
+            if a["address"] not in open_addrs
+        ]
+        armed = [
+            self._enrich_audit_live(a, settings, open_addrs)
+            for a in self.db.list_audits("SCOUT_PASS", limit=25, entry_stage="ARMED")
+            if a["address"] not in open_addrs
+        ]
+        watch = [
+            self._enrich_audit_live(a, settings, open_addrs)
+            for a in self._get_watchlist_prioritized(settings, limit=40)
+            if a["address"] not in open_addrs
+        ]
+        hist = [self._enrich_audit_live(a, settings, open_addrs) for a in self.db.list_history(limit=60)]
+        manuals = {a["address"]: self._enrich_audit_live(a, settings, open_addrs) for a in manuals_copy}
+        present_addrs = {a["address"] for a in (sigs + armed + watch + hist)} | set(manuals.keys())
+        paper_audits: dict[str, Any] = {}
+        for pt in all_paper:
+            pa = pt["address"]
+            if pa not in present_addrs and pa not in paper_audits:
+                db_a = self.db.get_audit(pa)
+                if db_a:
+                    paper_audits[pa] = self._enrich_audit_live(db_a, settings, open_addrs)
+
+        pipe = self.db.pipeline_counts()
+        pipe["signals"] = len(sigs)
+        pipe["armed"] = len(armed)
+        pipe["watchlist"] = len(watch)
+        pipe["paper_open"] = len(opens)
+        pipe["filtered"] = filtered_cnt
+        pipe["scanned"] = pipe["watchlist"] + pipe["armed"] + pipe["signals"] + pipe["history"] + len(opens) + filtered_cnt
+
+        return {
+            "version": "4.3",
+            "trading_mode": MODE_MIDCAP,
+            "state_rev": s_rev,
+            "server_ts": int(time.time()),
+            "running": self.running,
+            "paused": self.paused,
+            "scan_count": self.scan_count,
+            "last_scan_ts": self.last_scan_ts,
+            "queue_len": q_len,
+            "rate_limit": self.client.limiter.status(),
+            "price_feed": self.price_feed.status(),
+            "rpc_status": self.rpc_checker.status(str(settings.get("solana_rpc_url") or "")),
+            "cli_stats": self.client.stats(),
+            "alert_seq": alert_seq,
+            "last_alert": last_alert,
+            "pipeline": pipe,
+            "trending_1h": self._enrich_trending_ribbon(active_tr),
+            "signals": sigs,
+            "armed": armed,
+            "watchlist": watch,
+            "history": hist,
+            "manual_audits": manuals,
+            "paper_audits": paper_audits,
+            "paper_trades": all_paper,
+            "paper_summary": self.db.paper_summary(settings, trades=all_paper_full),
+            "analytics": self.db.paper_analytics(trades=all_paper_full),
+            "settings": self.db.get_public_settings(),
+            "logs": logs,
+        }

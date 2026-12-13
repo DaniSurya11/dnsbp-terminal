@@ -1,0 +1,1930 @@
+"""SQLite WAL persistence for DNSBP Terminal V4.3 — Pure Mid-Cap Solana Swing & Paper Trading."""
+
+from contextlib import contextmanager
+import json
+import math
+import os
+import re
+import sqlite3
+import threading
+import time
+from typing import Any, Iterator, Optional
+
+from auditor import MODE_MIDCAP, build_trade_plan, compute_position_size_usd
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "mc_min": 250000,
+    "mc_max": 15000000,
+    "min_liquidity": 30000,
+    "max_bundler_pct": 25.0,
+    "max_top10_pct": 24.0,
+    "max_bot_pct": 70.0,
+    "max_dev_hold_pct": 3.0,
+    "min_vol_1h": 25000,
+    "adaptive_min_vol_1h": 15000,
+    "min_vol_5m": 2000,
+    "min_watchlist_vol_1h": 3000,
+    "velocity_spike_mult": 3.0,
+    "scout_size_usd": 35.0,
+    "equal_risk_sizing": True,
+    "paper_starting_budget": 150.0,
+    "max_open_paper": 4,
+    "sl_pct": 20.0,
+    "dynamic_support_sl": True,
+    "min_sl_pct": 15.0,
+    "max_sl_pct": 24.0,
+    "max_dist_support_pct": 32.0,
+    "min_room_resistance_pct": 8.0,
+    "adaptive_tp_by_mc": True,
+    "soft_bep_trigger_pct": 20.0,
+    "revenge_cooldown_hours": 12.0,
+    "tp1_mult": 1.4,
+    "tp2_mult": 2.0,
+    "tp3_mult": 3.0,
+    "post_tp1_bep_pct": 3.0,
+    "post_tp1_trailing_mult": 1.55,
+    "post_tp1_trailing_pct": 16.0,
+    "auto_paper_trade": True,
+    "skip_falling_knife_paper": True,
+    "sniper_wait_trigger": True,
+    "slippage_pct": 1.5,
+    "dynamic_slippage": True,
+    "gas_fee_usd": 0.35,
+    "trailing_stop_pct": 18.0,
+    "lp_drain_exit_pct": 40.0,
+    "time_stop_hours": 12.0,
+    "min_alert_score": 76,
+    "watchlist_expire_mins": 45.0,
+    "entry_expire_hours": 4.0,
+    "solana_rpc_url": "",
+    "ct_alpha_watchlist": "",
+    "sound_enabled": True,
+    "telegram_bot_token": "",
+    "telegram_chat_id": "",
+    "discord_webhook_url": "",
+}
+
+
+SECRET_KEYS = ("telegram_bot_token", "discord_webhook_url", "solana_rpc_url")
+MASK_SENTINEL = "__DNSBP_KEEP_SECRET__"
+
+
+def mask_secret(val: str) -> str:
+    s = (val or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return "••••••••"
+    return "••••••••" + s[-4:]
+
+
+def compute_effective_slippage(
+    base_slip_pct: float,
+    trade_usd: float,
+    liq_usd: Optional[float],
+    *,
+    dynamic: bool = True,
+    is_panic: bool = False,
+    is_lp_drain: bool = False,
+) -> float:
+    """Compute realistic DEX slippage fraction (0.0..0.25) incorporating AMM price impact, thin-LP spread & panic exit."""
+    raw_base = float(base_slip_pct or 0.0)
+    base = max(0.0, raw_base) if math.isfinite(raw_base) else 1.5
+    if not dynamic:
+        return min(0.25, base / 100.0)
+    extra = 0.0
+    raw_sz = float(trade_usd or 0.0)
+    sz = max(0.0, raw_sz) if math.isfinite(raw_sz) else 0.0
+    liq_val: Optional[float] = None
+    if liq_usd is not None:
+        try:
+            lv = float(liq_usd)
+            if math.isfinite(lv):
+                liq_val = lv
+        except Exception:
+            liq_val = None
+    if liq_val is not None:
+        if liq_val <= 0.0:
+            # Confirmed drained / $0 LP rug pool -> worst-case AMM impact + thin-LP spread
+            extra += 9.5
+        else:
+            # Constant-product AMM price impact ~ 2 * size / total_lp_usd
+            extra += min(8.0, (2.0 * sz / max(1000.0, liq_val)) * 100.0)
+            if liq_val < 50_000.0:
+                extra += ((50_000.0 - liq_val) / 50_000.0) * 1.5
+    elif is_panic or is_lp_drain:
+        extra += 2.0
+    if is_lp_drain:
+        extra += 2.5
+    elif is_panic:
+        extra += 1.0
+    return min(0.25, (base + extra) / 100.0)
+
+
+def _append_trade_event(
+    events_log: list[dict[str, Any]],
+    ts: int,
+    ev_type: str,
+    price: float,
+    mult: float,
+    text: str,
+) -> None:
+    events_log.append({
+        "ts": int(ts),
+        "type": str(ev_type),
+        "price": float(price or 0.0),
+        "mult": round(float(mult or 1.0), 3),
+        "text": str(text),
+    })
+    if len(events_log) > 24:
+        del events_log[:-24]
+
+
+def _seed_legacy_events(d: dict[str, Any], *, include_exit: bool = False) -> list[dict[str, Any]]:
+    """Build deterministic milestone timeline for migrated pre-V4.3 rows with empty events_json."""
+    ev: list[dict[str, Any]] = [{
+        "ts": int(d.get("entry_ts") or 0),
+        "type": "ENTRY",
+        "price": float(d.get("entry_price") or 0.0),
+        "mult": 1.0,
+        "text": f"Buka posisi ${float(d.get('initial_usd') or 0.0):.2f} @ MC ${float(d.get('entry_mc') or 0.0):,.0f}",
+    }]
+    ep = float(d.get("entry_price") or 0.0)
+    ref_ts = int(d.get("last_update_ts") or d.get("entry_ts") or 0)
+    if int(d.get("soft_bep_hit") or 0):
+        ev.append({
+            "ts": ref_ts,
+            "type": "SOFT_BEP",
+            "price": float(d.get("sl_price") or 0.0),
+            "mult": round(float(d.get("peak_mult") or 1.0), 2),
+            "text": "Soft BEP aktif (SL naik ke -3%)",
+        })
+    if int(d.get("tp1_hit") or 0):
+        tp1p = float(d.get("tp1_price") or 0.0)
+        ev.append({
+            "ts": ref_ts,
+            "type": "TP1",
+            "price": tp1p,
+            "mult": round(tp1p / ep, 2) if ep > 0 else 1.4,
+            "text": "TP1 tercapai (kunci profit 50%)",
+        })
+    if int(d.get("tp2_hit") or 0):
+        tp2p = float(d.get("tp2_price") or 0.0)
+        ev.append({
+            "ts": ref_ts,
+            "type": "TP2",
+            "price": tp2p,
+            "mult": round(tp2p / ep, 2) if ep > 0 else 2.0,
+            "text": "TP2 tercapai (kunci 25% + Trailing)",
+        })
+    if include_exit and d.get("status") != "OPEN" and d.get("close_ts"):
+        cp = float(d.get("current_price") or 0.0)
+        ev.append({
+            "ts": int(d.get("close_ts") or 0),
+            "type": "MANUAL" if d.get("status") == "CLOSED_MANUAL" else "EXIT",
+            "price": cp,
+            "mult": round(cp / ep, 2) if ep > 0 else 1.0,
+            "text": str(d.get("close_reason") or d.get("status") or "Ditutup"),
+        })
+    return ev
+
+
+def _hydrate_paper_row(row: Any, *, hydrate_events: bool = True) -> dict[str, Any]:
+    d = dict(row)
+    if hydrate_events:
+        raw = d.get("events_json")
+        parsed: list[dict[str, Any]] = []
+        if isinstance(raw, str) and raw.strip():
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, list):
+                    parsed = [x for x in obj if isinstance(x, dict)]
+            except Exception:
+                parsed = []
+        if not parsed:
+            parsed = _seed_legacy_events(d, include_exit=True)
+        d["events_log"] = parsed
+        d.pop("events_json", None)
+    return d
+
+
+def _source_bucket(raw: str) -> str:
+    s = (raw or "").strip().lower()
+    if s.startswith("kol_buy") or s.startswith("kol:"):
+        return "KOL Track"
+    if s.startswith("smartmoney") or s.startswith("smart-money"):
+        return "Smart Money"
+    if "velocity_spike" in s:
+        return "Velocity Spike"
+    if "reversal_15m" in s:
+        return "Reversal 15m"
+    if s.startswith("watchlist"):
+        return "Watchlist Bangun"
+    if s.startswith("manual") or s.startswith("re_audit"):
+        return "Manual Audit"
+    if "hot_search" in s:
+        return "Hot Search"
+    if "dexs" in s or "boost" in s:
+        return "DexScreener Mid-Cap"
+    if "trending" in s or "midcap" in s:
+        return "Mid-Cap Trending"
+    if "smartmoney" in s or "smart-money" in s:
+        return "Smart Money"
+    if "kol" in s:
+        return "KOL Track"
+    if "ct" in s:
+        return "CT Alpha"
+    if "watchlist" in s:
+        return "Watchlist Bangun"
+    if "manual" in s or "re_audit" in s:
+        return "Manual Audit"
+    return "Lainnya"
+
+
+class RadarDB:
+    def __init__(self, db_path: str):
+        self.db_path = db_path
+        self._lock = threading.Lock()
+        self._tls = threading.local()
+        self._sl_strikes: dict[int, tuple[int, float]] = {}
+        parent = os.path.dirname(os.path.abspath(db_path))
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+        self._init_schema()
+
+    @property
+    def last_paper_error(self) -> str:
+        return str(getattr(self._tls, "paper_err", "") or "")
+
+    @last_paper_error.setter
+    def last_paper_error(self, val: str) -> None:
+        self._tls.paper_err = str(val or "")
+
+    @contextmanager
+    def _conn(self) -> Iterator[sqlite3.Connection]:
+        c = sqlite3.connect(self.db_path, timeout=15)
+        c.row_factory = sqlite3.Row
+        c.execute("PRAGMA busy_timeout = 15000")
+        c.execute("PRAGMA synchronous = NORMAL")
+        try:
+            yield c
+            c.commit()
+        except Exception:
+            c.rollback()
+            raise
+        finally:
+            c.close()
+
+    def _init_schema(self) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("PRAGMA journal_mode = WAL")
+            conn.execute("PRAGMA synchronous = NORMAL")
+            conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                );
+
+                CREATE TABLE IF NOT EXISTS audits (
+                    address TEXT PRIMARY KEY,
+                    symbol TEXT,
+                    name TEXT,
+                    logo TEXT DEFAULT '',
+                    supply REAL DEFAULT 0,
+                    verdict TEXT,            -- SCOUT_PASS | WATCHLIST | ENTERED | EXPIRED
+                    entry_stage TEXT DEFAULT 'NONE', -- NONE | ARMED | ENTRY_TRIGGERED
+                    mode TEXT DEFAULT 'midcap_swing',
+                    score INTEGER,
+                    safety_score INTEGER DEFAULT 0,
+                    fuel_score INTEGER DEFAULT 0,
+                    price REAL,
+                    mc REAL,
+                    liquidity REAL,
+                    mc_lp_ratio REAL,
+                    holders INTEGER,
+                    bundler_pct REAL,
+                    top10_pct REAL,
+                    bot_pct REAL,
+                    dev_hold_pct REAL,
+                    vol_5m REAL,
+                    vol_1h REAL,
+                    visiting_count INTEGER,
+                    smart_wallets INTEGER,
+                    kol_wallets INTEGER,
+                    transfer_in_cnt INTEGER,
+                    transfer_in_pct REAL,
+                    source_tag TEXT,
+                    timing_status TEXT DEFAULT 'VOL_SEPI',
+                    archived INTEGER NOT NULL DEFAULT 0,
+                    signal_price REAL DEFAULT 0,
+                    signal_mc REAL DEFAULT 0,
+                    peak_price REAL DEFAULT 0,
+                    peak_mult REAL DEFAULT 1.0,
+                    expired_reason TEXT DEFAULT '',
+                    armed_ts INTEGER DEFAULT 0,
+                    triggered_ts INTEGER DEFAULT 0,
+                    reasons_json TEXT,
+                    detail_json TEXT,
+                    first_seen_ts INTEGER,
+                    updated_ts INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS paper_trades (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    address TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    name TEXT,
+                    status TEXT NOT NULL,
+                    entry_ts INTEGER NOT NULL,
+                    entry_price REAL NOT NULL,
+                    entry_mc REAL NOT NULL,
+                    current_price REAL NOT NULL,
+                    current_mc REAL NOT NULL,
+                    peak_price REAL NOT NULL,
+                    peak_mult REAL NOT NULL,
+                    initial_usd REAL NOT NULL,
+                    remaining_frac REAL NOT NULL,
+                    realized_usd REAL NOT NULL,
+                    sl_price REAL NOT NULL,
+                    tp1_price REAL NOT NULL,
+                    tp2_price REAL NOT NULL,
+                    tp3_price REAL NOT NULL,
+                    tp1_hit INTEGER NOT NULL DEFAULT 0,
+                    tp2_hit INTEGER NOT NULL DEFAULT 0,
+                    tp3_hit INTEGER NOT NULL DEFAULT 0,
+                    close_ts INTEGER,
+                    close_reason TEXT,
+                    last_update_ts INTEGER NOT NULL,
+                    source_tag TEXT DEFAULT '',
+                    entry_score INTEGER DEFAULT 0,
+                    mode TEXT DEFAULT 'midcap_swing',
+                    entry_liq REAL DEFAULT 0,
+                    fee_usd REAL DEFAULT 0,
+                    trailing_stop_price REAL DEFAULT 0,
+                    entry_stage TEXT DEFAULT 'ENTRY_TRIGGERED',
+                    soft_bep_hit INTEGER NOT NULL DEFAULT 0,
+                    events_json TEXT DEFAULT '[]'
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_paper_status ON paper_trades(status, entry_ts DESC);
+                """
+            )
+
+            # Safe migrations if opening an older DB
+            audit_cols = {r["name"] for r in conn.execute("PRAGMA table_info(audits)").fetchall()}
+            for col_name, col_def in [
+                ("logo", "TEXT DEFAULT ''"),
+                ("supply", "REAL DEFAULT 0"),
+                ("timing_status", "TEXT DEFAULT 'VOL_SEPI'"),
+                ("archived", "INTEGER NOT NULL DEFAULT 0"),
+                ("signal_price", "REAL DEFAULT 0"),
+                ("signal_mc", "REAL DEFAULT 0"),
+                ("entry_stage", "TEXT DEFAULT 'NONE'"),
+                ("mode", "TEXT DEFAULT 'midcap_swing'"),
+                ("armed_ts", "INTEGER DEFAULT 0"),
+                ("triggered_ts", "INTEGER DEFAULT 0"),
+                ("safety_score", "INTEGER DEFAULT 0"),
+                ("fuel_score", "INTEGER DEFAULT 0"),
+                ("peak_price", "REAL DEFAULT 0"),
+                ("peak_mult", "REAL DEFAULT 1.0"),
+                ("expired_reason", "TEXT DEFAULT ''"),
+            ]:
+                if col_name not in audit_cols:
+                    conn.execute(f"ALTER TABLE audits ADD COLUMN {col_name} {col_def}")
+
+            paper_cols = {r["name"] for r in conn.execute("PRAGMA table_info(paper_trades)").fetchall()}
+            for col_name, col_def in [
+                ("source_tag", "TEXT DEFAULT ''"),
+                ("entry_score", "INTEGER DEFAULT 0"),
+                ("mode", "TEXT DEFAULT 'midcap_swing'"),
+                ("entry_liq", "REAL DEFAULT 0"),
+                ("fee_usd", "REAL DEFAULT 0"),
+                ("trailing_stop_price", "REAL DEFAULT 0"),
+                ("entry_stage", "TEXT DEFAULT 'ENTRY_TRIGGERED'"),
+                ("soft_bep_hit", "INTEGER NOT NULL DEFAULT 0"),
+                ("events_json", "TEXT DEFAULT '[]'"),
+            ]:
+                if col_name not in paper_cols:
+                    conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {col_name} {col_def}")
+
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_audits_verdict ON audits(verdict, archived, updated_ts DESC)")
+
+            # V4.0 Pure Mid-Cap + Zero-Junk DB Policy: purge ALL legacy trenches_10x and REJECTED rows!
+            conn.execute("DELETE FROM audits WHERE verdict = 'REJECTED' OR mode = 'trenches_10x'")
+            conn.execute("DELETE FROM paper_trades WHERE mode = 'trenches_10x'")
+            conn.execute("DELETE FROM settings WHERE key IN ('trading_mode', 'pumpportal_enabled', 'rejected_ttl_hours')")
+
+            # Sync any existing OPEN paper trades so their audit is ENTERED (never duplicated in Entry Siap/Watchlist/Riwayat)
+            conn.execute(
+                """
+                UPDATE audits SET verdict = 'ENTERED', entry_stage = 'NONE', archived = 0
+                WHERE address IN (SELECT address FROM paper_trades WHERE status = 'OPEN')
+                  AND verdict != 'ENTERED'
+                """
+            )
+
+            for k, v in DEFAULT_SETTINGS.items():
+                conn.execute(
+                    "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+                    (k, json.dumps(v)),
+                )
+
+    def journal_mode(self) -> str:
+        with self._lock, self._conn() as conn:
+            return str(conn.execute("PRAGMA journal_mode").fetchone()[0])
+
+    # ---- Settings ----
+
+    def get_settings(self) -> dict[str, Any]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute("SELECT key, value FROM settings").fetchall()
+        out = dict(DEFAULT_SETTINGS)
+        for r in rows:
+            if r["key"] not in DEFAULT_SETTINGS:
+                continue
+            try:
+                out[r["key"]] = json.loads(r["value"])
+            except Exception:
+                pass
+        return out
+
+    def get_public_settings(self) -> dict[str, Any]:
+        """Return settings safe for GET /api/state (masks secret tokens/URLs while keeping flags)."""
+        s = self.get_settings()
+        for k in SECRET_KEYS:
+            raw = str(s.get(k) or "").strip()
+            s[f"{k}_set"] = bool(raw)
+            s[k] = MASK_SENTINEL if raw else ""
+            s[f"{k}_hint"] = mask_secret(raw)
+        return s
+
+    def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
+        """Type- and bounds-validated settings update."""
+        num_bounds: dict[str, tuple[float, float]] = {
+            "mc_min": (50_000.0, 50_000_000.0),
+            "mc_max": (100_000.0, 500_000_000.0),
+            "min_liquidity": (5_000.0, 50_000_000.0),
+            "max_bundler_pct": (1.0, 99.0),
+            "max_top10_pct": (5.0, 99.0),
+            "max_bot_pct": (5.0, 99.0),
+            "max_dev_hold_pct": (0.1, 50.0),
+            "min_vol_1h": (0.0, 50_000_000.0),
+            "adaptive_min_vol_1h": (0.0, 50_000_000.0),
+            "min_vol_5m": (0.0, 10_000_000.0),
+            "min_watchlist_vol_1h": (0.0, 1_000_000.0),
+            "velocity_spike_mult": (1.5, 12.0),
+            "scout_size_usd": (1.0, 100_000.0),
+            "paper_starting_budget": (1.0, 10_000_000.0),
+            "max_open_paper": (1.0, 25.0),
+            "sl_pct": (5.0, 90.0),
+            "min_sl_pct": (5.0, 50.0),
+            "max_sl_pct": (8.0, 60.0),
+            "max_dist_support_pct": (0.0, 200.0),
+            "min_room_resistance_pct": (0.0, 50.0),
+            "soft_bep_trigger_pct": (0.0, 80.0),
+            "revenge_cooldown_hours": (0.0, 72.0),
+            "tp1_mult": (1.05, 50.0),
+            "tp2_mult": (1.2, 100.0),
+            "tp3_mult": (1.5, 500.0),
+            "post_tp1_bep_pct": (-10.0, 25.0),
+            "post_tp1_trailing_mult": (0.0, 10.0),
+            "post_tp1_trailing_pct": (5.0, 50.0),
+            "slippage_pct": (0.0, 25.0),
+            "gas_fee_usd": (0.0, 50.0),
+            "trailing_stop_pct": (5.0, 80.0),
+            "lp_drain_exit_pct": (10.0, 95.0),
+            "time_stop_hours": (0.5, 168.0),
+            "min_alert_score": (40.0, 99.0),
+            "watchlist_expire_mins": (10.0, 720.0),
+            "entry_expire_hours": (0.5, 48.0),
+        }
+        clean: dict[str, Any] = {}
+        for k, v in (updates or {}).items():
+            if k not in DEFAULT_SETTINGS or v is None:
+                continue
+            default_v = DEFAULT_SETTINGS[k]
+            if isinstance(default_v, bool):
+                clean[k] = bool(v)
+            elif isinstance(default_v, (int, float)):
+                if isinstance(v, bool):
+                    continue
+                try:
+                    fv = float(v)
+                except Exception:
+                    continue
+                if not math.isfinite(fv):
+                    continue
+                lo, hi = num_bounds.get(k, (-1e12, 1e12))
+                fv = max(lo, min(hi, fv))
+                clean[k] = int(round(fv)) if isinstance(default_v, int) else round(fv, 4)
+            elif isinstance(default_v, str):
+                sv = str(v).strip()
+                if k in SECRET_KEYS and (sv == MASK_SENTINEL or sv.startswith("••••••••")):
+                    continue  # Preserve existing stored secret when masked placeholder submitted!
+                if k == "solana_rpc_url" and re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", sv):
+                    sv = f"https://mainnet.helius-rpc.com/?api-key={sv}"
+                clean[k] = sv[:2000]
+
+        # Atomic read-validate-write under self._lock (eliminates concurrent POST /api/settings TOCTOU!)
+        with self._lock, self._conn() as conn:
+            cur = dict(DEFAULT_SETTINGS)
+            for row in conn.execute("SELECT key, value FROM settings").fetchall():
+                if row["key"] in cur:
+                    try:
+                        cur[row["key"]] = json.loads(row["value"])
+                    except Exception:
+                        pass
+
+            eff_min = clean.get("mc_min", cur.get("mc_min", 250000))
+            eff_max = clean.get("mc_max", cur.get("mc_max", 15000000))
+            if eff_min >= eff_max:
+                clean.pop("mc_min", None)
+                clean.pop("mc_max", None)
+
+            # Enforce strictly ascending TP ladder: tp1_mult < tp2_mult < tp3_mult
+            t1 = float(clean.get("tp1_mult", cur.get("tp1_mult", 1.4)))
+            t2 = float(clean.get("tp2_mult", cur.get("tp2_mult", 2.0)))
+            t3 = float(clean.get("tp3_mult", cur.get("tp3_mult", 3.0)))
+            if t1 >= t2:
+                t2 = round(t1 + 0.4, 4)
+                clean["tp2_mult"] = t2
+            if t2 >= t3:
+                t3 = round(t2 + 0.6, 4)
+                clean["tp3_mult"] = t3
+
+            # Enforce min_sl_pct <= max_sl_pct
+            s_min = float(clean.get("min_sl_pct", cur.get("min_sl_pct", 15.0)))
+            s_max = float(clean.get("max_sl_pct", cur.get("max_sl_pct", 24.0)))
+            if s_min > s_max:
+                clean["min_sl_pct"] = round(s_max, 4)
+                clean["max_sl_pct"] = round(s_min, 4)
+
+            for k, v in clean.items():
+                conn.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                    (k, json.dumps(v)),
+                )
+            cur.update(clean)
+        return cur
+
+    # ---- Audits (Pure Mid-Cap, Zero-Junk DB, Anti-Duplicate Entry Siap <-> Paper <-> Riwayat) ----
+
+    def get_audit(self, address: str) -> Optional[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+        return self._row_to_audit(row) if row else None
+
+    def upsert_audit(self, audit: dict[str, Any], preserve_signal_on_reaudit: bool = False, preserve_updated_ts: bool = False) -> bool:
+        now = int(time.time())
+        addr = audit["address"]
+        with self._lock, self._conn() as conn:
+            prev = conn.execute(
+                """
+                SELECT verdict, entry_stage, first_seen_ts, updated_ts, archived, signal_price, signal_mc,
+                       peak_price, peak_mult, armed_ts, triggered_ts, expired_reason
+                FROM audits WHERE address = ?
+                """,
+                (addr,),
+            ).fetchone()
+            has_open_paper = conn.execute(
+                "SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (addr,)
+            ).fetchone() is not None
+            first_seen = prev["first_seen_ts"] if prev else now
+
+            verdict = audit["verdict"]
+            entry_stage = audit.get("entry_stage") or ("ENTRY_TRIGGERED" if verdict == "SCOUT_PASS" else "NONE")
+            expired_reason = ""
+
+            # CRITICAL ANTI-DUPLICATE GUARD: If token already has an OPEN Paper Trade,
+            # NEVER let a re-scan put it back into Entry Siap, Siap Bidik, or Watchlist!
+            if has_open_paper and verdict != "REJECTED":
+                verdict = "ENTERED"
+                entry_stage = "NONE"
+                audit["verdict"] = "ENTERED"
+                audit["entry_stage"] = "NONE"
+                expired_reason = "Sedang aktif di Paper Trade"
+            elif prev and prev["verdict"] == "SCOUT_PASS" and verdict == "SCOUT_PASS":
+                if (prev["entry_stage"] or "") == "ENTRY_TRIGGERED":
+                    entry_stage = "ENTRY_TRIGGERED"
+                    audit["entry_stage"] = "ENTRY_TRIGGERED"
+
+            upgraded_to_triggered = (
+                verdict == "SCOUT_PASS"
+                and entry_stage == "ENTRY_TRIGGERED"
+                and prev is not None
+                and prev["verdict"] == "SCOUT_PASS"
+                and (prev["entry_stage"] or "") != "ENTRY_TRIGGERED"
+            )
+            if (
+                prev
+                and prev["verdict"] in ("SCOUT_PASS", "ENTERED")
+                and (prev["signal_price"] or 0) > 0
+                and verdict in ("SCOUT_PASS", "ENTERED")
+                and not upgraded_to_triggered
+            ):
+                sig_price = float(prev["signal_price"])
+                sig_mc = float(prev["signal_mc"] or audit.get("mc", 0))
+            else:
+                sig_price = float(audit.get("price", 0))
+                sig_mc = float(audit.get("mc", 0))
+
+            cur_p = float(audit.get("price", 0))
+            prev_peak_p = float(prev["peak_price"] or 0) if prev else 0.0
+            same_phase = bool(prev and prev["verdict"] == verdict and not upgraded_to_triggered)
+            peak_p = max(prev_peak_p, cur_p) if same_phase else cur_p
+            peak_m = (peak_p / sig_price) if (sig_price > 0 and peak_p > 0) else 1.0
+            if same_phase:
+                peak_m = max(peak_m, float(prev["peak_mult"] or 1.0))
+
+            # Respect user manual archive (×) during background scans — NEVER fire alerts/auto-paper on archived tokens!
+            archived = 0 if (audit.get("source_tag") in ("manual_audit", "re_audit") or verdict == "ENTERED") else (int(prev["archived"] or 0) if prev else 0)
+            is_new_pass = (
+                (not has_open_paper)
+                and (archived == 0)
+                and (
+                    (verdict == "SCOUT_PASS" and (prev is None or prev["verdict"] != "SCOUT_PASS"))
+                    or upgraded_to_triggered
+                )
+            )
+            armed_ts = int(prev["armed_ts"] or 0) if prev else 0
+            triggered_ts = int(prev["triggered_ts"] or 0) if prev else 0
+            if entry_stage == "ARMED" and (armed_ts == 0 or is_new_pass):
+                armed_ts = now
+            elif entry_stage == "ENTRY_TRIGGERED" and (triggered_ts == 0 or is_new_pass):
+                triggered_ts = now
+            # Prevent passive Watchlist Hemat re-audits from resetting updated_ts and creating immortal Watchlist zombies
+            eff_updated_ts = (
+                int(prev["updated_ts"] or now)
+                if (preserve_updated_ts and prev is not None and prev["verdict"] == "WATCHLIST" and verdict == "WATCHLIST" and archived == 0 and int(prev["updated_ts"] or 0) > 0)
+                else now
+            )
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO audits (
+                    address, symbol, name, logo, supply, verdict, entry_stage, mode,
+                    score, safety_score, fuel_score, price, mc, liquidity, mc_lp_ratio,
+                    holders, bundler_pct, top10_pct, bot_pct, dev_hold_pct, vol_5m, vol_1h,
+                    visiting_count, smart_wallets, kol_wallets, transfer_in_cnt, transfer_in_pct,
+                    source_tag, timing_status, archived, signal_price, signal_mc,
+                    peak_price, peak_mult, expired_reason, armed_ts, triggered_ts,
+                    reasons_json, detail_json, first_seen_ts, updated_ts
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    addr,
+                    audit.get("symbol", "?"),
+                    audit.get("name", ""),
+                    audit.get("logo", ""),
+                    float(audit.get("supply", 0)),
+                    verdict,
+                    entry_stage,
+                    MODE_MIDCAP,
+                    int(audit.get("score", 0)),
+                    int(audit.get("safety_score", 0)),
+                    int(audit.get("fuel_score", 0)),
+                    cur_p,
+                    float(audit.get("mc", 0)),
+                    float(audit.get("liquidity", 0)),
+                    float(audit.get("mc_lp_ratio", 0)),
+                    int(audit.get("holders", 0)),
+                    float(audit.get("bundler_pct", 0)),
+                    float(audit.get("top10_pct", 0)),
+                    float(audit.get("bot_pct", 0)),
+                    float(audit.get("dev_hold_pct", 0)),
+                    float(audit.get("vol_5m", 0)),
+                    float(audit.get("vol_1h", 0)),
+                    int(audit.get("visiting_count", 0)),
+                    int(audit.get("smart_wallets", 0)),
+                    int(audit.get("kol_wallets", 0)),
+                    int(audit.get("transfer_in_cnt", 0)),
+                    float(audit.get("transfer_in_pct", 0)),
+                    audit.get("source_tag", ""),
+                    audit.get("timing_status", "VOL_SEPI"),
+                    archived,
+                    sig_price,
+                    sig_mc,
+                    peak_p,
+                    round(peak_m, 2),
+                    expired_reason,
+                    armed_ts,
+                    triggered_ts,
+                    json.dumps(audit.get("reasons", []), ensure_ascii=False),
+                    json.dumps(audit.get("detail", {}), ensure_ascii=False),
+                    first_seen,
+                    eff_updated_ts,
+                ),
+            )
+            audit["signal_price"] = sig_price
+            audit["signal_mc"] = sig_mc
+            audit["peak_price"] = peak_p
+            audit["peak_mult"] = round(peak_m, 2)
+            audit["entry_stage"] = entry_stage
+            audit["armed_ts"] = armed_ts
+            audit["triggered_ts"] = triggered_ts
+        return is_new_pass
+
+    def update_peak_mult(self, address: str, live_price: float) -> None:
+        if live_price <= 0:
+            return
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT signal_price, price, peak_price, peak_mult FROM audits WHERE address = ?",
+                (address,),
+            ).fetchone()
+            if not row:
+                return
+            base_p = float(row["signal_price"] or row["price"] or 0)
+            prev_peak = float(row["peak_price"] or 0)
+            if live_price <= prev_peak:
+                return
+            new_mult = round(live_price / base_p, 2) if base_p > 0 else float(row["peak_mult"] or 1.0)
+            conn.execute(
+                "UPDATE audits SET peak_price = ?, peak_mult = ? WHERE address = ?",
+                (live_price, max(new_mult, float(row["peak_mult"] or 1.0)), address),
+            )
+
+    def promote_armed_to_triggered(
+        self,
+        address: str,
+        live_price: float,
+        live_mc: float,
+        trigger_note: str,
+        settings: Optional[dict[str, Any]] = None,
+        kline_15m: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        now = int(time.time())
+        cfg = settings if settings is not None else self.get_settings()
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+            if not row or row["verdict"] != "SCOUT_PASS" or row["entry_stage"] != "ARMED" or int(row["archived"] or 0) != 0:
+                return None
+            # Guard: do not promote into Entry Siap if already OPEN in Paper Trade
+            if conn.execute("SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (address,)).fetchone():
+                conn.execute(
+                    "UPDATE audits SET verdict='ENTERED', entry_stage='NONE', updated_ts=? WHERE address=?",
+                    (now, address),
+                )
+                return None
+            detail = json.loads(row["detail_json"] or "{}")
+            p = live_price if live_price > 0 else float(row["price"] or 0)
+            m = live_mc if live_mc > 0 else float(row["mc"] or 0)
+            if isinstance(kline_15m, dict) and int(kline_15m.get("candles") or 0) >= 8 and float(kline_15m.get("support_12h") or 0) > 0:
+                detail["kline_15m"] = kline_15m
+                if kline_15m.get("trend_12h"):
+                    detail["trend_12h"] = str(kline_15m["trend_12h"])
+            detail["timing_status"] = "SIAP_ENTRY"
+            detail["timing_note"] = trigger_note
+            detail["sniper_note"] = trigger_note
+            detail["hold_tag"] = ""
+            detail["overextended_guard"] = False
+            detail["near_resistance_guard"] = False
+            fresh_plan = build_trade_plan(p, m, cfg, kline_15m=detail.get("kline_15m"))
+            detail["plan"] = fresh_plan
+            detail["sl_source"] = fresh_plan.get("sl_source", "FIXED")
+            conn.execute(
+                """
+                UPDATE audits SET
+                    entry_stage='ENTRY_TRIGGERED', timing_status='SIAP_ENTRY',
+                    price=?, mc=?, signal_price=?, signal_mc=?, peak_price=?, peak_mult=1.0,
+                    triggered_ts=?, detail_json=?, updated_ts=?
+                WHERE address=?
+                """,
+                (p, m, p, m, p, now, json.dumps(detail, ensure_ascii=False), now, address),
+            )
+            updated = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+        return self._row_to_audit(updated) if updated else None
+
+    def expire_audit(
+        self,
+        address: str,
+        reason: str,
+        expected_verdict: Optional[str] = None,
+        expected_stage: Optional[str] = None,
+        expected_updated_ts: Optional[int] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Move Batal Bidik, dead Watchlist, or expired Entry Siap into Riwayat (atomic CAS guards prevent async race clobbers!)."""
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+            if not row:
+                return None
+            # Atomic race guard: if token has an OPEN Paper Trade, keep verdict='ENTERED' (never leak to Riwayat!)
+            if conn.execute("SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (address,)).fetchone():
+                conn.execute(
+                    "UPDATE audits SET verdict='ENTERED', entry_stage='NONE', archived=0, updated_ts=? WHERE address=?",
+                    (now, address),
+                )
+                return None
+            if expected_verdict is not None and row["verdict"] != expected_verdict:
+                return None
+            if expected_stage is not None and (row["entry_stage"] or "") != expected_stage:
+                return None
+            if expected_updated_ts is not None and int(row["updated_ts"] or 0) != int(expected_updated_ts):
+                return None
+            reasons = json.loads(row["reasons_json"] or "[]")
+            detail = json.loads(row["detail_json"] or "{}")
+            detail["sniper_note"] = reason
+            new_reasons = [reason] + [x for x in reasons if x != reason]
+            conn.execute(
+                """
+                UPDATE audits SET
+                    verdict='EXPIRED', entry_stage='NONE', armed_ts=0, triggered_ts=0,
+                    expired_reason=?, reasons_json=?, detail_json=?, updated_ts=?
+                WHERE address=?
+                """,
+                (reason, json.dumps(new_reasons, ensure_ascii=False), json.dumps(detail, ensure_ascii=False), now, address),
+            )
+            updated = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+        return self._row_to_audit(updated) if updated else None
+
+    def disarm_audit(self, address: str, reason: str) -> Optional[dict[str, Any]]:
+        return self.expire_audit(address, reason, expected_verdict="SCOUT_PASS", expected_stage="ARMED")
+
+    def restore_audit(self, address: str) -> Optional[dict[str, Any]]:
+        """Restore a token from Riwayat back to Watchlist with clean hold_tag & fresh non-misleading reason."""
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+            if not row:
+                return None
+            if conn.execute("SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (address,)).fetchone():
+                return self._row_to_audit(row)
+            detail = json.loads(row["detail_json"] or "{}")
+            detail["hold_tag"] = "PANTAU"
+            detail["sniper_note"] = ""
+            clean_reasons = ["Dipulihkan manual dari Riwayat — klik Re-Audit untuk evaluasi terbaru"]
+            conn.execute(
+                """
+                UPDATE audits SET
+                    archived=0, verdict='WATCHLIST', entry_stage='NONE', expired_reason='',
+                    reasons_json=?, detail_json=?, armed_ts=0, triggered_ts=0, updated_ts=?
+                WHERE address=?
+                """,
+                (json.dumps(clean_reasons, ensure_ascii=False), json.dumps(detail, ensure_ascii=False), now, address),
+            )
+            updated = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
+        return self._row_to_audit(updated) if updated else None
+
+    def clear_rejected(self) -> int:
+        with self._lock, self._conn() as conn:
+            return conn.execute("DELETE FROM audits WHERE verdict='REJECTED'").rowcount
+
+    def cleanup_old_records(self) -> dict[str, int]:
+        """24/7 SQLite maintenance: purge any REJECTED/legacy rows & prune EXPIRED or archived rows > 72h."""
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            c1 = conn.execute("DELETE FROM audits WHERE verdict='REJECTED' OR mode='trenches_10x'").rowcount
+            c2 = conn.execute(
+                "DELETE FROM audits WHERE (verdict='EXPIRED' OR (archived=1 AND verdict!='ENTERED')) AND updated_ts < ?",
+                (now - 72 * 3600,),
+            ).rowcount
+        return {"deleted_rejected": c1, "deleted_expired": c2}
+
+    def update_sniper_note(self, address: str, note: str) -> None:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT verdict, entry_stage, detail_json FROM audits WHERE address = ?", (address,)
+            ).fetchone()
+            if not row or row["verdict"] != "SCOUT_PASS" or row["entry_stage"] != "ARMED":
+                return
+            detail = json.loads(row["detail_json"] or "{}")
+            if detail.get("sniper_note") == note:
+                return
+            detail["sniper_note"] = note
+            conn.execute(
+                "UPDATE audits SET detail_json=? WHERE address=?",
+                (json.dumps(detail, ensure_ascii=False), address),
+            )
+
+    def set_archived(self, address: str, archived: bool = True) -> None:
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            conn.execute(
+                "UPDATE audits SET archived = ?, updated_ts = ? WHERE address = ?",
+                (1 if archived else 0, now, address),
+            )
+
+    def list_audits(
+        self,
+        verdict: str,
+        limit: int = 50,
+        include_archived: bool = False,
+        entry_stage: Optional[str] = None,
+        max_age_sec: Optional[int] = None,
+    ) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            clauses = ["verdict = ?"]
+            params: list[Any] = [verdict]
+            if not include_archived:
+                clauses.append("archived = 0")
+            if entry_stage is not None:
+                clauses.append("entry_stage = ?")
+                params.append(entry_stage)
+            if max_age_sec is not None and max_age_sec > 0:
+                clauses.append("updated_ts >= ?")
+                params.append(int(time.time()) - int(max_age_sec))
+            params.append(limit)
+            sql = f"SELECT * FROM audits WHERE {' AND '.join(clauses)} ORDER BY updated_ts DESC LIMIT ?"
+            rows = conn.execute(sql, tuple(params)).fetchall()
+        return [self._row_to_audit(r) for r in rows]
+
+    def list_history(self, limit: int = 60) -> list[dict[str, Any]]:
+        """Return EXPIRED tokens + manually archived non-entered tokens for Riwayat tab."""
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM audits
+                WHERE verdict = 'EXPIRED' OR (archived = 1 AND verdict NOT IN ('REJECTED', 'ENTERED'))
+                ORDER BY updated_ts DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [self._row_to_audit(r) for r in rows]
+
+    def pipeline_counts(self) -> dict[str, int]:
+        with self._lock, self._conn() as conn:
+            watch = conn.execute("SELECT COUNT(*) FROM audits WHERE verdict = 'WATCHLIST' AND archived = 0").fetchone()[0]
+            armed = conn.execute(
+                "SELECT COUNT(*) FROM audits WHERE verdict = 'SCOUT_PASS' AND entry_stage = 'ARMED' AND archived = 0"
+            ).fetchone()[0]
+            sigs = conn.execute(
+                "SELECT COUNT(*) FROM audits WHERE verdict = 'SCOUT_PASS' AND entry_stage = 'ENTRY_TRIGGERED' AND archived = 0"
+            ).fetchone()[0]
+            hist = conn.execute(
+                "SELECT COUNT(*) FROM audits WHERE verdict = 'EXPIRED' OR (archived = 1 AND verdict NOT IN ('REJECTED', 'ENTERED'))"
+            ).fetchone()[0]
+            winners_2x = conn.execute(
+                "SELECT COUNT(*) FROM audits WHERE peak_mult >= 2.0 AND verdict IN ('SCOUT_PASS','WATCHLIST','ENTERED','EXPIRED')"
+            ).fetchone()[0]
+        return {
+            "watchlist": watch,
+            "armed": armed,
+            "signals": sigs,
+            "history": hist,
+            "winners_2x": winners_2x,
+        }
+
+    def _row_to_audit(self, row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["reasons"] = json.loads(d.pop("reasons_json", "[]") or "[]")
+        d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+        d["hold_tag"] = str(d["detail"].get("hold_tag") or "")
+        return d
+
+    # ---- Paper Trading V4.0 (Pure Mid-Cap, Atomic Entry->ENTERED & Close->EXPIRED) ----
+
+    def _compute_available_cash(self, conn: sqlite3.Connection, start_budget: float) -> float:
+        rows = conn.execute("SELECT initial_usd, realized_usd, fee_usd FROM paper_trades").fetchall()
+        delta = sum(float(r["realized_usd"] or 0) - float(r["initial_usd"] or 0) - float(r["fee_usd"] or 0) for r in rows)
+        return round(start_budget + delta, 2)
+
+    def _mark_audit_closed_tx(self, conn: sqlite3.Connection, address: str, close_reason: str, now: int) -> None:
+        """Transition ENTERED (or lingering SCOUT_PASS) audit cleanly into EXPIRED (Riwayat) on trade close."""
+        row = conn.execute("SELECT verdict, reasons_json, detail_json FROM audits WHERE address = ?", (address,)).fetchone()
+        if not row:
+            return
+        if row["verdict"] not in ("ENTERED", "SCOUT_PASS"):
+            return
+        exp_msg = f"Selesai Paper Trade: {close_reason}"
+        reasons = json.loads(row["reasons_json"] or "[]")
+        detail = json.loads(row["detail_json"] or "{}")
+        detail["sniper_note"] = exp_msg
+        new_reasons = [exp_msg] + [x for x in reasons if x != exp_msg]
+        conn.execute(
+            """
+            UPDATE audits SET
+                verdict='EXPIRED', entry_stage='NONE', armed_ts=0, triggered_ts=0,
+                expired_reason=?, reasons_json=?, detail_json=?, updated_ts=?
+            WHERE address=?
+            """,
+            (exp_msg, json.dumps(new_reasons, ensure_ascii=False), json.dumps(detail, ensure_ascii=False), now, address),
+        )
+
+    def has_recent_closed_paper(self, address: str, within_sec: int = 7200) -> bool:
+        """Prevent recently closed Paper Trades from immediately popping back into Entry Siap."""
+        cutoff = int(time.time()) - max(60, int(within_sec))
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT id FROM paper_trades WHERE address = ? AND status != 'OPEN' AND close_ts >= ?",
+                (address, cutoff),
+            ).fetchone()
+        return row is not None
+
+    def open_paper_trade(
+        self,
+        audit: dict[str, Any],
+        settings: dict[str, Any],
+        live_price: float = 0.0,
+        live_mc: float = 0.0,
+        live_liq: Optional[float] = None,
+        is_auto: bool = False,
+    ) -> Optional[dict[str, Any]]:
+        self.last_paper_error = ""
+        addr = audit["address"]
+        if (not math.isfinite(float(live_price))) or (not math.isfinite(float(live_mc))) or (live_liq is not None and not math.isfinite(float(live_liq))):
+            self.last_paper_error = "Data harga/MC/LP live tidak valid (NaN/Inf)."
+            return None
+        raw_price = live_price if live_price > 0 else float(audit.get("price", 0))
+        mc = live_mc if live_mc > 0 else float(audit.get("mc", 0))
+        liq = float(live_liq) if (live_liq is not None) else float(audit.get("liquidity", 0))
+        if not math.isfinite(raw_price) or raw_price <= 0:
+            self.last_paper_error = "Harga token belum tersedia."
+            return None
+        if live_liq is not None and liq <= 0.0:
+            self.last_paper_error = "LP live token $0 (indikasi rug pull — posisi tidak dibuka)."
+            return None
+        mc_min = float(settings.get("mc_min", 250000))
+        min_liq = float(settings.get("min_liquidity", 30000))
+        if mc > 0 and mc_min > 0 and mc < mc_min * 0.90:
+            self.last_paper_error = f"Entry dibatalkan: MC jatuh di bawah batas Mid-Cap (${mc:,.0f} < ${mc_min * 0.90:,.0f})."
+            return None
+        if min_liq > 0 and (live_liq is not None or liq > 0) and liq < min_liq * 0.85:
+            self.last_paper_error = f"Entry dibatalkan: LP live terlalu tipis (${liq:,.0f} < ${min_liq * 0.85:,.0f})."
+            return None
+        if is_auto and settings.get("skip_falling_knife_paper", True) and audit.get("timing_status") == "PISAU_JATUH":
+            self.last_paper_error = "Skip auto-entry: timing status masih PISAU JATUH."
+            return None
+
+        now = int(time.time())
+        base_size = float(settings.get("scout_size_usd", 35.0))
+        max_open = int(settings.get("max_open_paper", 4))
+        sl_pct_num = float(settings.get("sl_pct", 20.0))
+        sl_pct = sl_pct_num / 100.0
+        base_slip_pct = max(0.0, float(settings.get("slippage_pct", 1.5)))
+        dyn_slip = bool(settings.get("dynamic_slippage", True))
+        liq_for_slip: Optional[float] = liq if (live_liq is not None or liq > 0.0) else None
+        slip_pct = compute_effective_slippage(base_slip_pct, base_size, liq_for_slip, dynamic=dyn_slip)
+        gas_fee = max(0.0, float(settings.get("gas_fee_usd", 0.35)))
+        start_budget = float(settings.get("paper_starting_budget", 150.0))
+
+        # V4.2 Align Paper SL (Dynamic Support) + Adaptive TP (by MC/Resistance) + Equal-Risk Sizing
+        dyn_sl = bool(settings.get("dynamic_support_sl", True))
+        min_s = float(settings.get("min_sl_pct", 15.0))
+        max_s = float(settings.get("max_sl_pct", 24.0))
+        if min_s > max_s:
+            min_s, max_s = max_s, min_s
+        detail = audit.get("detail") or {}
+        k15 = detail.get("kline_15m") if isinstance(detail.get("kline_15m"), dict) else None
+
+        def _compute_entry_levels(eff_slip: float) -> tuple[float, float, float, float, float, float, float]:
+            ep = raw_price * (1.0 + eff_slip)
+            emc = mc * (1.0 + eff_slip) if mc > 0 else 0.0
+            po = build_trade_plan(ep, emc, settings, kline_15m=k15)
+            slp = ep * (1.0 - sl_pct)
+            if dyn_sl:
+                if k15 and float(k15.get("support_12h") or 0.0) > 0:
+                    slp = float(po.get("sl_price") or slp)
+                else:
+                    plan_obj = detail.get("plan") or {}
+                    plan_sl = float(plan_obj.get("sl_price") or 0.0)
+                    plan_src = str(plan_obj.get("sl_source") or "")
+                    lo_cap = ep * (1.0 - max_s / 100.0)
+                    hi_cap = ep * (1.0 - min_s / 100.0)
+                    if plan_src in ("SUPPORT_12H", "MAX_SL_CAP") and plan_sl > 0 and lo_cap <= plan_sl <= hi_cap:
+                        slp = plan_sl
+            t1 = float(po.get("tp1_price") or (ep * float(settings.get("tp1_mult", 1.4))))
+            t2 = float(po.get("tp2_price") or (ep * float(settings.get("tp2_mult", 2.0))))
+            t3 = float(po.get("tp3_price") or (ep * float(settings.get("tp3_mult", 3.0))))
+            esl = ((ep - slp) / ep * 100.0) if (ep > 0 and slp > 0) else sl_pct_num
+            return ep, emc, slp, t1, t2, t3, esl
+
+        eff_entry_p, eff_entry_mc, sl_price, tp1_price, tp2_price, tp3_price, eff_sl_pct = _compute_entry_levels(slip_pct)
+        equal_risk = bool(settings.get("equal_risk_sizing", True))
+        size = compute_position_size_usd(base_size, eff_sl_pct, ref_sl_pct=sl_pct_num, equal_risk=equal_risk)
+
+        rev_hours = max(0.0, float(settings.get("revenge_cooldown_hours", 12.0)))
+        lp_drain_hours = max(24.0, rev_hours)
+
+        with self._lock, self._conn() as conn:
+            existing = conn.execute(
+                "SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (addr,)
+            ).fetchone()
+            if existing:
+                self.last_paper_error = "Sudah ada posisi OPEN untuk CA ini."
+                return None
+
+            # V4.2 Flexible Anti-Revenge Cooldown (SL / Time-Stop / losing Soft-BEP; strictly >= 24h for LP-Drain!)
+            if is_auto:
+                revenge = conn.execute(
+                    """
+                    SELECT
+                        MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
+                        MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_TIMESTOP')
+                                   OR (status = 'CLOSED_BEP' AND (realized_usd - initial_usd - fee_usd) < 0)
+                                 THEN close_ts END) AS last_sl_ts
+                    FROM paper_trades
+                    WHERE address = ? AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP')
+                    """,
+                    (addr,),
+                ).fetchone()
+                if revenge:
+                    last_lpd = revenge["last_lp_drain"]
+                    last_sl = revenge["last_sl_ts"]
+                    if last_lpd and ((now - int(last_lpd)) / 3600.0) < lp_drain_hours:
+                        self.last_paper_error = f"Anti-Revenge Cooldown {lp_drain_hours:.0f}j: koin ini baru saja kena LP-Drain."
+                        return None
+                    if last_sl and rev_hours > 0 and ((now - int(last_sl)) / 3600.0) < rev_hours:
+                        self.last_paper_error = f"Anti-Revenge Cooldown {rev_hours:.0f}j: koin ini baru saja kena SL/Time-Stop."
+                        return None
+
+            open_cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM paper_trades WHERE status = 'OPEN'"
+            ).fetchone()["c"]
+            if open_cnt >= max_open:
+                self.last_paper_error = f"Kuota posisi terbuka penuh ({open_cnt}/{max_open})."
+                return None
+
+            avail_cash = self._compute_available_cash(conn, start_budget)
+            # If Equal-Risk scaled size above base_size, gracefully floor-cap to available cash when base_size is affordable
+            if size > base_size and avail_cash >= (base_size + gas_fee) and avail_cash < (size + gas_fee):
+                size = math.floor((avail_cash - gas_fee) * 100.0) / 100.0
+            needed = size + gas_fee
+            if avail_cash < needed:
+                self.last_paper_error = f"Kas simulasi tidak cukup (${avail_cash:.2f} < ${needed:.2f})."
+                return None
+
+            # Re-price dynamic entry slippage using actual Equal-Risk / cash-capped size (Audit Fix #6)
+            if dyn_slip and abs(size - base_size) > 0.01:
+                slip_pct = compute_effective_slippage(base_slip_pct, size, liq_for_slip, dynamic=True)
+                eff_entry_p, eff_entry_mc, sl_price, tp1_price, tp2_price, tp3_price, eff_sl_pct = _compute_entry_levels(slip_pct)
+
+            init_events: list[dict[str, Any]] = []
+            _append_trade_event(
+                init_events, now, "ENTRY", eff_entry_p, 1.0,
+                f"Buka posisi ${size:.2f} @ MC ${eff_entry_mc:,.0f} (SL -{eff_sl_pct:.1f}%, slip {slip_pct*100:.2f}%)",
+            )
+            cur = conn.execute(
+                """
+                INSERT INTO paper_trades (
+                    address, symbol, name, status, entry_ts, entry_price, entry_mc,
+                    current_price, current_mc, peak_price, peak_mult,
+                    initial_usd, remaining_frac, realized_usd,
+                    sl_price, tp1_price, tp2_price, tp3_price,
+                    tp1_hit, tp2_hit, tp3_hit, last_update_ts,
+                    source_tag, entry_score, mode, entry_liq, fee_usd, trailing_stop_price, entry_stage, soft_bep_hit, events_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,?,?,?,?,?,?,0.0,?,0,?)
+                """,
+                (
+                    addr,
+                    audit.get("symbol", "?"),
+                    audit.get("name", ""),
+                    "OPEN",
+                    now,
+                    eff_entry_p,
+                    eff_entry_mc,
+                    raw_price,
+                    mc,
+                    raw_price,
+                    1.0,
+                    size,
+                    1.0,
+                    0.0,
+                    sl_price,
+                    tp1_price,
+                    tp2_price,
+                    tp3_price,
+                    now,
+                    str(audit.get("source_tag", "")),
+                    int(audit.get("score", 0)),
+                    MODE_MIDCAP,
+                    liq,
+                    gas_fee,
+                    str(audit.get("entry_stage", "ENTRY_TRIGGERED")),
+                    json.dumps(init_events, ensure_ascii=False),
+                ),
+            )
+            # Atomic Anti-Duplicate: remove immediately from Entry Siap / Siap Bidik / Watchlist!
+            conn.execute(
+                """
+                UPDATE audits SET
+                    verdict='ENTERED', entry_stage='NONE', archived=0,
+                    expired_reason='Sedang aktif di Paper Trade', updated_ts=?
+                WHERE address=?
+                """,
+                (now, addr),
+            )
+            row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (cur.lastrowid,)).fetchone()
+        return _hydrate_paper_row(row) if row else None
+
+    def get_open_paper_trades(self) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                "SELECT * FROM paper_trades WHERE status = 'OPEN' ORDER BY entry_ts DESC"
+            ).fetchall()
+        return [_hydrate_paper_row(r) for r in rows]
+
+    def hydrate_paper_rows(self, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [_hydrate_paper_row(r, hydrate_events=True) for r in rows]
+
+    def list_all_paper_trades(self, limit: Optional[int] = 80, hydrate_events: bool = True) -> list[dict[str, Any]]:
+        with self._lock, self._conn() as conn:
+            if limit is None:
+                rows = conn.execute(
+                    "SELECT * FROM paper_trades ORDER BY CASE WHEN status='OPEN' THEN 0 ELSE 1 END, entry_ts DESC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM paper_trades ORDER BY CASE WHEN status='OPEN' THEN 0 ELSE 1 END, entry_ts DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+        return [_hydrate_paper_row(r, hydrate_events=hydrate_events) for r in rows]
+
+    def update_paper_trade_price(
+        self,
+        trade_id: int,
+        price: float,
+        mc: float,
+        live_liq: Optional[float] = None,
+        live_vol_1h: Optional[float] = None,
+        settings: Optional[dict[str, Any]] = None,
+        sl_min_confirm_sec: float = 0.0,
+    ) -> Optional[dict[str, Any]]:
+        if not math.isfinite(price) or price <= 0:
+            return None
+        now = int(time.time())
+        cfg = settings or {}
+        base_slip_pct = max(0.0, float(cfg.get("slippage_pct", 1.5)))
+        dyn_slip = bool(cfg.get("dynamic_slippage", True))
+        gas_fee = max(0.0, float(cfg.get("gas_fee_usd", 0.35)))
+        trail_pct = max(5.0, float(cfg.get("trailing_stop_pct", 18.0))) / 100.0
+        post_tp1_bep_pct = float(cfg.get("post_tp1_bep_pct", 3.0))
+        post_tp1_trl_mult = max(0.0, float(cfg.get("post_tp1_trailing_mult", 1.55)))
+        post_tp1_trl_pct = max(5.0, float(cfg.get("post_tp1_trailing_pct", 16.0))) / 100.0
+        lp_drain_pct = max(10.0, float(cfg.get("lp_drain_exit_pct", 40.0))) / 100.0
+        time_stop_sec = max(0.5, float(cfg.get("time_stop_hours", 12.0))) * 3600.0
+        dead_vol_1h = max(500.0, float(cfg.get("min_watchlist_vol_1h", 3000.0)))
+        soft_bep_pct = max(0.0, float(cfg.get("soft_bep_trigger_pct", 20.0)))
+
+        events: list[str] = []
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+            if not row or row["status"] != "OPEN":
+                self._sl_strikes.pop(trade_id, None)
+                return None
+            t = dict(row)
+            entry_p = t["entry_price"]
+            mult = price / entry_p if entry_p > 0 else 1.0
+            peak_p = max(t["peak_price"], price)
+            peak_m = max(t["peak_mult"], mult)
+            rem = t["remaining_frac"]
+            realized = t["realized_usd"]
+            fee_usd = float(t.get("fee_usd") or 0.0)
+            init_usd = t["initial_usd"]
+            sl_price = float(t["sl_price"])
+            tp1_hit, tp2_hit, tp3_hit = t["tp1_hit"], t["tp2_hit"], t["tp3_hit"]
+            soft_bep_hit = int(t.get("soft_bep_hit") or 0)
+            trailing_p = float(t.get("trailing_stop_price") or 0.0)
+            entry_liq = float(t.get("entry_liq") or 0.0)
+            eff_liq_slip: Optional[float] = float(live_liq) if (live_liq is not None) else (entry_liq if entry_liq > 0.0 else None)
+            status = "OPEN"
+            close_ts = None
+            close_reason = None
+
+            events_log: list[dict[str, Any]] = []
+            raw_ev = t.get("events_json")
+            if isinstance(raw_ev, str) and raw_ev.strip():
+                try:
+                    parsed_ev = json.loads(raw_ev)
+                    if isinstance(parsed_ev, list):
+                        events_log = [x for x in parsed_ev if isinstance(x, dict)]
+                except Exception:
+                    events_log = []
+            if not events_log:
+                events_log = _seed_legacy_events(t, include_exit=False)
+
+            def _sell_mult(sell_frac: float, *, is_panic: bool = False, is_lp_drain: bool = False) -> tuple[float, float]:
+                s_usd = init_usd * max(0.0, sell_frac) * mult
+                s_slip = compute_effective_slippage(
+                    base_slip_pct, s_usd, eff_liq_slip,
+                    dynamic=dyn_slip, is_panic=is_panic, is_lp_drain=is_lp_drain,
+                )
+                return ((price * (1.0 - s_slip)) / entry_p if entry_p > 0 else 1.0), s_slip
+
+            tp1_ratio = (float(t.get("tp1_price") or 0.0) / entry_p) if entry_p > 0 else 1.4
+            raw_bep_mult = 1.0 + (post_tp1_bep_pct / 100.0)
+            bep_floor_mult = min(raw_bep_mult, max(0.96, tp1_ratio * 0.95)) if tp1_ratio > 1.02 else raw_bep_mult
+
+            if not tp1_hit and price >= t["tp1_price"] and rem > 0:
+                sell_frac = min(0.50, rem)
+                sm_tp1, slip_tp1 = _sell_mult(sell_frac)
+                realized += init_usd * sell_frac * sm_tp1
+                fee_usd += gas_fee
+                rem = max(0.0, rem - sell_frac)
+                tp1_hit = 1
+                sl_price = max(sl_price, entry_p * bep_floor_mult)
+                self._sl_strikes.pop(trade_id, None)
+                bep_lbl = ((sl_price / entry_p) - 1.0) * 100.0 if entry_p > 0 else (bep_floor_mult - 1.0) * 100.0
+                ev_tp1 = f"TP1 tercapai ({mult:.2f}x)! Kunci profit 50% & SL pindah BEP bersih ({bep_lbl:+.1f}%, slip {slip_tp1*100:.1f}%)"
+                events.append(ev_tp1)
+                _append_trade_event(events_log, now, "TP1", price, mult, ev_tp1)
+
+            # V4.2 Soft Breakeven Guard: arm ONLY when live mult actually reaches threshold (prevents retroactive ambush!)
+            eff_soft_bep_pct = soft_bep_pct
+            if eff_soft_bep_pct > 0.0 and entry_p > 0 and float(t.get("tp1_price") or 0.0) > entry_p:
+                tp1_gain_pct = ((float(t["tp1_price"]) / entry_p) - 1.0) * 100.0
+                if eff_soft_bep_pct >= tp1_gain_pct:
+                    eff_soft_bep_pct = round(max(6.0, tp1_gain_pct * 0.65), 1)
+            if (
+                not tp1_hit
+                and not soft_bep_hit
+                and eff_soft_bep_pct > 0.0
+                and entry_p > 0
+                and mult >= (1.0 + eff_soft_bep_pct / 100.0)
+            ):
+                soft_sl = entry_p * 0.97
+                if soft_sl > sl_price:
+                    sl_price = soft_sl
+                    soft_bep_hit = 1
+                    self._sl_strikes.pop(trade_id, None)
+                    ev_sb = f"Soft BEP aktif (Live {mult:.2f}x >= +{eff_soft_bep_pct:.0f}%)! SL naik ke -3% dari entry"
+                    events.append(ev_sb)
+                    _append_trade_event(events_log, now, "SOFT_BEP", price, mult, ev_sb)
+
+            if not tp2_hit and price >= t["tp2_price"] and rem > 0:
+                sell_frac = min(0.25, rem)
+                sm_tp2, slip_tp2 = _sell_mult(sell_frac)
+                realized += init_usd * sell_frac * sm_tp2
+                fee_usd += gas_fee
+                rem = max(0.0, rem - sell_frac)
+                tp2_hit = 1
+                trailing_p = max(trailing_p, sl_price, price * (1.0 - trail_pct))
+                ev_tp2 = f"TP2 tercapai ({mult:.2f}x)! Kunci 25% & Trailing Stop -{trail_pct*100:.0f}% aktif (slip {slip_tp2*100:.1f}%)"
+                events.append(ev_tp2)
+                _append_trade_event(events_log, now, "TP2", price, mult, ev_tp2)
+
+            if not tp3_hit and price >= t["tp3_price"] and rem > 0:
+                sm_tp3, _ = _sell_mult(rem)
+                realized += init_usd * rem * sm_tp3
+                fee_usd += gas_fee
+                rem = 0.0
+                tp3_hit = 1
+                status = "CLOSED_TP3"
+                close_ts = now
+                close_reason = f"TP3 MOONBAG ({mult:.2f}x)!"
+                events.append(close_reason)
+                _append_trade_event(events_log, now, "TP3", price, mult, close_reason)
+
+            # V4.3 Trailing Ratchet (Audit Fixes #1 & #5): ratchet strictly from live price via max() (zero 2-tick retroactive ambush!)
+            if tp2_hit and status == "OPEN":
+                trailing_p = max(trailing_p, sl_price, price * (1.0 - trail_pct))
+            elif tp1_hit and not tp2_hit and status == "OPEN":
+                if trailing_p > 0.0:
+                    trailing_p = max(trailing_p, sl_price, price * (1.0 - post_tp1_trl_pct))
+                elif post_tp1_trl_mult > 0.0:
+                    eff_pt1_trig = max(post_tp1_trl_mult, tp1_ratio + 0.05) if tp1_ratio > 1.0 else post_tp1_trl_mult
+                    if mult >= eff_pt1_trig:
+                        trailing_p = max(sl_price, price * (1.0 - post_tp1_trl_pct))
+                        ev_pt1 = (
+                            f"Trailing pasca-TP1 aktif (Live {mult:.2f}x >= {eff_pt1_trig:.2f}x)! "
+                            f"Kawal sisa 50% -{post_tp1_trl_pct*100:.0f}% dari peak"
+                        )
+                        events.append(ev_pt1)
+                        _append_trade_event(events_log, now, "POST_TP1_TRL", price, mult, ev_pt1)
+
+            if status == "OPEN" and rem > 0:
+                if entry_liq > 0 and live_liq is not None and live_liq <= entry_liq * (1.0 - lp_drain_pct):
+                    drop_p = max(0.0, (1.0 - live_liq / entry_liq) * 100.0)
+                    sm_lpd, slip_lpd = _sell_mult(rem, is_panic=True, is_lp_drain=True)
+                    realized += init_usd * rem * sm_lpd
+                    fee_usd += gas_fee
+                    rem = 0.0
+                    status = "CLOSED_LP_DRAIN"
+                    close_ts = now
+                    close_reason = f"Emergency Exit: LP bocor -{drop_p:.0f}% (${entry_liq:,.0f} -> ${live_liq:,.0f}, slip {slip_lpd*100:.1f}%)"
+                    events.append(close_reason)
+                    _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                elif (tp1_hit or tp2_hit) and trailing_p > 0 and price <= trailing_p:
+                    sm_trl, slip_trl = _sell_mult(rem)
+                    realized += init_usd * rem * sm_trl
+                    fee_usd += gas_fee
+                    rem = 0.0
+                    status = "CLOSED_TRAILING"
+                    close_ts = now
+                    trl_lbl = "pasca-TP2" if tp2_hit else "pasca-TP1"
+                    close_reason = f"Trailing Stop {trl_lbl} terkunci @ {mult:.2f}x (Peak {peak_m:.2f}x, slip {slip_trl*100:.1f}%)"
+                    events.append(close_reason)
+                    _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                elif not tp1_hit and price <= sl_price:
+                    # V4.2 Anti-Wick 2-Tick + Time-Separated SL Confirmation (instant exit on extreme crash!)
+                    if soft_bep_hit:
+                        extreme_p = sl_price * 0.92
+                    else:
+                        extreme_p = max(sl_price * 0.92, entry_p - max(0.0, entry_p - sl_price) * 1.35)
+                    now_m = time.monotonic()
+                    prev_s, first_m = self._sl_strikes.get(trade_id, (0, now_m))
+                    strikes = prev_s + 1
+                    self._sl_strikes[trade_id] = (strikes, first_m)
+                    sustained = (strikes >= 2) and ((now_m - first_m) >= max(0.0, float(sl_min_confirm_sec)))
+                    if price <= extreme_p or sustained:
+                        is_clean_sb = bool(soft_bep_hit and price >= entry_p * 0.92)
+                        sm_sl, slip_sl = _sell_mult(rem, is_panic=(not is_clean_sb))
+                        realized += init_usd * rem * sm_sl
+                        fee_usd += gas_fee
+                        rem = 0.0
+                        close_ts = now
+                        if is_clean_sb:
+                            status = "CLOSED_BEP"
+                            close_reason = f"Soft BEP melindungi modal ({(mult - 1.0)*100:+.1f}%, Peak {peak_m:.2f}x)"
+                        elif soft_bep_hit:
+                            status = "CLOSED_SL"
+                            close_reason = f"Soft BEP Gap-Down ({(mult - 1.0)*100:+.1f}%, Peak {peak_m:.2f}x, slip {slip_sl*100:.1f}%)"
+                        else:
+                            status = "CLOSED_SL"
+                            close_reason = f"Cut Loss ({(mult - 1.0)*100:.1f}%, slip {slip_sl*100:.1f}%)"
+                        events.append(close_reason)
+                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                elif tp1_hit and price <= (sl_price if sl_price > 0 else entry_p * 0.96):
+                    sm_bep, _ = _sell_mult(rem)
+                    realized += init_usd * rem * sm_bep
+                    fee_usd += gas_fee
+                    rem = 0.0
+                    status = "CLOSED_BEP"
+                    close_ts = now
+                    final_net = realized - init_usd - fee_usd
+                    if final_net >= 0:
+                        close_reason = f"Moonbag ditutup di BEP bersih @ {mult:.2f}x (Profit terjaga pasca TP1)"
+                    else:
+                        close_reason = f"Moonbag ditutup pasca TP1 @ {mult:.2f}x (Gap-down)"
+                    events.append(close_reason)
+                    _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                else:
+                    # Price cleanly above SL -> reset Anti-Wick strike counter
+                    self._sl_strikes.pop(trade_id, None)
+                    # V4.2 Smart Time-Stop: 12h closes red/stagnant; 24h closes < +12% or low vol; 36h hard backstop prevents permanent slot locks!
+                    age_sec = now - int(t["entry_ts"])
+                    if not tp1_hit and age_sec >= time_stop_sec:
+                        stagnant_12h = (
+                            (mult < 1.0)
+                            or (
+                                mult < 1.05
+                                and (peak_m < 1.15 or live_vol_1h is None or live_vol_1h < dead_vol_1h * 2.0)
+                            )
+                        )
+                        expired_24h = (age_sec >= time_stop_sec * 2.0) and (
+                            mult < 1.12 or (live_vol_1h is not None and live_vol_1h < dead_vol_1h * 2.0)
+                        )
+                        hard_36h = age_sec >= time_stop_sec * 3.0
+                        if stagnant_12h or expired_24h or hard_36h:
+                            sm_ts, _ = _sell_mult(rem)
+                            realized += init_usd * rem * sm_ts
+                            fee_usd += gas_fee
+                            rem = 0.0
+                            status = "CLOSED_TIMESTOP"
+                            close_ts = now
+                            hrs = int(round(age_sec / 3600.0))
+                            lbl_ts = "stagnan" if stagnant_12h else ("lanjutan" if expired_24h else "batas maks")
+                            close_reason = f"Time-Stop {hrs}j ({lbl_ts} {(mult - 1.0)*100:+.1f}%, Peak {peak_m:.2f}x)"
+                            events.append(close_reason)
+                            _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+
+            if status != "OPEN":
+                self._sl_strikes.pop(trade_id, None)
+
+            conn.execute(
+                """
+                UPDATE paper_trades SET
+                    current_price=?, current_mc=?, peak_price=?, peak_mult=?,
+                    remaining_frac=?, realized_usd=?, fee_usd=?, sl_price=?, trailing_stop_price=?,
+                    tp1_hit=?, tp2_hit=?, tp3_hit=?, soft_bep_hit=?,
+                    status=?, close_ts=?, close_reason=?, last_update_ts=?, events_json=?
+                WHERE id=?
+                """,
+                (
+                    price, mc, peak_p, peak_m,
+                    rem, realized, round(fee_usd, 4), sl_price, trailing_p,
+                    tp1_hit, tp2_hit, tp3_hit, soft_bep_hit,
+                    status, close_ts, close_reason, now,
+                    json.dumps(events_log, ensure_ascii=False),
+                    trade_id,
+                ),
+            )
+            if peak_p > float(t.get("peak_price") or 0.0):
+                conn.execute(
+                    """
+                    UPDATE audits SET
+                        peak_price = MAX(COALESCE(peak_price, 0), ?),
+                        peak_mult = MAX(
+                            COALESCE(peak_mult, 1.0),
+                            CASE WHEN COALESCE(NULLIF(signal_price, 0), price, 0) > 0
+                                 THEN ROUND(MAX(COALESCE(peak_price, 0), ?) / COALESCE(NULLIF(signal_price, 0), price), 2)
+                                 ELSE ? END
+                        )
+                    WHERE address = ?
+                    """,
+                    (peak_p, peak_p, round(peak_m, 2), t["address"]),
+                )
+            if status != "OPEN":
+                self._mark_audit_closed_tx(conn, t["address"], close_reason or status, now)
+            updated = _hydrate_paper_row(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
+            updated["events"] = events
+            return updated
+
+    def close_paper_trade_manual(
+        self,
+        trade_id: int,
+        settings: Optional[dict[str, Any]] = None,
+        live_liq: Optional[float] = None,
+    ) -> Optional[dict[str, Any]]:
+        now = int(time.time())
+        cfg = settings or {}
+        base_slip_pct = max(0.0, float(cfg.get("slippage_pct", 1.5)))
+        dyn_slip = bool(cfg.get("dynamic_slippage", True))
+        gas_fee = max(0.0, float(cfg.get("gas_fee_usd", 0.35)))
+        with self._lock, self._conn() as conn:
+            self._sl_strikes.pop(trade_id, None)
+            row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+            if not row or row["status"] != "OPEN":
+                return None
+            t = dict(row)
+            entry_p = float(t["entry_price"] or 0.0)
+            cur_p = float(t["current_price"] or 0.0)
+            m_now = (cur_p / entry_p) if entry_p > 0 else 1.0
+            entry_liq_m = float(t.get("entry_liq") or 0.0)
+            eff_liq: Optional[float] = float(live_liq) if (live_liq is not None) else (entry_liq_m if entry_liq_m > 0.0 else None)
+            s_usd = float(t["initial_usd"]) * float(t["remaining_frac"]) * m_now
+            slip_pct = compute_effective_slippage(base_slip_pct, s_usd, eff_liq, dynamic=dyn_slip)
+            sell_mult = (cur_p * (1.0 - slip_pct)) / entry_p if entry_p > 0 else 1.0
+            realized = t["realized_usd"] + (t["initial_usd"] * t["remaining_frac"] * sell_mult)
+            fee_usd = float(t.get("fee_usd") or 0.0) + gas_fee
+
+            events_log: list[dict[str, Any]] = []
+            raw_ev = t.get("events_json")
+            if isinstance(raw_ev, str) and raw_ev.strip():
+                try:
+                    parsed_ev = json.loads(raw_ev)
+                    if isinstance(parsed_ev, list):
+                        events_log = [x for x in parsed_ev if isinstance(x, dict)]
+                except Exception:
+                    events_log = []
+            if not events_log:
+                events_log = _seed_legacy_events(t, include_exit=False)
+            _append_trade_event(
+                events_log, now, "MANUAL", cur_p, m_now,
+                f"Ditutup manual @ {m_now:.2f}x (slip {slip_pct*100:.1f}%)",
+            )
+            conn.execute(
+                """
+                UPDATE paper_trades SET
+                    remaining_frac=0.0, realized_usd=?, fee_usd=?, status='CLOSED_MANUAL',
+                    close_ts=?, close_reason='Ditutup manual', last_update_ts=?, events_json=?
+                WHERE id=?
+                """,
+                (realized, round(fee_usd, 4), now, now, json.dumps(events_log, ensure_ascii=False), trade_id),
+            )
+            self._mark_audit_closed_tx(conn, t["address"], "Ditutup manual", now)
+            return _hydrate_paper_row(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
+
+    def reset_paper_trades(self) -> None:
+        now = int(time.time())
+        with self._lock, self._conn() as conn:
+            self._sl_strikes.clear()
+            conn.execute("DELETE FROM paper_trades")
+            conn.execute(
+                """
+                UPDATE audits SET
+                    verdict='EXPIRED', entry_stage='NONE', armed_ts=0, triggered_ts=0,
+                    expired_reason='Paper Trade di-reset', updated_ts=?
+                WHERE verdict='ENTERED'
+                """,
+                (now,),
+            )
+
+    def _trade_net_pnl(self, t: dict[str, Any]) -> float:
+        mult = t["current_price"] / t["entry_price"] if t["entry_price"] > 0 else 1.0
+        rem_val = t["initial_usd"] * t["remaining_frac"] * mult
+        fee_usd = float(t.get("fee_usd") or 0.0)
+        return (t["realized_usd"] + rem_val) - t["initial_usd"] - fee_usd
+
+    def paper_summary(self, settings: dict[str, Any], trades: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        trades = self.list_all_paper_trades(limit=None) if trades is None else trades
+        start_budget = float(settings.get("paper_starting_budget", 150.0))
+        wins = 0
+        losses = 0
+        open_count = 0
+        best_mult = 1.0
+        total_fees = 0.0
+        total_net_pnl = 0.0
+        open_net_pnl = 0.0
+        cash_delta = 0.0
+        locked_usd = 0.0
+        gross_profit = 0.0
+        gross_loss = 0.0
+        closed_rows: list[tuple[int, int, dict[str, Any], float]] = []
+
+        for t in trades:
+            best_mult = max(best_mult, float(t.get("peak_mult") or 1.0))
+            fee_usd = float(t.get("fee_usd") or 0.0)
+            total_fees += fee_usd
+            net_pnl = self._trade_net_pnl(t)
+            total_net_pnl += net_pnl
+            cash_delta += float(t.get("realized_usd") or 0) - float(t.get("initial_usd") or 0) - fee_usd
+            if t["status"] == "OPEN":
+                open_count += 1
+                open_net_pnl += net_pnl
+                mult = t["current_price"] / t["entry_price"] if t["entry_price"] > 0 else 1.0
+                locked_usd += float(t["initial_usd"]) * float(t["remaining_frac"]) * mult
+            else:
+                if net_pnl >= 0.0:
+                    wins += 1
+                    gross_profit += net_pnl
+                else:
+                    losses += 1
+                    gross_loss += abs(net_pnl)
+                ts_key = int(t.get("close_ts") or t.get("entry_ts") or 0)
+                closed_rows.append((ts_key, int(t.get("id") or 0), t, net_pnl))
+
+        closed_rows.sort(key=lambda x: (x[0], x[1]))
+        first_ts = min((int(t.get("entry_ts") or 0) for t in trades if t.get("entry_ts")), default=int(time.time()))
+        running_eq = start_budget
+        peak_eq = start_budget
+        max_dd_pct = 0.0
+        max_dd_usd = 0.0
+        equity_curve: list[dict[str, Any]] = [{
+            "idx": 0,
+            "id": 0,
+            "ts": first_ts,
+            "symbol": "MODAL",
+            "status": "START",
+            "equity": round(start_budget, 2),
+            "pnl": 0.0,
+            "dd_pct": 0.0,
+        }]
+        for idx, (ts_k, tid, t, pnl) in enumerate(closed_rows, start=1):
+            running_eq += pnl
+            if running_eq > peak_eq:
+                peak_eq = running_eq
+            dd_usd = max(0.0, peak_eq - running_eq)
+            dd_pct = min(100.0, (dd_usd / peak_eq * 100.0)) if peak_eq > 0 else 0.0
+            if dd_pct > max_dd_pct:
+                max_dd_pct = dd_pct
+            if dd_usd > max_dd_usd:
+                max_dd_usd = dd_usd
+            equity_curve.append({
+                "idx": idx,
+                "id": tid,
+                "ts": ts_k,
+                "symbol": str(t.get("symbol") or "?"),
+                "status": str(t.get("status") or ""),
+                "equity": round(running_eq, 2),
+                "pnl": round(pnl, 2),
+                "dd_pct": round(dd_pct, 1),
+            })
+
+        closed_peak_eq = peak_eq
+        live_eq = start_budget + total_net_pnl
+        if open_count > 0:
+            live_peak = max(peak_eq, live_eq)
+            live_dd_usd = max(0.0, live_peak - live_eq)
+            live_dd_pct = min(100.0, (live_dd_usd / live_peak * 100.0)) if live_peak > 0 else 0.0
+            if live_dd_pct > max_dd_pct:
+                max_dd_pct = live_dd_pct
+            if live_dd_usd > max_dd_usd:
+                max_dd_usd = live_dd_usd
+            equity_curve.append({
+                "idx": len(closed_rows) + 1,
+                "id": 0,
+                "ts": int(time.time()),
+                "symbol": f"LIVE ({open_count})",
+                "status": "OPEN",
+                "equity": round(live_eq, 2),
+                "pnl": round(open_net_pnl, 2),
+                "dd_pct": round(live_dd_pct, 1),
+            })
+
+        # Downsample very long equity histories (>120 pts) while preserving START, global peak, max-DD trough, recent 40 & LIVE (Audit Fix #8)
+        if len(equity_curve) > 120:
+            n_ec = len(equity_curve)
+            keep: set[int] = {0, n_ec - 1}
+            for k_i in range(max(0, n_ec - 41), n_ec):
+                keep.add(k_i)
+            pk_i = max(range(n_ec), key=lambda i: equity_curve[i]["equity"])
+            dd_i = max(range(n_ec), key=lambda i: equity_curve[i]["dd_pct"])
+            keep.add(pk_i)
+            keep.add(dd_i)
+            rem_slots = max(10, 120 - len(keep))
+            body_end = max(1, n_ec - 41)
+            step = max(1.0, body_end / float(rem_slots))
+            pos = 1.0
+            while int(pos) < body_end:
+                keep.add(int(pos))
+                pos += step
+            equity_curve = [equity_curve[i] for i in sorted(keep)]
+
+        closed_total = wins + losses
+        pf_inf = bool(closed_total > 0 and gross_loss <= 1e-9 and gross_profit > 0.0)
+        if closed_total == 0:
+            profit_factor: Optional[float] = None
+        elif pf_inf:
+            profit_factor = 99.9
+        elif gross_loss > 0.0:
+            profit_factor = min(99.9, round(gross_profit / gross_loss, 2))
+        else:
+            profit_factor = 0.0
+
+        raw_avg_win = (gross_profit / wins) if wins > 0 else 0.0
+        raw_avg_loss = (gross_loss / losses) if losses > 0 else 0.0
+        avg_win = round(raw_avg_win, 2)
+        avg_loss = round(raw_avg_loss, 2)
+        payoff_inf = bool(wins > 0 and raw_avg_win > 0.0 and raw_avg_loss <= 1e-9)
+        if closed_total == 0:
+            payoff_ratio: Optional[float] = None
+        elif payoff_inf:
+            payoff_ratio = 99.9
+        elif raw_avg_loss > 1e-9:
+            payoff_ratio = min(99.9, round(raw_avg_win / raw_avg_loss, 2))
+        else:
+            payoff_ratio = 0.0
+        expectancy = round((gross_profit - gross_loss) / closed_total, 2) if closed_total > 0 else 0.0
+
+        max_dd_pct_r = round(max_dd_pct, 1)
+        min_req_trades = 30
+        target_pf = 1.4
+        max_dd_lim = 25.0
+        trades_ok = closed_total >= min_req_trades
+        pf_ok = bool(pf_inf or (profit_factor is not None and profit_factor >= target_pf))
+        dd_ok = max_dd_pct_r <= max_dd_lim
+        pnl_ok = (gross_profit - gross_loss) > 0.0
+        if trades_ok and pf_ok and dd_ok and pnl_ok:
+            r_status = "READY"
+            r_label = "SIAP LIVE"
+            r_note = f"Lulus uji {closed_total} trade · PF {('∞' if pf_inf else f'{profit_factor:.2f}')} · Max DD -{max_dd_pct_r:.1f}%."
+        elif not trades_ok:
+            r_status = "SOAK_TEST"
+            r_label = f"SOAK TEST ({closed_total}/{min_req_trades})"
+            r_note = f"Butuh {min_req_trades - closed_total} closed trade lagi untuk sampel statistik yang valid."
+        else:
+            r_status = "NEEDS_TUNE"
+            r_label = "PERLU KALIBRASI"
+            fails = []
+            if not pf_ok:
+                fails.append(f"PF < {target_pf:.1f}")
+            if not dd_ok:
+                fails.append(f"Max DD > {max_dd_lim:.0f}%")
+            if not pnl_ok:
+                fails.append("Closed PnL belum positif")
+            r_note = "Belum memenuhi syarat live: " + ", ".join(fails) + "."
+
+        return {
+            "starting_budget": start_budget,
+            "current_equity": round(live_eq, 2),
+            "closed_peak_equity": round(closed_peak_eq, 2),
+            "available_cash": round(max(0.0, start_budget + cash_delta), 2),
+            "locked_usd": round(locked_usd, 2),
+            "net_pnl_usd": round(total_net_pnl, 2),
+            "net_pnl_pct": round((total_net_pnl / start_budget) * 100, 1) if start_budget > 0 else 0.0,
+            "total_fees_usd": round(total_fees, 2),
+            "open_count": open_count,
+            "closed_count": closed_total,
+            "wins": wins,
+            "losses": losses,
+            "win_rate_pct": round((wins / closed_total) * 100, 1) if closed_total > 0 else 0.0,
+            "best_mult": round(best_mult, 2),
+            "gross_profit_usd": round(gross_profit, 2),
+            "gross_loss_usd": round(gross_loss, 2),
+            "profit_factor": profit_factor,
+            "profit_factor_infinite": pf_inf,
+            "avg_win_usd": avg_win,
+            "avg_loss_usd": avg_loss,
+            "payoff_ratio": payoff_ratio,
+            "payoff_infinite": payoff_inf,
+            "expectancy_usd": expectancy,
+            "max_drawdown_pct": max_dd_pct_r,
+            "max_drawdown_usd": round(max_dd_usd, 2),
+            "equity_curve": equity_curve,
+            "live_readiness": {
+                "status": r_status,
+                "label": r_label,
+                "note": r_note,
+                "min_trades": min_req_trades,
+                "target_pf": target_pf,
+                "max_dd_limit": max_dd_lim,
+                "trades_ok": trades_ok,
+                "pf_ok": pf_ok,
+                "dd_ok": dd_ok,
+                "pnl_ok": pnl_ok,
+            },
+        }
+
+    def paper_analytics(self, trades: Optional[list[dict[str, Any]]] = None) -> dict[str, Any]:
+        trades = self.list_all_paper_trades(limit=None) if trades is None else trades
+        by_src: dict[str, dict[str, Any]] = {}
+        by_score: dict[str, dict[str, Any]] = {
+            "85+": {"tier": "85+", "total": 0, "wins": 0, "losses": 0, "net_pnl": 0.0},
+            "75-84": {"tier": "75-84", "total": 0, "wins": 0, "losses": 0, "net_pnl": 0.0},
+            "<75": {"tier": "<75", "total": 0, "wins": 0, "losses": 0, "net_pnl": 0.0},
+        }
+        by_mc: dict[str, dict[str, Any]] = {
+            "$250K-$1M": {"tier": "$250K-$1M", "total": 0, "open": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "best_mult": 1.0},
+            "$1M-$5M": {"tier": "$1M-$5M", "total": 0, "open": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "best_mult": 1.0},
+            "$5M+": {"tier": "$5M+", "total": 0, "open": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "best_mult": 1.0},
+        }
+        exit_labels = {
+            "CLOSED_TP3": "TP3 / Moonbag",
+            "CLOSED_TRAILING": "Trailing Stop",
+            "CLOSED_BEP": "BEP / Soft BEP",
+            "CLOSED_SL": "Cut Loss (SL)",
+            "CLOSED_TIMESTOP": "Time-Stop",
+            "CLOSED_LP_DRAIN": "LP Drain",
+            "CLOSED_MANUAL": "Tutup Manual",
+        }
+        exits: dict[str, int] = {}
+        exit_pnl: dict[str, float] = {}
+
+        for t in trades:
+            pnl = self._trade_net_pnl(t)
+            pk = float(t.get("peak_mult") or 1.0)
+            src = _source_bucket(t.get("source_tag", ""))
+            b = by_src.setdefault(src, {"source": src, "total": 0, "open": 0, "wins": 0, "losses": 0, "net_pnl": 0.0, "best_mult": 1.0})
+            b["total"] += 1
+            b["net_pnl"] += pnl
+            b["best_mult"] = max(b["best_mult"], pk)
+
+            sc = int(t.get("entry_score") or 0)
+            tk = "85+" if sc >= 85 else ("75-84" if sc >= 75 else "<75")
+            by_score[tk]["total"] += 1
+            by_score[tk]["net_pnl"] += pnl
+
+            emc = float(t.get("entry_mc") or 0.0)
+            mk = "$5M+" if emc >= 5_000_000.0 else ("$1M-$5M" if emc >= 1_000_000.0 else "$250K-$1M")
+            by_mc[mk]["total"] += 1
+            by_mc[mk]["net_pnl"] += pnl
+            by_mc[mk]["best_mult"] = max(by_mc[mk]["best_mult"], pk)
+
+            st = t["status"]
+            if st == "OPEN":
+                b["open"] += 1
+                by_mc[mk]["open"] += 1
+            else:
+                exits[st] = exits.get(st, 0) + 1
+                exit_pnl[st] = exit_pnl.get(st, 0.0) + pnl
+                if pnl >= 0.0:
+                    b["wins"] += 1
+                    by_score[tk]["wins"] += 1
+                    by_mc[mk]["wins"] += 1
+                else:
+                    b["losses"] += 1
+                    by_score[tk]["losses"] += 1
+                    by_mc[mk]["losses"] += 1
+
+        src_list = []
+        for b in by_src.values():
+            cl = b["wins"] + b["losses"]
+            src_list.append({
+                "source": b["source"],
+                "total": b["total"],
+                "open": b["open"],
+                "wins": b["wins"],
+                "losses": b["losses"],
+                "win_rate_pct": round((b["wins"] / cl) * 100.0, 1) if cl > 0 else 0.0,
+                "net_pnl_usd": round(b["net_pnl"], 2),
+                "best_mult": round(b["best_mult"], 2),
+            })
+        src_list.sort(key=lambda x: (-x["net_pnl_usd"], -x["total"]))
+
+        score_list = []
+        for tk in ("85+", "75-84", "<75"):
+            v = by_score[tk]
+            cl = v["wins"] + v["losses"]
+            score_list.append({
+                "tier": tk,
+                "total": v["total"],
+                "wins": v["wins"],
+                "losses": v["losses"],
+                "win_rate_pct": round((v["wins"] / cl) * 100.0, 1) if cl > 0 else 0.0,
+                "net_pnl_usd": round(v["net_pnl"], 2),
+            })
+
+        mc_list = []
+        for mk in ("$250K-$1M", "$1M-$5M", "$5M+"):
+            v = by_mc[mk]
+            cl = v["wins"] + v["losses"]
+            mc_list.append({
+                "tier": mk,
+                "total": v["total"],
+                "open": v["open"],
+                "wins": v["wins"],
+                "losses": v["losses"],
+                "win_rate_pct": round((v["wins"] / cl) * 100.0, 1) if cl > 0 else 0.0,
+                "net_pnl_usd": round(v["net_pnl"], 2),
+                "best_mult": round(v["best_mult"], 2),
+            })
+
+        exit_breakdown = []
+        for st_key, cnt in exits.items():
+            exit_breakdown.append({
+                "status": st_key,
+                "label": exit_labels.get(st_key, st_key),
+                "count": cnt,
+                "net_pnl_usd": round(exit_pnl.get(st_key, 0.0), 2),
+            })
+        exit_breakdown.sort(key=lambda x: (-x["count"], x["label"]))
+
+        return {
+            "by_source": src_list,
+            "by_score": score_list,
+            "by_mc_tier": mc_list,
+            "exit_breakdown": exit_breakdown,
+            "exits": exits,
+            "total_trades": len(trades),
+        }

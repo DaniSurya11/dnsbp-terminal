@@ -1,0 +1,39 @@
+# Local database, state, and runtime backups (may contain webhooks/RPC keys)
+data/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+
+# Secrets, environment files, and private keys
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.venv/
+venv/
+env/
+
+# Logs & temporary files
+*.log
+*.tmp
+*.bak
+
+# Editor & OS metadata
+.vscode/
+.idea/
+*.swp
+*.swo
+.DS_Store
+Thumbs.db
+desktop.ini

@@ -1,0 +1,23 @@
+# DNSBP Terminal V4.2 (Pure Mid-Cap Solana Swing) — Linux systemd Service
+[Unit]
+Description=DNSBP Terminal V4.2 - Pure Mid-Cap Solana Swing Radar
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__RUN_USER__
+WorkingDirectory=/opt/dnsbp-terminal
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+Environment="NODE_OPTIONS=--no-network-family-autoselection --dns-result-order=ipv4first"
+EnvironmentFile=-/etc/dnsbp-terminal.env
+# Bind loopback only — exposed safely via Caddy HTTPS (443) + Basic Auth
+ExecStart=/usr/bin/python3 /opt/dnsbp-terminal/server.py --host 127.0.0.1 --port 8787
+Restart=always
+RestartSec=5
+MemoryMax=512M
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
