@@ -387,7 +387,7 @@ class GmgnClient:
         return self._run(
             ["token", "info", "--chain", "sol", "--address", addr],
             priority=priority,
-            cache_ttl=35.0,
+            cache_ttl=45.0,
             force_fresh=force_fresh,
         )
 
@@ -399,7 +399,7 @@ class GmgnClient:
         return self._run(
             ["token", "security", "--chain", "sol", "--address", addr],
             priority=priority,
-            cache_ttl=300.0,
+            cache_ttl=600.0,
             force_fresh=force_fresh,
         )
 
@@ -411,6 +411,6 @@ class GmgnClient:
         return self._run(
             ["token", "holders", "--chain", "sol", "--address", addr, "--limit", str(limit)],
             priority=priority,
-            cache_ttl=65.0,
+            cache_ttl=120.0,
             force_fresh=force_fresh,
         )

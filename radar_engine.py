@@ -46,6 +46,19 @@ SKIP_BASE_TOKENS = {
 _HOT_INTERVALS = ("1h", "6h", "24h")
 
 
+def _dexs_fresh(live: Optional[dict[str, Any]], max_age_sec: int = 180) -> bool:
+    """Verify DexScreener-sourced fields in live snapshot are genuinely fresh (not stale behind 2.5s Jupiter ts)."""
+    if not isinstance(live, dict) or not live:
+        return False
+    dts = fint(live.get("dexs_ts"))
+    if dts > 0:
+        return (int(time.time()) - dts) <= max_age_sec
+    if str(live.get("source") or "") == "Jupiter":
+        return False
+    ts = fint(live.get("ts"))
+    return (ts == 0) or ((int(time.time()) - ts) <= max_age_sec)
+
+
 class RadarEngine:
     def __init__(self, db: RadarDB, client: GmgnClient):
         self.db = db
@@ -264,8 +277,8 @@ class RadarEngine:
             if now_m - self._last_manual_scan_at < 15.0:
                 return False
             self._last_manual_scan_at = now_m
-            self._last_midcap_tr_at = min(self._last_midcap_tr_at, now_m - 62.0)
-            self._last_hot_at = min(self._last_hot_at, now_m - 58.0)
+            self._last_midcap_tr_at = min(self._last_midcap_tr_at, now_m - 77.0)
+            self._last_hot_at = min(self._last_hot_at, now_m - 77.0)
             self._last_dexs_disc_at = min(self._last_dexs_disc_at, now_m - 92.0)
         self._wake_evt.set()
         self.log("info", "Scan radar Mid-Cap V4.3 dipicu manual...")
@@ -414,7 +427,7 @@ class RadarEngine:
         fut_ohlcv_15m = self._io_pool.submit(self.price_feed.fetch_ohlcv_15m, pool, 64) if pool else None
         fut_dexs = self._io_pool.submit(self.price_feed.fetch_batch, [addr], True)
 
-        sec = self.client.token_security(addr, priority=True, force_fresh=is_reaudit)
+        sec = self.client.token_security(addr, priority=True, force_fresh=True)
         holders = self.client.token_holders(addr, limit=15, priority=True, force_fresh=is_reaudit)
 
         try:
@@ -440,15 +453,19 @@ class RadarEngine:
         pair_created_ts = fint(live_pre.get("pair_created_ts"))
         existing_db = self.db.get_audit(addr)
 
-        existing_is_full_watch = (
+        existing_is_full_protected = (
             existing_db is not None
-            and existing_db.get("verdict") == "WATCHLIST"
             and not bool((existing_db.get("detail") or {}).get("deferred_security"))
+            and (
+                existing_db.get("verdict") == "WATCHLIST"
+                or (existing_db.get("verdict") == "EXPIRED" and self.db.has_paper_trade(addr))
+            )
         )
-        if existing_db is not None and (existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED") or existing_is_full_watch) and (sec is None or holders is None):
+        if existing_db is not None and (existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED") or existing_is_full_protected) and (sec is None or holders is None):
             err_p = self.client.last_error or "Data keamanan/holder sementara gagal dimuat"
             return {"ok": False, "error": f"Re-Audit dibatalkan agar data forensik lama tetap aman ({err_p})"}
 
+        ds_pre_ok = _dexs_fresh(live_pre, 180)
         audit = evaluate_deep_audit(
             info=info,
             sec=sec,
@@ -460,8 +477,16 @@ class RadarEngine:
             kline_15m_data=ohlcv_15m if ohlcv_15m else None,
             narrative=narr,
             pair_created_ts=pair_created_ts,
-            live_vol_6h=ffloat(live_pre.get("vol_6h")),
+            live_vol_6h=(ffloat(live_pre.get("vol_6h")) if ds_pre_ok else 0.0),
+            live_liq=(float(live_pre["liquidity"]) if (ds_pre_ok and "liquidity" in live_pre) else None),
         )
+        # Also block empty non-None GMGN responses (e.g. holders={"list": []} or sec={}) from wiping protected forensic audits!
+        if (
+            existing_db is not None
+            and (existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED") or existing_is_full_protected)
+            and bool((audit.get("detail") or {}).get("fail_closed"))
+        ):
+            return {"ok": False, "error": "Re-Audit dibatalkan agar data forensik lama tetap aman (data keamanan/holder GMGN kosong sementara)"}
         mc = ffloat(audit.get("mc"))
         sup_a = ffloat(audit.get("supply")) or (mc / ffloat(audit.get("price")) if ffloat(audit.get("price")) > 0 else 0.0)
         if sup_a > 0:
@@ -534,7 +559,7 @@ class RadarEngine:
         live_p = ffloat(live.get("price")) or ffloat(a.get("price"))
         supply = ffloat(a.get("supply")) or (ffloat(a.get("mc")) / ffloat(a.get("price")) if ffloat(a.get("price")) > 0 else 0.0)
         live_mc = (live_p * supply) if (live_p > 0 and supply > 0) else ffloat(live.get("mc") or a.get("mc"))
-        live_liq: Optional[float] = float(live["liquidity"]) if ("liquidity" in live) else None
+        live_liq: Optional[float] = float(live["liquidity"]) if (_dexs_fresh(live, 180) and "liquidity" in live) else None
         if live_liq is None:
             ds_q = self.price_feed.fetch_dexs_quick(addr)
             if ds_q and ("liquidity" in ds_q):
@@ -773,12 +798,17 @@ class RadarEngine:
             price = float(u["price"])
             sup = addr_supply.get(t["address"], 0.0)
             mc = (price * sup) if sup > 0 else (ffloat(u.get("mc")) or t["current_mc"])
-            raw_liq: Optional[float] = float(u["liquidity"]) if ("liquidity" in u) else None
+            ds_ok_lp = _dexs_fresh(u, 180)
+            ds_ok_vol = _dexs_fresh(u, 240)
+            dexs_ts = fint(u.get("dexs_ts"))
+            entry_ts_t = fint(t.get("entry_ts"))
+            # Ignore stale (>180s) or pre-entry DexScreener LP cache so Jupiter-only ticks NEVER fire false LP-Drain!
+            lp_post_entry = (dexs_ts == 0) or (dexs_ts >= entry_ts_t)
+            raw_liq: Optional[float] = float(u["liquidity"]) if (ds_ok_lp and lp_post_entry and "liquidity" in u) else None
             # Require 2 distinct fresh DexScreener low-LP fetches (ignore Jupiter-only stale liquidity echoes; $0 rug exits immediately!)
             eff_liq = raw_liq
             tid = int(t["id"])
             entry_liq = float(t.get("entry_liq") or 0.0)
-            dexs_ts = fint(u.get("dexs_ts"))
             if raw_liq is not None and entry_liq > 0:
                 if raw_liq <= 0.0:
                     eff_liq = 0.0
@@ -794,7 +824,7 @@ class RadarEngine:
                         eff_liq = None  # Confirm on next fresh DexScreener fetch before emergency exit
                 else:
                     self.clear_lp_drain_strike(tid)
-            live_vol_1h: Optional[float] = float(u["vol_1h"]) if ("vol_1h" in u) else None
+            live_vol_1h: Optional[float] = float(u["vol_1h"]) if (ds_ok_vol and "vol_1h" in u) else None
             upd = self.db.update_paper_trade_price(
                 tid, price, mc, live_liq=eff_liq, live_vol_1h=live_vol_1h, settings=settings, sl_min_confirm_sec=6.0
             )
@@ -900,7 +930,6 @@ class RadarEngine:
         mc_min = ffloat(settings.get("mc_min", 250000))
         mc_max = ffloat(settings.get("mc_max", 15000000))
         rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
-        recent_closed_sec = int(rev_hours * 3600)
         min_v5_req = min(min_vol_5m, max(750.0, min_vol_5m * 0.50)) if min_vol_5m > 0 else 0.0
         ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
         now_m = time.monotonic()
@@ -920,20 +949,21 @@ class RadarEngine:
                 continue
             if addr in open_addrs or fint(a.get("holders")) < 800:
                 continue
-            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+            if self.db.in_revenge_cooldown(addr, rev_hours)[0]:
                 continue
             live = self.price_feed.get(addr) or {}
+            ds_ok_rev = _dexs_fresh(live, 240)
             live_p_rev = ffloat(live.get("price"))
             sup_rev = ffloat(a.get("supply")) or (ffloat(a.get("mc")) / ffloat(a.get("price")) if ffloat(a.get("price")) > 0 else 0.0)
             live_mc_rev = (live_p_rev * sup_rev) if (live_p_rev > 0 and sup_rev > 0) else ffloat(live.get("mc") or a.get("mc"))
             if live_mc_rev > 0 and not (mc_min <= live_mc_rev <= mc_max):
                 continue
-            live_v1h = ffloat(live.get("vol_1h")) if ("vol_1h" in live) else ffloat(a.get("vol_1h"))
-            live_v5 = ffloat(live.get("vol_5m")) if ("vol_5m" in live) else ffloat(a.get("vol_5m"))
-            live_v6h = ffloat(live.get("vol_6h")) if ("vol_6h" in live) else ffloat((a.get("detail") or {}).get("vol_6h"))
-            live_liq = ffloat(live.get("liquidity")) if ("liquidity" in live) else ffloat(a.get("liquidity"))
-            live_c6 = ffloat(live.get("chg_6h")) if ("chg_6h" in live) else ffloat((a.get("detail") or {}).get("chg_6h"))
-            live_c1 = ffloat(live.get("chg_1h")) if ("chg_1h" in live) else ffloat((a.get("detail") or {}).get("chg_1h"))
+            live_v1h = ffloat(live.get("vol_1h")) if (ds_ok_rev and "vol_1h" in live) else ffloat(a.get("vol_1h"))
+            live_v5 = ffloat(live.get("vol_5m")) if (ds_ok_rev and "vol_5m" in live) else ffloat(a.get("vol_5m"))
+            live_v6h = ffloat(live.get("vol_6h")) if (ds_ok_rev and "vol_6h" in live) else ffloat((a.get("detail") or {}).get("vol_6h"))
+            live_liq = ffloat(live.get("liquidity")) if (ds_ok_rev and "liquidity" in live) else ffloat(a.get("liquidity"))
+            live_c6 = ffloat(live.get("chg_6h")) if (ds_ok_rev and "chg_6h" in live) else ffloat((a.get("detail") or {}).get("chg_6h"))
+            live_c1 = ffloat(live.get("chg_1h")) if (ds_ok_rev and "chg_1h" in live) else ffloat((a.get("detail") or {}).get("chg_1h"))
             # Skip if 6h/1h is still in deep crash (auditor would immediately re-tag DOWNTREND even if 15m is SIDEWAYS!)
             if live_c6 <= -20.0 and live_c1 <= -4.0:
                 continue
@@ -981,9 +1011,9 @@ class RadarEngine:
             new_trend = str(k15.get("trend_12h") or "UNKNOWN")
             if new_trend not in ("UPTREND", "SIDEWAYS"):
                 continue
-            buys_5m = fint(live.get("buys_5m"))
-            sells_5m = fint(live.get("sells_5m"))
-            chg_5m = ffloat(live.get("chg_5m"))
+            buys_5m = fint(live.get("buys_5m")) if ds_ok_rev else 0
+            sells_5m = fint(live.get("sells_5m")) if ds_ok_rev else 0
+            chg_5m = ffloat(live.get("chg_5m")) if ds_ok_rev else 0.0
             if (buys_5m + sells_5m) >= 4 and buys_5m < sells_5m and chg_5m < 0.5:
                 continue
             self._put_kline_cache(f"{addr}:15m", 45.0, k15)
@@ -1017,9 +1047,9 @@ class RadarEngine:
         now_m = time.monotonic()
         ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
         rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
-        recent_closed_sec = int(rev_hours * 3600)
         keep_v1h_floor = max(min_watch_vol, (max(12_000.0, adapt_vol_1h * 0.80) if adapt_vol_1h > 0 else min_vol_1h * 0.80))
-        fast_spike_tags = ("", "VOL SEPI", "AUDIT LITE", "ARUS JUAL", "PANTAU", "PISAU JATUH")
+        # Exclude ARUS JUAL from fast 60s velocity spikes (stops 2m ping-pong on 2x-sell coins; handled by 15m arus_jual_ok wakeup!)
+        fast_spike_tags = ("", "VOL SEPI", "AUDIT LITE", "PANTAU", "PISAU JATUH")
         for a in watch_list:
             addr = a["address"]
             if addr in open_addrs:
@@ -1028,20 +1058,21 @@ class RadarEngine:
             sym_clean = str(sym or "").strip().lstrip("$").lower()
             is_ct_pinned = bool(ct_set and ((addr.lower() in ct_set) or (bool(sym_clean) and sym_clean in ct_set)))
             live = self.price_feed.get(addr) or {}
+            ds_ok_lc = _dexs_fresh(live, 240)
             age_sec = now - int(a.get("updated_ts") or now)
 
             live_p = ffloat(live.get("price"))
             sup = addr_supply.get(addr, 0.0)
             live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else ffloat(live.get("mc") or a.get("mc"))
-            live_liq = ffloat(live.get("liquidity")) if ("liquidity" in live) else ffloat(a.get("liquidity"))
-            live_v5 = ffloat(live.get("vol_5m")) if ("vol_5m" in live) else ffloat(a.get("vol_5m"))
-            live_v1h = ffloat(live.get("vol_1h")) if ("vol_1h" in live) else ffloat(a.get("vol_1h"))
-            live_v6h = ffloat(live.get("vol_6h")) if ("vol_6h" in live) else ffloat((a.get("detail") or {}).get("vol_6h"))
-            live_c5 = ffloat(live.get("chg_5m"))
-            buys_5m = fint(live.get("buys_5m"))
-            sells_5m = fint(live.get("sells_5m"))
-            buys_1h = fint(live.get("buys_1h"))
-            sells_1h = fint(live.get("sells_1h"))
+            live_liq = ffloat(live.get("liquidity")) if (ds_ok_lc and "liquidity" in live) else ffloat(a.get("liquidity"))
+            live_v5 = ffloat(live.get("vol_5m")) if (ds_ok_lc and "vol_5m" in live) else ffloat(a.get("vol_5m"))
+            live_v1h = ffloat(live.get("vol_1h")) if (ds_ok_lc and "vol_1h" in live) else ffloat(a.get("vol_1h"))
+            live_v6h = ffloat(live.get("vol_6h")) if (ds_ok_lc and "vol_6h" in live) else ffloat((a.get("detail") or {}).get("vol_6h"))
+            live_c5 = ffloat(live.get("chg_5m")) if ds_ok_lc else 0.0
+            buys_5m = fint(live.get("buys_5m")) if ds_ok_lc else 0
+            sells_5m = fint(live.get("sells_5m")) if ds_ok_lc else 0
+            buys_1h = fint(live.get("buys_1h")) if ds_ok_lc else 0
+            sells_1h = fint(live.get("sells_1h")) if ds_ok_lc else 0
             hold_tag = str(a.get("hold_tag") or (a.get("detail") or {}).get("hold_tag") or "").upper()
 
             row_uts = int(a.get("updated_ts") or 0)
@@ -1075,7 +1106,7 @@ class RadarEngine:
                         self.log("info", f"Riwayat (Expired) {sym}: volume Watchlist mati > {int(eff_watch_exp_sec/60)}m")
                     continue
 
-            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+            if self.db.in_revenge_cooldown(addr, rev_hours)[0]:
                 continue
 
             holders_cnt = fint(a.get("holders"))
@@ -1157,10 +1188,11 @@ class RadarEngine:
             )
 
             trig_uts = int(a.get("updated_ts") or 0)
-            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
-                if self.db.expire_audit(addr, f"Entry Siap dibersihkan: masih dalam Anti-Revenge Cooldown {rev_hours:.0f}j", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
+            in_rc_tr, rc_tr_msg = self.db.in_revenge_cooldown(addr, rev_hours)
+            if in_rc_tr:
+                if self.db.expire_audit(addr, f"Entry Siap dibersihkan: {rc_tr_msg}", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
                     self._bump_state_rev()
-                    self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Entry Siap (cooldown {rev_hours:.0f}j aktif)")
+                    self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Entry Siap ({rc_tr_msg})")
             elif sl_breached:
                 if self.db.expire_audit(addr, f"Entry Siap batal: harga jebol SL ({delta_pct:+.1f}%)", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
                     self._bump_state_rev()
@@ -1178,10 +1210,11 @@ class RadarEngine:
             sym = a.get("symbol", "?")
             armed_ts = int(a.get("armed_ts") or a.get("updated_ts") or now)
             arm_uts = int(a.get("updated_ts") or 0)
-            if recent_closed_sec > 0 and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
-                if self.db.expire_audit(addr, f"Siap Bidik dibersihkan: masih dalam Anti-Revenge Cooldown {rev_hours:.0f}j", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
+            in_rc_arm, rc_arm_msg = self.db.in_revenge_cooldown(addr, rev_hours)
+            if in_rc_arm:
+                if self.db.expire_audit(addr, f"Siap Bidik dibersihkan: {rc_arm_msg}", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
                     self._bump_state_rev()
-                    self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Siap Bidik (cooldown {rev_hours:.0f}j aktif)")
+                    self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Siap Bidik ({rc_arm_msg})")
             elif (now - armed_ts) >= armed_exp_sec:
                 if self.db.expire_audit(addr, f"Siap Bidik kedaluwarsa ({int(armed_exp_sec/3600)}j tanpa pantulan bersih)", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
                     self._bump_state_rev()
@@ -1198,11 +1231,12 @@ class RadarEngine:
                 continue
             sup = addr_supply.get(addr, 0.0)
             live_mc = (live_p * sup) if sup > 0 else (ffloat(live.get("mc")) or ffloat(a.get("mc")))
-            live_liq: Optional[float] = float(live["liquidity"]) if ("liquidity" in live) else None
-            chg_5m = ffloat(live.get("chg_5m"))
-            buys_5m = fint(live.get("buys_5m"))
-            sells_5m = fint(live.get("sells_5m"))
-            vol_5m: Optional[float] = float(live["vol_5m"]) if ("vol_5m" in live) else None
+            ds_ok_sn = _dexs_fresh(live, 240)
+            live_liq: Optional[float] = float(live["liquidity"]) if (ds_ok_sn and "liquidity" in live) else None
+            chg_5m = ffloat(live.get("chg_5m")) if ds_ok_sn else 0.0
+            buys_5m = fint(live.get("buys_5m")) if ds_ok_sn else 0
+            sells_5m = fint(live.get("sells_5m")) if ds_ok_sn else 0
+            vol_5m: Optional[float] = float(live["vol_5m"]) if (ds_ok_sn and "vol_5m" in live) else None
             pool = live.get("pair_address") or (a.get("detail") or {}).get("pool_address") or ""
             ohlcv = self.price_feed.fetch_ohlcv_5m(pool, limit=18) if pool else []
 
@@ -1309,25 +1343,25 @@ class RadarEngine:
         mc_max = fint(settings.get("mc_max", 15000000))
 
         # 1. GMGN Mid-Cap Trending 6h / 24h (server-filtered) + Marquee Ribbon
-        if now_m - self._last_midcap_tr_at >= 60.0:
+        if now_m - self._last_midcap_tr_at >= 75.0:
             self._midcap_tr_toggle = not self._midcap_tr_toggle
             interval = "6h" if self._midcap_tr_toggle else "24h"
             ok_mc = self._fetch_midcap_trending(interval, settings)
-            self._last_midcap_tr_at = now_m if ok_mc else (now_m - 45.0)
+            self._last_midcap_tr_at = now_m if ok_mc else (now_m - 60.0)
 
         # 2. GMGN Mid-Cap Hot-Searches rotating 1h -> 6h -> 24h
-        if now_m - self._last_hot_at >= 55.0:
+        if now_m - self._last_hot_at >= 75.0:
             self._last_hot_at = now_m
             h_int = _HOT_INTERVALS[self._hot_idx % len(_HOT_INTERVALS)]
             self._hot_idx += 1
             self._fetch_hot_searches(h_int, mc_min, mc_max, settings)
 
-        # 3. GMGN Smart Money & KOL Mid-Cap Buys (>= $200)
-        if now_m - self._last_sm_at >= 65.0:
+        # 3. GMGN Smart Money & KOL Mid-Cap Buys (>= $200) — calm 150s cadence saves ~1,450 CLI spawns/day!
+        if now_m - self._last_sm_at >= 150.0:
             self._last_sm_at = now_m
             self._fetch_track("smartmoney", settings)
 
-        if now_m - self._last_kol_at >= 70.0:
+        if now_m - self._last_kol_at >= 150.0:
             self._last_kol_at = now_m
             self._fetch_track("kol", settings)
 
@@ -1662,8 +1696,10 @@ class RadarEngine:
         if pre_existing and int(pre_existing.get("archived") or 0) == 1:
             return
         rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
-        recent_closed_sec = int(rev_hours * 3600)
-        if recent_closed_sec > 0 and not any(k in src_tag for k in ("wakeup", "velocity_spike", "reversal_15m")) and self.db.has_recent_closed_paper(addr, within_sec=recent_closed_sec):
+        is_active_wake = any(k in src_tag for k in ("wakeup", "velocity_spike", "reversal_15m"))
+        if self.db.in_revenge_cooldown(addr, rev_hours)[0]:
+            return
+        if (not is_active_wake) and self.db.has_recent_closed_paper(addr, within_sec=600):
             return
 
         mc_min = ffloat(settings.get("mc_min", 250000))
@@ -1708,9 +1744,11 @@ class RadarEngine:
         mc = price * supply if (price > 0 and supply > 0) else 0.0
         liq = ffloat(info.get("liquidity") or pool_obj.get("liquidity"))
         live_snap = self.price_feed.get(addr) or {}
-        if "liquidity" in live_snap and (int(time.time()) - fint(live_snap.get("ts"))) <= 180:
+        live_lp_eff: Optional[float] = None
+        if "liquidity" in live_snap and _dexs_fresh(live_snap, 180):
             live_lp_snap = ffloat(live_snap.get("liquidity"))
-            if live_lp_snap < liq:
+            live_lp_eff = live_lp_snap
+            if liq <= 0.0 or live_lp_snap < liq:
                 liq = live_lp_snap
         vol_1h = ffloat(price_obj.get("volume_1h"))
         vol_5m = ffloat(price_obj.get("volume_5m"))
@@ -1781,7 +1819,7 @@ class RadarEngine:
 
         # 3. Quota Turbo: Defer security+holders (+2 GMGN calls & 0 Gecko calls!) if vol, sell-flow, or fuel is clearly insufficient!
         live_pre = self.price_feed.get(addr) or {}
-        eff_vol_6h = max(vol_6h, ffloat(live_pre.get("vol_6h")))
+        eff_vol_6h = max(vol_6h, ffloat(live_pre.get("vol_6h")) if _dexs_fresh(live_pre, 180) else 0.0)
         buy_v1h = ffloat(price_obj.get("buy_volume_1h"))
         sell_v1h = ffloat(price_obj.get("sell_volume_1h"))
         buys_1h = fint(price_obj.get("buys_1h"))
@@ -1807,10 +1845,13 @@ class RadarEngine:
             if existing_db and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED"):
                 self._mark_watch_passive(addr, 1800.0)
                 return
-            # NEVER clobber an existing full WATCHLIST forensic audit (with CEX/Top15/15m chart) with a watch-lite stub!
-            if existing_db and existing_db.get("verdict") == "WATCHLIST" and not bool((existing_db.get("detail") or {}).get("deferred_security")):
-                self._mark_watch_passive(addr, 1800.0)
-                return
+            # NEVER clobber an existing full WATCHLIST or closed Paper Trade forensic audit with a watch-lite stub!
+            if existing_db and not bool((existing_db.get("detail") or {}).get("deferred_security")):
+                if existing_db.get("verdict") == "WATCHLIST" or (
+                    existing_db.get("verdict") == "EXPIRED" and self.db.has_paper_trade(addr)
+                ):
+                    self._mark_watch_passive(addr, 1800.0)
+                    return
             audit = evaluate_deep_audit(
                 info=info, sec=None, holders_data=None,
                 settings=settings, source_tag=f"{src_tag} (watch-lite)",
@@ -1818,6 +1859,7 @@ class RadarEngine:
                 kline_15m_data=None,
                 deferred_security=True,
                 live_vol_6h=eff_vol_6h,
+                live_liq=live_lp_eff,
             )
             if audit["verdict"] == "REJECTED":
                 self._apply_reject_cooldown(addr, list(audit.get("reasons") or []))
@@ -1858,15 +1900,18 @@ class RadarEngine:
         except Exception:
             ohlcv_15m = []
         live_pre = self.price_feed.get(addr) or live_pre
-        eff_vol_6h = max(vol_6h, ffloat(live_pre.get("vol_6h")))
+        eff_vol_6h = max(vol_6h, ffloat(live_pre.get("vol_6h")) if _dexs_fresh(live_pre, 180) else 0.0)
         pair_created_ts = fint(live_pre.get("pair_created_ts"))
 
-        existing_is_full_watch = (
+        existing_is_full_protected = (
             existing_db is not None
-            and existing_db.get("verdict") == "WATCHLIST"
             and not bool((existing_db.get("detail") or {}).get("deferred_security"))
+            and (
+                existing_db.get("verdict") == "WATCHLIST"
+                or (existing_db.get("verdict") == "EXPIRED" and self.db.has_paper_trade(addr))
+            )
         )
-        if ((existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED")) or existing_is_full_watch) and (sec is None or holders is None):
+        if ((existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED")) or existing_is_full_protected) and (sec is None or holders is None):
             return
 
         audit = evaluate_deep_audit(
@@ -1881,7 +1926,14 @@ class RadarEngine:
             narrative=narr,
             pair_created_ts=pair_created_ts,
             live_vol_6h=eff_vol_6h,
+            live_liq=live_lp_eff,
         )
+        # Also block empty non-None GMGN responses (holders={"list": []} or sec={}) from overwriting protected forensic audits!
+        if (
+            ((existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED")) or existing_is_full_protected)
+            and bool((audit.get("detail") or {}).get("fail_closed"))
+        ):
+            return
         sym = audit["symbol"]
         if audit["verdict"] == "REJECTED":
             why = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch"
@@ -1933,8 +1985,8 @@ class RadarEngine:
                             "ts": int(time.time()),
                         }
                     if settings.get("auto_paper_trade", True):
-                        # Match single-pair DexScreener LP AND preserve genuine $0.0 rug pulls (never mask $0 with stale GMGN LP!)
-                        entry_liq: Optional[float] = float(live_pre["liquidity"]) if ("liquidity" in live_pre) else None
+                        # Match single-pair DexScreener LP AND preserve genuine $0.0 rug pulls (never mask $0 or trust stale LP!)
+                        entry_liq: Optional[float] = float(live_pre["liquidity"]) if (_dexs_fresh(live_pre, 180) and "liquidity" in live_pre) else None
                         if entry_liq is None:
                             ds_q = self.price_feed.fetch_dexs_quick(addr)
                             if ds_q and ("liquidity" in ds_q):
@@ -2000,19 +2052,20 @@ class RadarEngine:
         item["live_source"] = (live or {}).get("source", "GMGN")
         item["live_ts"] = (live or {}).get("ts", item.get("updated_ts", 0))
         if live:
-            if "liquidity" in live:
-                item["live_liquidity"] = round(ffloat(live["liquidity"]), 2)
-            if "vol_1h" in live and ffloat(live.get("vol_1h")) > 0:
-                item["live_vol_1h"] = round(ffloat(live["vol_1h"]), 2)
-            if "chg_5m" in live:
-                item["live_chg_5m"] = round(ffloat(live["chg_5m"]), 1)
-            if "chg_1h" in live:
-                item["live_chg_1h"] = round(ffloat(live["chg_1h"]), 1)
-            if "chg_6h" in live:
-                item["live_chg_6h"] = round(ffloat(live["chg_6h"]), 1)
-            if "buys_5m" in live:
-                item["live_buys_5m"] = fint(live.get("buys_5m"))
-                item["live_sells_5m"] = fint(live.get("sells_5m"))
+            if _dexs_fresh(live, 240):
+                if "liquidity" in live:
+                    item["live_liquidity"] = round(ffloat(live["liquidity"]), 2)
+                if "vol_1h" in live and ffloat(live.get("vol_1h")) > 0:
+                    item["live_vol_1h"] = round(ffloat(live["vol_1h"]), 2)
+                if "chg_5m" in live:
+                    item["live_chg_5m"] = round(ffloat(live["chg_5m"]), 1)
+                if "chg_1h" in live:
+                    item["live_chg_1h"] = round(ffloat(live["chg_1h"]), 1)
+                if "chg_6h" in live:
+                    item["live_chg_6h"] = round(ffloat(live["chg_6h"]), 1)
+                if "buys_5m" in live:
+                    item["live_buys_5m"] = fint(live.get("buys_5m"))
+                    item["live_sells_5m"] = fint(live.get("sells_5m"))
             if live.get("pair_address"):
                 item["pair_address"] = live["pair_address"]
         item["spark"] = [p for _, p in self.price_feed.get_history(addr)[-24:]]
@@ -2032,7 +2085,7 @@ class RadarEngine:
                 elif ffloat(live.get("mc")) > 0:
                     row["mc"] = round(ffloat(live["mc"]), 0)
                 row["price"] = p
-                if "chg_5m" in live:
+                if _dexs_fresh(live, 240) and "chg_5m" in live:
                     row["chg5m"] = round(ffloat(live["chg_5m"]), 1)
             out.append(row)
         return out
@@ -2062,14 +2115,15 @@ class RadarEngine:
             p = float(live["price"])
             sup = sup_map.get(addr, 0.0)
             mc = round(p * sup, 2) if sup > 0 else round(ffloat(live.get("mc")), 2)
+            ds_ok_d = _dexs_fresh(live, 240)
             prices_out[addr] = {
                 "p": p,
                 "mc": mc,
-                "lp": round(ffloat(live["liquidity"]), 2) if "liquidity" in live else None,
-                "v1h": round(ffloat(live["vol_1h"]), 2) if ("vol_1h" in live and ffloat(live["vol_1h"]) > 0) else None,
-                "c5": round(ffloat(live["chg_5m"]), 1) if "chg_5m" in live else None,
-                "c1": round(ffloat(live["chg_1h"]), 1) if "chg_1h" in live else None,
-                "c6": round(ffloat(live["chg_6h"]), 1) if "chg_6h" in live else None,
+                "lp": round(ffloat(live["liquidity"]), 2) if (ds_ok_d and "liquidity" in live) else None,
+                "v1h": round(ffloat(live["vol_1h"]), 2) if (ds_ok_d and "vol_1h" in live and ffloat(live["vol_1h"]) > 0) else None,
+                "c5": round(ffloat(live["chg_5m"]), 1) if (ds_ok_d and "chg_5m" in live) else None,
+                "c1": round(ffloat(live["chg_1h"]), 1) if (ds_ok_d and "chg_1h" in live) else None,
+                "c6": round(ffloat(live["chg_6h"]), 1) if (ds_ok_d and "chg_6h" in live) else None,
                 "ts": live.get("ts", 0),
                 "src": live.get("source", ""),
             }

@@ -1,6 +1,7 @@
 """Layer 5 — Off-Chain Narrative, DNS-Pinned SSRF-Safe Website Liveness & CT Alpha Confluence Verifier (V4.2, 0 GMGN quota)."""
 
 import html
+from html.parser import HTMLParser
 import http.client
 import ipaddress
 import re
@@ -41,23 +42,84 @@ _PARKED_SIGNATURES = (
     "deployment_not_found",
 )
 
-_PRODUCT_SIGNATURES = (
-    "github.com",
+_PRODUCT_URL_SIGS = (
+    "github.com/",
     "docs.",
-    "documentation",
-    "whitepaper",
-    "dashboard",
-    "terminal",
-    "protocol",
-    "launch app",
-    "open app",
-    "api",
-    "sdk",
-    "agent",
-    "bot",
-    "marketplace",
-    "explorer",
 )
+
+_PRODUCT_TEXT_PATTERNS = tuple(
+    re.compile(rf"(?<![a-z0-9]){re.escape(sig)}(?![a-z0-9])")
+    for sig in (
+        "documentation",
+        "whitepaper",
+        "dashboard",
+        "terminal",
+        "protocol",
+        "launch app",
+        "open app",
+        "api",
+        "sdk",
+        "agent",
+        "marketplace",
+        "explorer",
+    )
+)
+
+
+class _SafeTextExtractor(HTMLParser):
+    """Strictly O(N) HTML visible-text, <title>, & <a href> extractor immune to ReDoS, entity case, and truncated <script>/<style>."""
+
+    _SKIP_TAGS = frozenset(("script", "style", "noscript", "template"))
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self._skip_depth = 0
+        self._in_title = False
+        self._title_done = False
+        self._title_parts: list[str] = []
+        self.title: str = ""
+        self.text_parts: list[str] = []
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, Optional[str]]]) -> None:
+        t = (tag or "").lower()
+        if t in self._SKIP_TAGS:
+            self._skip_depth += 1
+            return
+        if self._skip_depth == 0:
+            if t == "title" and not self._title_done and not self._in_title:
+                self._in_title = True
+                self._title_parts = []
+            elif t == "a":
+                for k, v in attrs:
+                    if (k or "").lower() == "href" and v:
+                        self.hrefs.append(v.strip().lower())
+
+    def handle_endtag(self, tag: str) -> None:
+        t = (tag or "").lower()
+        if t in self._SKIP_TAGS and self._skip_depth > 0:
+            self._skip_depth -= 1
+            return
+        if t == "title" and self._in_title:
+            self._in_title = False
+            self._title_done = True
+            self.title = re.sub(r"\s+", " ", "".join(self._title_parts)).strip()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_depth == 0 and data:
+            if self._in_title:
+                self._title_parts.append(data)
+            self.text_parts.append(data)
+
+
+def _extract_visible_and_links(raw_html: str) -> tuple[str, str, str]:
+    p = _SafeTextExtractor()
+    try:
+        p.feed(raw_html)
+        p.close()
+    except Exception:
+        pass
+    return " ".join(p.text_parts).lower(), " ".join(p.hrefs), p.title
 
 _NARRATIVE_KEYWORDS = {
     "AI / Agent": ("ai", "agent", "llm", "gpt", "claude", "neural", "autonomous", "bot", "copilot", "model"),
@@ -261,16 +323,17 @@ def verify_website(raw_url: str, allow_network: bool = True) -> dict[str, Any]:
         else:
             body = raw_body.decode("utf-8", errors="replace")
             low = body.lower()
-            m_title = re.search(r"<title[^>]*>(.*?)</title>", body, flags=re.IGNORECASE | re.DOTALL)
-            title = html.unescape(re.sub(r"\s+", " ", m_title.group(1)).strip()) if m_title else ""
-            res["title"] = title[:90]
+            visible_text, hrefs, parsed_title = _extract_visible_and_links(body)
+            res["title"] = parsed_title[:90]
 
             if any(sig in low for sig in _PARKED_SIGNATURES):
                 res["status"] = "PARKED"
             else:
                 host_low = (parsed.hostname or "").lower()
-                is_gh = "github.com" in host_low or "github.com/" in low
-                is_prod = is_gh or sum(1 for sig in _PRODUCT_SIGNATURES if sig in low) >= 2
+                is_gh = ("github.com" in host_low) or ("github.com/" in hrefs)
+                has_docs_link = ("docs." in host_low) or any(s in hrefs for s in _PRODUCT_URL_SIGS)
+                text_hits = sum(1 for pat in _PRODUCT_TEXT_PATTERNS if pat.search(visible_text))
+                is_prod = is_gh or (has_docs_link and text_hits >= 1) or (text_hits >= 2)
                 res["is_product"] = is_prod
                 res["status"] = "LIVE_PRODUCT" if is_prod else "LIVE_SITE"
     except ValueError:

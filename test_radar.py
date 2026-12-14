@@ -1797,6 +1797,323 @@ def test_v43_exit_slippage_equity_and_timeline() -> None:
     print("[TEST 10] V4.3 Post-TP1 Net BEP/Trailing, Dynamic Slippage, Equity Curve, Readiness, Timeline & All Audit Regressions PASSED")
 
 
+def test_soak_24h_12_bug_regressions() -> None:
+    """Suite 11: Regression tests for all 12 engine bugs uncovered during the 24-hour VPS live soak."""
+    import narrative as _narr
+    import radar_engine as _re
+    from radar_engine import _dexs_fresh
+
+    cfg = dict(DEFAULT_SETTINGS)
+    now_i = int(time.time())
+
+    # ---- Fix #1: RES_12H Adaptive TP1 floor (1.12x) & entry slippage MUST NOT jump TP1 above 12h resistance (LEAN bug!) ----
+    k15_lean = {
+        "candles": 64, "support_12h": 0.0008845, "recent_support_6h": 0.0009749,
+        "resistance_12h": 0.00143766, "trend_12h": "UPTREND",
+        "change_12h_pct": 42.3, "dist_support_pct": 33.4, "dist_recent_support_pct": 21.1,
+        "dist_resistance_pct": 21.8, "range_pos_pct": 53.5, "last_candle_green": True,
+    }
+    p_lean_raw = build_trade_plan(0.00118027, 1_180_245.0, cfg, kline_15m=k15_lean)
+    assert p_lean_raw["tp_source"] == "RES_12H" and p_lean_raw["tp1_price"] < k15_lean["resistance_12h"]
+    # Also test right at the 1.125x boundary where +1.6% entry slippage drops res_mult below 1.12 -> MUST still cap TP1 below resistance!
+    k15_edge = dict(k15_lean, resistance_12h=0.0013548)  # 0.0013548*0.98/0.00118027 = 1.1249x; after +1.6% slip -> 1.107x!
+    with tempfile.TemporaryDirectory() as tmp:
+        db = RadarDB(os.path.join(tmp, "soak24.db"))
+        a_lean = evaluate_deep_audit(
+            _sample_midcap_info(addr="LEN111111111111111111111111111111111111111", sym="LEAN", price=0.00118027, mc=1_180_245.0, liq=91_000.0),
+            _sample_sec(), _sample_holders(), cfg,
+        )
+        a_lean["detail"]["kline_15m"] = k15_lean
+        db.upsert_audit(a_lean)
+        pt_lean = db.open_paper_trade(a_lean, cfg, live_price=0.00118027, live_mc=1_180_245.0, live_liq=91_000.0)
+        assert pt_lean is not None
+        assert pt_lean["tp1_price"] <= k15_lean["resistance_12h"] * 0.99, f"LEAN TP1 jumped above resistance: {pt_lean['tp1_price']}"
+        # Fix #5: peak_price MUST be initialized to entry_price (never raw_price < entry_price!)
+        assert pt_lean["peak_price"] == pt_lean["entry_price"] and pt_lean["peak_price"] >= pt_lean["current_price"]
+        # Test cliff-edge (1.125x -> 1.107x after slippage)
+        a_edge = evaluate_deep_audit(
+            _sample_midcap_info(addr="EDG111111111111111111111111111111111111111", sym="EDG", price=0.00118027, mc=1_180_245.0, liq=91_000.0),
+            _sample_sec(), _sample_holders(), cfg,
+        )
+        a_edge["detail"]["kline_15m"] = k15_edge
+        db.upsert_audit(a_edge)
+        pt_edge = db.open_paper_trade(a_edge, cfg, live_price=0.00118027, live_mc=1_180_245.0, live_liq=91_000.0)
+        assert pt_edge is not None and pt_edge["tp1_price"] <= k15_edge["resistance_12h"] * 0.99
+        db.close_paper_trade_manual(pt_lean["id"], settings=cfg)
+        db.close_paper_trade_manual(pt_edge["id"], settings=cfg)
+
+        # ---- Fix #2: in_revenge_cooldown NEVER blocks winners, blocks SL 12h & LP-Drain 24h ----
+        ca_win = "WIN111111111111111111111111111111111111111"
+        ca_los = "LOS111111111111111111111111111111111111111"
+        ca_lpd = "LPD111111111111111111111111111111111111111"
+        with db._conn() as conn:
+            conn.execute(
+                "INSERT INTO paper_trades (address,symbol,name,status,entry_ts,entry_price,entry_mc,current_price,current_mc,peak_price,peak_mult,initial_usd,remaining_frac,realized_usd,sl_price,tp1_price,tp2_price,tp3_price,close_ts,last_update_ts,fee_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ca_win, "WIN", "Win", "CLOSED_TRAILING", now_i - 3600, 0.001, 1e6, 0.0015, 1.5e6, 0.0017, 1.7, 35.0, 0.0, 48.0, 0.00103, 0.0014, 0.002, 0.003, now_i - 1200, now_i - 1200, 1.05),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (address,symbol,name,status,entry_ts,entry_price,entry_mc,current_price,current_mc,peak_price,peak_mult,initial_usd,remaining_frac,realized_usd,sl_price,tp1_price,tp2_price,tp3_price,close_ts,last_update_ts,fee_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ca_los, "LOS", "Los", "CLOSED_SL", now_i - 7200, 0.001, 1e6, 0.0008, 8e5, 0.001, 1.0, 35.0, 0.0, 27.0, 0.0008, 0.0014, 0.002, 0.003, now_i - 3600, now_i - 3600, 0.70),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (address,symbol,name,status,entry_ts,entry_price,entry_mc,current_price,current_mc,peak_price,peak_mult,initial_usd,remaining_frac,realized_usd,sl_price,tp1_price,tp2_price,tp3_price,close_ts,last_update_ts,fee_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (ca_lpd, "LPD", "Lpd", "CLOSED_LP_DRAIN", now_i - 20 * 3600, 0.001, 1e6, 0.0006, 6e5, 0.001, 1.0, 35.0, 0.0, 18.0, 0.0008, 0.0014, 0.002, 0.003, now_i - 15 * 3600, now_i - 15 * 3600, 0.70),
+            )
+        assert db.in_revenge_cooldown(ca_win, 12.0)[0] is False, "Winning CLOSED_TRAILING must NOT trigger Anti-Revenge Cooldown!"
+        assert db.in_revenge_cooldown(ca_los, 12.0)[0] is True, "Losing CLOSED_SL within 12h must trigger Anti-Revenge Cooldown!"
+        assert db.in_revenge_cooldown(ca_lpd, 12.0)[0] is True, "CLOSED_LP_DRAIN at 15h (< 24h) MUST remain in 24h cooldown!"
+
+        # Lifecycle tick must keep winning token in Entry Siap while clearing 15h LP-Drain token!
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        a_win = evaluate_deep_audit(_sample_midcap_info(addr=ca_win, sym="WIN"), _sample_sec(), _sample_holders(), cfg)
+        a_lpd = evaluate_deep_audit(_sample_midcap_info(addr=ca_lpd, sym="LPD"), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a_win)
+        db.upsert_audit(a_lpd)
+        eng._lifecycle_tick([], [db.get_audit(ca_win), db.get_audit(ca_lpd)], [], {}, cfg, armed_list=[])
+        assert db.get_audit(ca_win)["verdict"] == "SCOUT_PASS"
+        assert db.get_audit(ca_lpd)["verdict"] == "EXPIRED"
+
+        # ---- Fix #3: Stale DexScreener metrics behind Jupiter ts & live_liq passed to evaluate_deep_audit ----
+        assert _dexs_fresh({"price": 0.001, "ts": now_i, "dexs_ts": now_i - 300, "liquidity": 90_000.0}, 180) is False
+        assert _dexs_fresh({"price": 0.001, "ts": now_i, "source": "Jupiter"}, 180) is False
+        assert _dexs_fresh({"price": 0.001, "ts": now_i, "dexs_ts": now_i - 30, "liquidity": 90_000.0}, 180) is True
+        a_stlp = evaluate_deep_audit(
+            _sample_midcap_info(addr="SLP111111111111111111111111111111111111111", sym="SLP", liq=80_000.0),
+            _sample_sec(), _sample_holders(), cfg, live_liq=22_000.0,
+        )
+        assert a_stlp["verdict"] == "REJECTED" and a_stlp["liquidity"] == 22_000.0
+
+        # ---- Fix #4: promote_armed_to_triggered refreshes kline_15m distances & strips stale guard yellow_flags ----
+        ca_opc = "OPC111111111111111111111111111111111111111"
+        a_opc = evaluate_deep_audit(
+            _sample_midcap_info(addr=ca_opc, sym="OPCAT", price=0.001279, mc=1_170_000.0),
+            _sample_sec(), _sample_holders(), cfg,
+            kline_15m_data=[{"ts": float(now_i - i * 900), "open": 0.00090, "high": 0.001448, "low": 0.0008507, "close": 0.001279, "volume": 10000.0} for i in range(48, 0, -1)],
+        )
+        assert a_opc["entry_stage"] == "ARMED" and any("Harga terlalu jauh di atas Support" in y for y in a_opc["detail"]["yellow_flags"])
+        db.upsert_audit(a_opc)
+        stale_k15 = dict(a_opc["detail"]["kline_15m"])
+        assert stale_k15["dist_support_pct"] > 45.0
+        prom_opc = db.promote_armed_to_triggered(ca_opc, 0.0011025, 1_008_845.0, "Pantulan bersih", settings=cfg, kline_15m=stale_k15)
+        assert prom_opc is not None
+        assert abs(prom_opc["detail"]["kline_15m"]["dist_support_pct"] - 29.6) < 0.3
+        assert not any("Harga terlalu jauh di atas Support" in y for y in prom_opc["detail"]["yellow_flags"])
+
+        # ---- Fix #6: ARUS JUAL excluded from fast 60s velocity spikes (stops TripleT 2m ping-pong!) ----
+        ca_trp = "TRP111111111111111111111111111111111111111"
+        a_trp = evaluate_deep_audit(_sample_midcap_info(addr=ca_trp, sym="TripleT", mc=1_900_000.0, liq=240_000.0), _sample_sec(), _sample_holders(), cfg)
+        a_trp["verdict"] = "WATCHLIST"; a_trp["hold_tag"] = "ARUS JUAL"; a_trp["detail"]["hold_tag"] = "ARUS JUAL"
+        db.upsert_audit(a_trp)
+        with db._conn() as conn:
+            conn.execute("UPDATE audits SET updated_ts=? WHERE address=?", (now_i - 180, ca_trp))
+        eng.price_feed.prices[ca_trp] = {
+            "price": 0.0019, "mc": 1_900_000.0, "liquidity": 240_000.0,
+            "vol_1h": 24_000.0, "vol_5m": 4_500.0, "vol_6h": 40_000.0,
+            "chg_5m": 3.5, "buys_5m": 12, "sells_5m": 4, "buys_1h": 50, "sells_1h": 80,
+            "ts": now_i, "dexs_ts": now_i,
+        }
+        eng._lifecycle_tick([db.get_audit(ca_trp)], [], [], {ca_trp: 1e9}, cfg, armed_list=[])
+        assert ca_trp not in eng._queued_prio, "ARUS JUAL must NOT fire fast 60s velocity spike ping-pong!"
+
+        # ---- Fix #7: narrative LIVE_PRODUCT strips HTML/CSS/scripts (no googleapis/robots false positive!) ----
+        orig_pin = _narr._pinned_http_request
+        try:
+            _narr._WEB_CACHE.clear()
+            meme_html = b'<html><head><meta name="robots" content="index"><link href="https://fonts.googleapis.com/css2?family=Inter"><title>DogWifJob</title></head><body class="bottom bootstrap"><h1>Just a dog meme</h1></body></html>'
+            _narr._pinned_http_request = lambda *a, **kw: (200, meme_html)
+            r_meme = _narr.verify_website("https://dogwifjob.example.com", allow_network=True)
+            assert r_meme["status"] == "LIVE_SITE", f"Memecoin HTML falsely flagged as {r_meme['status']}"
+
+            prod_html = b'<html><head><title>Lean Swap Protocol</title></head><body><a href="https://docs.leanswap.example.com">Documentation</a><button>Launch App</button><p>SDK & API terminal</p></body></html>'
+            _narr._pinned_http_request = lambda *a, **kw: (200, prod_html)
+            r_prod = _narr.verify_website("https://leanswap.example.com", allow_network=True)
+            assert r_prod["status"] == "LIVE_PRODUCT", f"Real product HTML got {r_prod['status']}"
+        finally:
+            _narr._pinned_http_request = orig_pin
+            _narr._WEB_CACHE.clear()
+
+        # ---- Fix #8: watch-lite MUST NOT overwrite forensic audit of closed Paper Trade (ORDILINK bug!) ----
+        ca_ord = "ORD111111111111111111111111111111111111111"
+        a_ord = evaluate_deep_audit(_sample_midcap_info(addr=ca_ord, sym="ORDILINK"), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a_ord)
+        pt_ord = db.open_paper_trade(a_ord, cfg, live_price=0.0012, live_mc=1_200_000.0, live_liq=110_000.0)
+        db.close_paper_trade_manual(pt_ord["id"], settings=cfg)
+        with db._conn() as conn:
+            conn.execute("UPDATE paper_trades SET close_ts = ? WHERE id = ?", (now_i - 3600, pt_ord["id"]))
+        ord_before = db.get_audit(ca_ord)
+        assert ord_before["verdict"] == "EXPIRED" and ord_before["score"] >= 75
+        low_vol_info = _sample_midcap_info(addr=ca_ord, sym="ORDILINK", vol_1h=8_000.0, vol_5m=300.0)
+        eng.client.token_info = lambda addr, **kw: low_vol_info
+        eng._run_auto_audit(ca_ord, "hot_search:24h", cfg)
+        ord_after = db.get_audit(ca_ord)
+        assert ord_after["verdict"] == "EXPIRED" and ord_after["score"] == ord_before["score"]
+        assert not ord_after["detail"].get("deferred_security")
+
+        # ---- Fix #9: max_top10_pct strictly enforced (> 24% -> REJECTED, no hidden +4% slack!) ----
+        h_26 = _sample_holders(with_cex=False)
+        for row in h_26["list"]:
+            if row.get("addr_type") != 2:
+                row["amount_percentage"] = 0.026  # 10 non-LP * 2.6% = 26.0% (> 24.0% max_top10_pct!)
+        a_t10 = evaluate_deep_audit(_sample_midcap_info(addr="T101111111111111111111111111111111111111111", sym="T10"), _sample_sec(), h_26, cfg)
+        assert a_t10["verdict"] == "REJECTED" and any("Top 10" in r for r in a_t10["reasons"])
+
+        # ---- Fix #10: sm_accumulating honest text when sm_holding_cnt == 0 ----
+        h_nosm = _sample_holders(with_cex=False)
+        for row in h_nosm["list"]:
+            if row.get("addr_type") != 2:
+                row["tags"] = []
+                row["twitter_username"] = ""
+                row["usd_value"] = 10_000.0
+                row["buy_volume_cur"] = 8_000.0
+                row["sell_volume_cur"] = 0.0
+                row["sell_amount_percentage"] = 0.0
+        info_nosm = _sample_midcap_info(addr="NSM111111111111111111111111111111111111111", sym="NSM")
+        info_nosm["price"]["buy_volume_1h"] = 60_000.0
+        info_nosm["price"]["sell_volume_1h"] = 40_000.0
+        a_nosm = evaluate_deep_audit(info_nosm, _sample_sec(), h_nosm, cfg)
+        assert a_nosm["detail"]["sm_accumulating"] is True
+        assert not any("0 SM/KOL hold 0.0%" in p for p in a_nosm["detail"]["positives"])
+        assert any("Akumulasi Top 15 Holder aktif" in p for p in a_nosm["detail"]["positives"])
+
+        # ---- Fix #11: paper_analytics closed-only PnL reconciliation + by_score.open ----
+        syn_ana = [
+            {"id": 1, "symbol": "C1", "status": "CLOSED_TRAILING", "source_tag": "trending:6h:midcap", "entry_score": 80, "entry_mc": 1_500_000.0, "entry_price": 0.001, "current_price": 0.0014, "peak_mult": 1.6, "initial_usd": 35.0, "remaining_frac": 0.0, "realized_usd": 46.05, "fee_usd": 1.05},
+            {"id": 2, "symbol": "O1", "status": "OPEN", "source_tag": "trending:6h:midcap", "entry_score": 79, "entry_mc": 1_200_000.0, "entry_price": 0.001, "current_price": 0.0012, "peak_mult": 1.2, "initial_usd": 35.0, "remaining_frac": 1.0, "realized_usd": 0.0, "fee_usd": 0.35},
+        ]
+        ana = db.paper_analytics(trades=syn_ana)
+        sum_src = round(sum(x["net_pnl_usd"] for x in ana["by_source"]), 2)
+        sum_sc = round(sum(x["net_pnl_usd"] for x in ana["by_score"]), 2)
+        sum_mc = round(sum(x["net_pnl_usd"] for x in ana["by_mc_tier"]), 2)
+        sum_ex = round(sum(x["net_pnl_usd"] for x in ana["exit_breakdown"]), 2)
+        assert sum_src == sum_sc == sum_mc == sum_ex == 10.0, f"Analytics mismatch: {sum_src}/{sum_sc}/{sum_mc}/{sum_ex}"
+        tier_75 = next(x for x in ana["by_score"] if x["tier"] == "75-84")
+        assert tier_75["total"] == 2 and tier_75["open"] == 1 and tier_75["wins"] == 1 and tier_75["unrealized_pnl_usd"] > 0
+
+        # ---- Fix #12: TP1 sets soft_bep_hit=1, Post-TP1 2-tick anti-wick, Post-TP1 moonbag time-stop, SUPPORT_6H & <32 candle guard ----
+        # 12a. Young 28-candle rocket (SI-01 pattern) -> recent_support_6h == support_12h!
+        c28 = [{"ts": float(now_i - (28 - i) * 900), "open": 0.0001 + i * 0.000035, "high": 0.00015 + i * 0.00004, "low": 0.000093 if i == 0 else 0.00095, "close": 0.0011, "volume": 10000.0} for i in range(28)]
+        k15_yng = analyze_kline_15m(c28, 0.0011)
+        assert abs(k15_yng["recent_support_6h"] - k15_yng["support_12h"]) < 1e-9
+        # 12b. Mature UPTREND with higher 6h swing support -> sl_source == "SUPPORT_6H"!
+        p_s6 = build_trade_plan(0.00115, 1_150_000.0, cfg, kline_15m={"support_12h": 0.00080, "recent_support_6h": 0.00100, "resistance_12h": 0.00180, "trend_12h": "UPTREND"})
+        assert p_s6["sl_source"] == "SUPPORT_6H"
+        # 12c. TP1 jump sets soft_bep_hit=1 + Post-TP1 2-tick anti-wick when sl_min_confirm_sec=6.0 + 72h moonbag time-stop!
+        a_p12 = evaluate_deep_audit(_sample_midcap_info(addr="P121111111111111111111111111111111111111111", sym="P12"), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a_p12)
+        pt_p12 = db.open_paper_trade(a_p12, cfg, live_price=0.0010, live_mc=1_000_000.0, live_liq=100_000.0)
+        u_p1 = db.update_paper_trade_price(pt_p12["id"], pt_p12["tp1_price"] * 1.02, 1_450_000.0, settings=cfg, sl_min_confirm_sec=6.0)
+        assert u_p1["tp1_hit"] == 1 and u_p1["soft_bep_hit"] == 1
+        # Single-tick BEP dip with sl_min_confirm_sec=6.0 MUST hold OPEN (anti-wick!)
+        u_wick = db.update_paper_trade_price(pt_p12["id"], u_p1["sl_price"] * 0.99, 1_020_000.0, settings=cfg, sl_min_confirm_sec=6.0)
+        assert u_wick["status"] == "OPEN", "1st post-TP1 BEP wick tick should hold OPEN when sl_min_confirm_sec=6.0"
+        # Bounce back above BEP -> clears strike; then age 73h triggers post-TP1 Moonbag Time-Stop!
+        u_rec = db.update_paper_trade_price(pt_p12["id"], pt_p12["entry_price"] * 1.15, 1_150_000.0, settings=cfg, sl_min_confirm_sec=6.0)
+        assert u_rec["status"] == "OPEN"
+        with db._conn() as conn:
+            conn.execute("UPDATE paper_trades SET entry_ts = ? WHERE id = ?", (now_i - 73 * 3600, pt_p12["id"]))
+        u_moon = db.update_paper_trade_price(pt_p12["id"], pt_p12["entry_price"] * 1.15, 1_150_000.0, settings=cfg, sl_min_confirm_sec=6.0)
+        assert u_moon["status"] == "CLOSED_TIMESTOP" and "Moonbag" in (u_moon["close_reason"] or "")
+        # Adversarial Audit #1: Profitable Moonbag Time-Stop MUST NOT trigger Anti-Revenge Cooldown!
+        assert db.in_revenge_cooldown(pt_p12["address"], 12.0)[0] is False
+
+        # Adversarial Audit #3: promote_armed_to_triggered strips stale PISAU_JATUH yellow_flags too!
+        ca_pj = "PJH111111111111111111111111111111111111111"
+        info_pj = _sample_midcap_info(addr=ca_pj, sym="PJH", price=0.0010, mc=1_000_000.0)
+        info_pj["price"]["price_5m"] = 0.00116  # -13.8% 5m -> PISAU_JATUH -> ARMED!
+        a_pj = evaluate_deep_audit(info_pj, _sample_sec(), _sample_holders(), cfg)
+        assert a_pj["entry_stage"] == "ARMED" and any("Tekanan jual 5m dominan" in y for y in a_pj["detail"]["yellow_flags"])
+        db.upsert_audit(a_pj)
+        prom_pj = db.promote_armed_to_triggered(ca_pj, 0.00102, 1_020_000.0, "Pantulan 5m terkonfirmasi", settings=cfg)
+        assert prom_pj is not None and not any("Tekanan jual 5m dominan" in y for y in prom_pj["detail"]["yellow_flags"])
+
+        # Adversarial Audit #5: narrative O(N) HTMLParser immune to truncated <script>, ReDoS "<"*28000, and &#65;PI entity case!
+        t_rd0 = time.monotonic()
+        orig_pin2 = _narr._pinned_http_request
+        try:
+            _narr._WEB_CACHE.clear()
+            trunc_js = b"<html><body><h1>Just a Dog Meme</h1><script>const p=window.location.protocol; fetch('/api/v1'); // cut at 28KB"
+            _narr._pinned_http_request = lambda *a, **kw: (200, trunc_js)
+            r_trunc = _narr.verify_website("https://trunc.example.com", allow_network=True)
+            assert r_trunc["status"] == "LIVE_SITE", f"Truncated <script> bypassed stripping: {r_trunc}"
+            _narr._pinned_http_request = lambda *a, **kw: (200, b"<html><body>" + (b"<" * 28000))
+            _narr.verify_website("https://redos.example.com", allow_network=True)
+            assert (time.monotonic() - t_rd0) < 0.5, "ReDoS detected in narrative parser!"
+            _narr._pinned_http_request = lambda *a, **kw: (200, b"<html><body><p>&#65;PI &amp; &#83;DK Docs</p></body></html>")
+            r_ent = _narr.verify_website("https://ent.example.com", allow_network=True)
+            assert r_ent["status"] == "LIVE_PRODUCT", f"HTML entity case bug: {r_ent}"
+        finally:
+            _narr._pinned_http_request = orig_pin2
+            _narr._WEB_CACHE.clear()
+
+        # Adversarial Audit #6: Closed Paper Trade EXPIRED full audit NOT overwritten by DATA KURANG when holders=None!
+        hi_vol_ord = _sample_midcap_info(addr=ca_ord, sym="ORDILINK", vol_1h=80_000.0, vol_5m=6_000.0)
+        eng.client.token_info = lambda addr, **kw: hi_vol_ord
+        eng.client.token_security = lambda addr, **kw: _sample_sec()
+        eng.client.token_holders = lambda addr, **kw: None  # transient timeout
+        eng._run_auto_audit(ca_ord, "trending:6h:midcap", cfg)
+        ord_safe = db.get_audit(ca_ord)
+        assert ord_safe["verdict"] == "EXPIRED" and ord_safe["hold_tag"] != "DATA KURANG"
+
+        # Adversarial Audit #7: watch-lite raw top10_stat=26% (incl. LP/CEX) stays WATCHLIST + max_top10_pct=15% yellow zone works!
+        info_wl26 = _sample_midcap_info(addr="W261111111111111111111111111111111111111111", sym="W26", vol_1h=9_000.0, vol_5m=400.0)
+        info_wl26["stat"]["top_10_holder_rate"] = 0.26
+        a_wl26 = evaluate_deep_audit(info_wl26, None, None, cfg, deferred_security=True)
+        assert a_wl26["verdict"] == "WATCHLIST", f"watch-lite falsely rejected raw top10=26%: {a_wl26['reasons']}"
+        h_145 = _sample_holders(with_cex=False)
+        for row in h_145["list"]:
+            if row.get("addr_type") != 2:
+                row["amount_percentage"] = 0.0145  # 14.5% under max_top10_pct=15.0% -> yellow warning reachable!
+        a_y15 = evaluate_deep_audit(_sample_midcap_info(addr="Y151111111111111111111111111111111111111111", sym="Y15"), _sample_sec(), h_145, dict(cfg, max_top10_pct=15.0))
+        assert a_y15["verdict"] != "REJECTED" and any("Top 10 non-LP agak padat" in y for y in a_y15["detail"]["yellow_flags"])
+
+        # Re-Audit Bug #1: <title> ReDoS O(N) & <script>-injected <title> ignored!
+        orig_pin3 = _narr._pinned_http_request
+        try:
+            _narr._WEB_CACHE.clear()
+            t_t0 = time.monotonic()
+            _narr._pinned_http_request = lambda *a, **kw: (200, b"<title>" * 4000)
+            r_trd = _narr.verify_website("https://titleredos.example.com", allow_network=True)
+            assert (time.monotonic() - t_t0) < 0.3 and r_trd["title"] == ""
+            _narr._pinned_http_request = lambda *a, **kw: (200, b"<script>var s='<title>FAKE</title>';</script><title>REAL APP</title><body>hi</body>")
+            r_tscr = _narr.verify_website("https://titlescript.example.com", allow_network=True)
+            assert r_tscr["title"] == "REAL APP", f"Extracted fake script title: {r_tscr}"
+        finally:
+            _narr._pinned_http_request = orig_pin3
+            _narr._WEB_CACHE.clear()
+
+        # Re-Audit Bug #2 & #3: Stale DexScreener LP=0.0 in _price_tick does NOT trigger false CLOSED_LP_DRAIN, and _enrich_audit_live/delta_snapshot omit stale DexS fields!
+        ca_st = "STL111111111111111111111111111111111111111"
+        a_st = evaluate_deep_audit(_sample_midcap_info(addr=ca_st, sym="STL", price=0.001, mc=1_000_000.0, liq=90_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a_st)
+        pt_st = db.open_paper_trade(a_st, cfg, live_price=0.001, live_mc=1_000_000.0, live_liq=90_000.0)
+        assert pt_st is not None
+        stale_u = {"price": 0.00102, "ts": now_i, "dexs_ts": now_i - 240, "liquidity": 0.0, "vol_1h": 100.0, "chg_5m": -40.0, "source": "Jupiter"}
+        eng.price_feed.prices[ca_st] = dict(stale_u)
+        orig_fb = eng.price_feed.fetch_batch
+        try:
+            eng.price_feed.fetch_batch = lambda addrs, **kw: {ca_st: dict(stale_u)}
+            eng._price_tick()
+        finally:
+            eng.price_feed.fetch_batch = orig_fb
+        pt_st_after = next(t for t in db.list_all_paper_trades(limit=50) if t["id"] == pt_st["id"])
+        assert pt_st_after["status"] == "OPEN", f"Stale 240s LP=0.0 falsely closed trade: {pt_st_after['status']}"
+        eng.price_feed.prices[ca_st]["dexs_ts"] = now_i - 7200
+        enr_old = eng._enrich_audit_live(a_st, cfg)
+        assert "live_liquidity" not in enr_old and "live_chg_5m" not in enr_old
+        eng._active_tracked.add(ca_st)
+        dsnap = eng.delta_snapshot()
+        assert dsnap["prices"][ca_st]["lp"] is None and dsnap["prices"][ca_st]["c5"] is None
+        db.close_paper_trade_manual(pt_st["id"], settings=cfg)
+
+        # Re-Audit Bug #4: Empty non-None holders={"list": []} MUST NOT clobber protected EXPIRED Paper Trade audit with DATA KURANG!
+        eng.client.token_holders = lambda addr, **kw: {"list": []}
+        eng._run_auto_audit(ca_ord, "trending:6h:midcap", cfg)
+        ord_still_safe = db.get_audit(ca_ord)
+        assert ord_still_safe["verdict"] == "EXPIRED" and ord_still_safe["hold_tag"] != "DATA KURANG"
+
+    print("[TEST 11] 24h VPS Soak 12-Bug + 11 Adversarial Audit Regression Suite PASSED")
+
+
 if __name__ == "__main__":
     test_circuit_breaker_and_limiter()
     test_auditor_v4_midcap_guards()
@@ -1808,4 +2125,5 @@ if __name__ == "__main__":
     test_v42_exit_retention_and_analytics()
     test_v42_full_audit_20_regressions()
     test_v43_exit_slippage_equity_and_timeline()
-    print("\nALL 10 V4.3 PURE MID-CAP TEST SUITES PASSED!")
+    test_soak_24h_12_bug_regressions()
+    print("\nALL 11 V4.3 PURE MID-CAP TEST SUITES PASSED!")

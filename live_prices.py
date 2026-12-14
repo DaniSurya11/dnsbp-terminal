@@ -299,6 +299,11 @@ class LivePriceFeed:
                 for addr, u in updates.items():
                     prev_rec = self.prices.get(addr, {})
                     merged = dict(prev_rec)
+                    # Expire stale DexScreener metrics (>300s) when Jupiter keeps updating ts so stale LP/vol/txns never masquerade as fresh!
+                    if "dexs_ts" not in u and merged.get("dexs_ts"):
+                        if (now - _fi(merged.get("dexs_ts"))) > 300:
+                            for dk in ("liquidity", "vol_5m", "vol_1h", "vol_6h", "chg_5m", "chg_1h", "chg_6h", "buys_5m", "sells_5m", "buys_1h", "sells_1h", "dexs_ts"):
+                                merged.pop(dk, None)
                     for k, v in u.items():
                         if v is not None and v != "":
                             merged[k] = v

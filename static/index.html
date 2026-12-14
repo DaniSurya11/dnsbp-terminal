@@ -2630,7 +2630,7 @@ function renderPaperView() {
   const srcRows = (ana.by_source || []).map(r => `
     <tr>
       <td style="padding:6px 8px;font-weight:600;">${esc(r.source)}</td>
-      <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L)</td>
+      <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L${r.open ? ` · ${r.open} open` : ''})</td>
       <td class="r num" style="padding:6px 8px;">${r.win_rate_pct}%</td>
       <td class="r num ${r.net_pnl_usd>=0?'up':'dn'}" style="padding:6px 8px;font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</td>
       <td class="r num up" style="padding:6px 8px;">${r.best_mult}x</td>
@@ -2638,14 +2638,14 @@ function renderPaperView() {
   const scoreRows = (ana.by_score || []).map(r => `
     <tr>
       <td style="padding:6px 8px;font-weight:700;">Skor ${esc(r.tier)}</td>
-      <td class="r num" style="padding:6px 8px;">${r.total}</td>
+      <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L${r.open ? ` · ${r.open} open` : ''})</td>
       <td class="r num" style="padding:6px 8px;">${r.win_rate_pct}%</td>
       <td class="r num ${r.net_pnl_usd>=0?'up':'dn'}" style="padding:6px 8px;font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</td>
     </tr>`).join('');
   const mcTierRows = (ana.by_mc_tier || []).map(r => `
     <tr>
       <td style="padding:6px 8px;font-weight:700;">${esc(r.tier)}</td>
-      <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L)</td>
+      <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L${r.open ? ` · ${r.open} open` : ''})</td>
       <td class="r num" style="padding:6px 8px;">${r.win_rate_pct}%</td>
       <td class="r num ${r.net_pnl_usd>=0?'up':'dn'}" style="padding:6px 8px;font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</td>
       <td class="r num up" style="padding:6px 8px;">${r.best_mult}x</td>
@@ -3355,8 +3355,10 @@ function renderInspector(forceMount = false) {
     const effTp2Mc = (openPt && openPt.entry_mc > 0) ? (openPt.entry_mc * tp2m) : plan.tp2_mc;
     const effTp3Mc = (openPt && openPt.entry_mc > 0) ? (openPt.entry_mc * tp3m) : plan.tp3_mc;
     const tp1Fmt = tp1m.toFixed(2), tp2Fmt = tp2m.toFixed(2), tp3Fmt = tp3m.toFixed(2);
-    const slTagTxt = openPt ? (openPt.tp1_hit ? 'BEP' : (openPt.soft_bep_hit ? 'Soft BEP' : 'Live Paper')) : (plan.sl_source === 'SUPPORT_12H' ? 'Support 12j' : (plan.sl_source === 'MAX_SL_CAP' ? 'Max Cap' : 'Default'));
-    const tpTagTxt = plan.tp_source === 'RES_12H' ? ' · Res 12j' : (plan.tp_source === 'MC_LARGE' ? ' · MC $6M+' : (plan.tp_source === 'MC_MID' ? ' · MC $2M+' : ''));
+    const slTagTxt = openPt ? (openPt.tp1_hit ? 'BEP' : (openPt.soft_bep_hit ? 'Soft BEP' : 'Live Paper')) : (plan.sl_source === 'SUPPORT_6H' ? 'Support 6j' : (plan.sl_source === 'SUPPORT_12H' ? 'Support 12j' : (plan.sl_source === 'MAX_SL_CAP' ? 'Max Cap' : 'Default')));
+    const res12Val = Number(plan.resistance_12h || 0);
+    const tpIsRes12 = plan.tp_source === 'RES_12H' && (!openPt || (res12Val > 0 && effTp1P <= res12Val * 1.01));
+    const tpTagTxt = tpIsRes12 ? ' · Res 12j' : (plan.tp_source === 'MC_LARGE' ? ' · MC $6M+' : (plan.tp_source === 'MC_MID' ? ' · MC $2M+' : (openPt ? ' · Live Paper' : '')));
 
     let sniperHtml = '';
     if (a.verdict === 'SCOUT_PASS' && a.entry_stage === 'ARMED') {
@@ -3442,7 +3444,7 @@ function renderInspector(forceMount = false) {
         ${timingRow}
         ${effSlP && a.verdict !== 'REJECTED' ? `
           <div class="ladder">
-            <div class="lad-item"><div class="ll">${openPt ? 'Entry Paper Aktif ($' + Number(openPt.initial_usd || 0).toFixed(0) + ')' : 'Zona Entry (Support 12j)'}</div><div class="lv mono">${openPt ? fmtPrice(openPt.entry_price) + ' (' + fmtUsd(openPt.entry_mc) + ')' : fmtPrice(plan.entry_low) + ' – ' + fmtPrice(plan.entry_high)}</div></div>
+            <div class="lad-item"><div class="ll">${openPt ? 'Entry Paper Aktif ($' + Number(openPt.initial_usd || 0).toFixed(0) + ')' : ('Zona Entry (' + (plan.sl_source === 'SUPPORT_6H' ? 'Support 6j' : 'Support 12j') + ')')}</div><div class="lv mono">${openPt ? fmtPrice(openPt.entry_price) + ' (' + fmtUsd(openPt.entry_mc) + ')' : fmtPrice(plan.entry_low) + ' – ' + fmtPrice(plan.entry_high)}</div></div>
             <div class="lad-item"><div class="ll ${slAboveEntry ? 'up' : 'dn'}">${slAboveEntry ? `SL BEP Bersih (+${slBepGainPct}% · ${slTagTxt})` : `Cut Loss Wajib (-${slPct}% · ${slTagTxt})`}</div><div class="lv mono ${slAboveEntry ? 'up' : 'dn'}">&lt; ${fmtPrice(effSlP)} (${fmtUsd(effSlMc)})</div></div>
             <div class="lad-item"><div class="ll up">TP1 · ${tp1Fmt}x · Jual 50% + BEP${tpTagTxt}</div><div class="lv mono up">${fmtPrice(effTp1P)} (${fmtUsd(effTp1Mc)})</div></div>
             <div class="lad-item"><div class="ll up">TP2 · ${tp2Fmt}x · Jual 25% + Trailing</div><div class="lv mono up">${fmtPrice(effTp2P)} (${fmtUsd(effTp2Mc)})</div></div>

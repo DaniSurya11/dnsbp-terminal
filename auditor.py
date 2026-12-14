@@ -159,7 +159,8 @@ def build_trade_plan(
     res_12h = ffloat((kline_15m or {}).get("resistance_12h"))
     trend_12h = str((kline_15m or {}).get("trend_12h") or "")
     # In a confirmed 12h UPTREND with higher lows, anchor SL/Entry to active 6h swing support when higher than 12h floor
-    anchor_sup = sup_6h if (trend_12h == "UPTREND" and sup_6h > sup_12h and sup_6h < price) else sup_12h
+    use_sup_6h = bool(trend_12h == "UPTREND" and sup_6h > sup_12h and sup_6h < price)
+    anchor_sup = sup_6h if use_sup_6h else sup_12h
 
     # Anchor Entry Zone & Dynamic Support-Based SL neatly below active Support wick (4.5% buffer, clamped [min_sl, max_sl])
     entry_low = price * 0.94
@@ -176,7 +177,7 @@ def build_trade_plan(
             cand_sl = anchor_sup * 0.955  # 4.5% wick buffer below active Support
             max_cap_p = price * (1.0 - max_sl)
             sl_price = max(max_cap_p, min(price * (1.0 - min_sl), cand_sl))
-            sl_source = "MAX_SL_CAP" if cand_sl < max_cap_p else "SUPPORT_12H"
+            sl_source = "MAX_SL_CAP" if cand_sl < max_cap_p else ("SUPPORT_6H" if use_sup_6h else "SUPPORT_12H")
 
     eff_sl_pct = ((price - sl_price) / price * 100.0) if (price > 0 and sl_price > 0) else sl_pct_num
     sl_mc = mc * (sl_price / price) if (price > 0 and mc > 0) else mc * (1.0 - sl_pct)
@@ -198,7 +199,7 @@ def build_trade_plan(
             tp3_m = min(tp3_m, 2.60)
         if price > 0 and res_12h > 0:
             res_mult = (res_12h * 0.98) / price
-            if 1.18 <= res_mult < tp1_m:
+            if 1.12 <= res_mult < tp1_m:
                 tp1_m = round(res_mult, 4)
                 tp_source = "RES_12H"
         tp1_m = max(1.05, round(tp1_m, 4))
@@ -236,6 +237,7 @@ def build_trade_plan(
         "tp3_price": price * tp3_m,
         "tp3_mc": mc * tp3_m,
         "support_12h": sup_12h,
+        "anchor_support": anchor_sup,
         "resistance_12h": res_12h,
         "trend_12h": trend_12h,
     }
@@ -659,7 +661,8 @@ def analyze_kline_15m(kline_data: Optional[Any], current_price: float) -> dict[s
         h2 = win[mid_idx:]
         h1_low = min(c["low"] for c in h1 if c["low"] > 0)
         h2_low = min(c["low"] for c in h2 if c["low"] > 0)
-        recent_sup_6h = h2_low
+        # Only anchor a separate 6h swing support when >= 8h of 15m candles exist (stops young +1000% rockets bypassing overextended_guard!)
+        recent_sup_6h = h2_low if len(win) >= 32 else sup_12h
         h1_high = max(c["high"] for c in h1 if c["high"] > 0)
         h2_high = max(c["high"] for c in h2 if c["high"] > 0)
         h1_avg = sum(c["close"] for c in h1) / len(h1)
@@ -865,6 +868,7 @@ def evaluate_deep_audit(
     pair_created_ts: int = 0,
     deferred_security: bool = False,
     live_vol_6h: float = 0.0,
+    live_liq: Optional[float] = None,
 ) -> dict[str, Any]:
     addr = info.get("address", "")
     symbol = info.get("symbol", "?")
@@ -891,6 +895,10 @@ def evaluate_deep_audit(
     ath_price = ffloat(info.get("ath_price"))
     ath_mc = ath_price * supply if (ath_price > 0 and supply > 0) else 0.0
     liq = ffloat(info.get("liquidity") or pool_obj.get("liquidity"))
+    if live_liq is not None:
+        lv_liq = ffloat(live_liq, -1.0)
+        if lv_liq >= 0.0 and (liq <= 0.0 or lv_liq < liq):
+            liq = lv_liq
     mc_lp_ratio = (mc / liq) if liq > 0 else 999.0
     holders = fint(info.get("holder_count") or stat_obj.get("holder_count"))
 
@@ -1078,10 +1086,18 @@ def evaluate_deep_audit(
         red_flags.append(f"Ada 1 dompet pribadi pegang {h_audit['max_non_lp_pct']:.1f}% (>= 8%)")
     elif h_audit["max_non_lp_pct"] >= 5.0:
         yellow_flags.append(f"Whale terbesar pegang {h_audit['max_non_lp_pct']:.1f}%")
-    if top10_effective > (max_t10 + 4.0):
-        red_flags.append(f"Top 10 non-LP terlalu terkonsentrasi ({top10_effective:.1f}%)")
-    elif top10_effective > max_t10:
-        yellow_flags.append(f"Top 10 non-LP agak padat ({top10_effective:.1f}%)")
+    if not holders_missing:
+        if top10_effective > max_t10:
+            red_flags.append(f"Top 10 non-LP terlalu terkonsentrasi ({top10_effective:.1f}% > {max_t10:.0f}%)")
+        elif top10_effective > max(0.0, max_t10 * 0.85):
+            yellow_flags.append(f"Top 10 non-LP agak padat ({top10_effective:.1f}%)")
+    else:
+        # Raw GMGN top10_stat includes LP vaults & CEX wallets: only hard-reject extreme > max(58%, max_t10+34%)
+        t10_raw_cap = max(58.0, max_t10 + 34.0)
+        if top10_effective > t10_raw_cap:
+            red_flags.append(f"Top 10 holder terlalu padat ({top10_effective:.1f}% > {t10_raw_cap:.0f}%)")
+        elif top10_effective > max_t10:
+            yellow_flags.append(f"Top 10 mentah (termasuk LP/CEX) {top10_effective:.1f}% — menunggu audit Top 15 non-LP")
 
     ti_cnt = h_audit["transfer_in_cnt"]
     ti_pct = h_audit["transfer_in_pct"]
@@ -1180,9 +1196,14 @@ def evaluate_deep_audit(
             f"Waspada distribusi Top Holder/SM ({h_audit['sm_dumping_cnt']} SM / {h_audit['distributors_cnt']} Top Holder jual > beli)"
         )
     elif sm_accumulating:
-        positives.append(
-            f"Akumulasi Smart Money/Whale aktif: {h_audit['sm_holding_cnt']} SM/KOL hold {h_audit['sm_holding_pct']:.1f}% ({h_audit['sm_adding_cnt']} net beli, {h_audit['accumulators_cnt']} Top15 akumulasi)"
-        )
+        if h_audit["sm_holding_cnt"] > 0:
+            positives.append(
+                f"Akumulasi Smart Money/Whale aktif: {h_audit['sm_holding_cnt']} SM/KOL hold {h_audit['sm_holding_pct']:.1f}% ({h_audit['sm_adding_cnt']} net beli, {h_audit['accumulators_cnt']} Top15 akumulasi)"
+            )
+        else:
+            positives.append(
+                f"Akumulasi Top 15 Holder aktif: {h_audit['accumulators_cnt']} dompet akumulasi (Buy/Sell 1j {buy_velocity_1h:.2f}x)"
+            )
     if buy_velocity_1h >= 1.35 and vol_1h >= max(min_watch_vol_1h, min_vol_1h * 0.6):
         positives.append(f"Kecepatan beli 1j kuat (Buy/Sell {buy_velocity_1h:.2f}x)")
 
@@ -1257,7 +1278,12 @@ def evaluate_deep_audit(
     if holders >= 3000:
         positives.append(f"Komunitas Mid-Cap sangat mapan ({holders:,} holders)")
     if trend_12h == "UPTREND" and kline_15m:
-        positives.append(f"Struktur chart 15m UPTREND 12j ({kline_15m.get('change_12h_pct', 0):+.1f}%, Support ${kline_15m.get('support_12h', 0):.6f})")
+        s12_p = ffloat(kline_15m.get("support_12h"))
+        s6_p = ffloat(kline_15m.get("recent_support_6h"))
+        if s6_p > s12_p and s6_p < price:
+            positives.append(f"Struktur chart 15m UPTREND 12j ({kline_15m.get('change_12h_pct', 0):+.1f}%, Support 6j ${s6_p:.6f})")
+        else:
+            positives.append(f"Struktur chart 15m UPTREND 12j ({kline_15m.get('change_12h_pct', 0):+.1f}%, Support 12j ${s12_p:.6f})")
     if has_cex:
         cex_lbl = ", ".join(f"{c['exchange']} ({c['pct']:.1f}%)" for c in h_audit["cex_holders"][:3])
         positives.append(f"Dompet CEX terdeteksi di Top 15: {cex_lbl}")

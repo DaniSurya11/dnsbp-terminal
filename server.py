@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, urlparse
 from alerts import send_alerts
 from db import MASK_SENTINEL, SECRET_KEYS, RadarDB
 from gmgn_client import GmgnClient, is_valid_sol_address
-from radar_engine import RadarEngine
+from radar_engine import RadarEngine, _dexs_fresh
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_INDEX = os.path.join(BASE_DIR, "static", "index.html")
@@ -480,7 +480,7 @@ class RadarHandler(BaseHTTPRequestHandler):
                 float(audit["mc"]) / float(audit["price"]) if float(audit.get("price") or 0) > 0 else 0.0
             )
             live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else float(live.get("mc") or audit.get("mc") or 0)
-            live_liq = float(live["liquidity"]) if ("liquidity" in live) else None
+            live_liq = float(live["liquidity"]) if (_dexs_fresh(live, 180) and "liquidity" in live) else None
             if live_liq is None:
                 ds_q = self.server.engine.price_feed.fetch_dexs_quick(addr)
                 if ds_q and ("liquidity" in ds_q):
@@ -517,8 +517,7 @@ class RadarHandler(BaseHTTPRequestHandler):
             live_liq_cl = None
             if target_pt:
                 live_cl = self.server.engine.price_feed.get(target_pt["address"]) or {}
-                dexs_ts_cl = int(live_cl.get("dexs_ts") or live_cl.get("ts") or 0)
-                if "liquidity" in live_cl and dexs_ts_cl > 0 and (int(time.time()) - dexs_ts_cl) <= 300:
+                if _dexs_fresh(live_cl, 300) and "liquidity" in live_cl:
                     live_liq_cl = float(live_cl["liquidity"])
             res = self.server.db.close_paper_trade_manual(tid, settings=settings, live_liq=live_liq_cl)
             if not res:
