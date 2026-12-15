@@ -204,7 +204,7 @@ class RadarEngine:
     def _mark_audited(self, addr: str, now_m: float) -> None:
         with self._queue_lock:
             if len(self._audited_ts) > 600:
-                cutoff = now_m - self._audit_cooldown_sec
+                cutoff = min(now_m, time.monotonic()) - self._audit_cooldown_sec
                 self._audited_ts = {k: v for k, v in self._audited_ts.items() if v >= cutoff}
             self._audited_ts[addr] = now_m
 
@@ -223,7 +223,7 @@ class RadarEngine:
             "mass-deployer", "rug_ratio", "bundler", "top 10", "x hapus", "x ganti nama",
             "bot ", "is_show_alert", "show_alert", "peringatan keamanan", "flag keamanan",
             "honeypot", "mint", "freeze", "lp tidak terkunci", "lp tidak",
-            "dompet pribadi", "dev masih pegang", "tax tinggi", "pola dbc", "vault/lp", "transfer_in",
+            "dompet pribadi", "dev masih pegang", "tax tinggi", "pola dbc", "vault/lp", "#1/vault", "transfer_in",
         )):
             target_cd = 3600.0
         elif any(k in joined for k in ("volume 1j mati", "volume 1j terlalu mati", "lp terlalu tipis", "rasio mc/lp")):
@@ -564,6 +564,11 @@ class RadarEngine:
             ds_q = self.price_feed.fetch_dexs_quick(addr)
             if ds_q and ("liquidity" in ds_q):
                 live_liq = float(ds_q["liquidity"])
+        if live_p <= 0.0:
+            return {"ok": False, "error": "Harga live token belum tersedia — promosi dibatalkan."}
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        if mc_min > 0 and (live_mc <= 0.0 or live_mc < mc_min * 0.90):
+            return {"ok": False, "error": f"MC token tidak valid untuk Mid-Cap (${live_mc:,.0f}) — promosi dibatalkan."}
         if live_liq is not None and live_liq <= 0.0:
             return {"ok": False, "error": "LP token terdeteksi $0 (indikasi rug pull) — promosi dibatalkan."}
         k15_use = None
@@ -1078,11 +1083,13 @@ class RadarEngine:
             row_uts = int(a.get("updated_ts") or 0)
             if live_mc > 0 and live_mc < mc_min * 0.65:
                 if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC jatuh ke ${live_mc:,.0f}", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                    self._mark_watch_passive(addr, 3600.0)
                     self._bump_state_rev()
                     self.log("info", f"Riwayat (Expired) {sym}: MC jatuh ke ${live_mc:,.0f}")
                 continue
             if (not is_ct_pinned) and live_mc > 0 and live_mc > mc_max * 1.25:
                 if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC melewati batas atas Mid-Cap (${live_mc:,.0f})", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                    self._mark_watch_passive(addr, 3600.0)
                     self._bump_state_rev()
                     self.log("info", f"Riwayat (Expired) {sym}: MC lewat batas atas Mid-Cap (${live_mc:,.0f})")
                 continue
@@ -1097,11 +1104,13 @@ class RadarEngine:
                 hard_watch_ttl = max(eff_watch_exp_sec * 2.0, 6.0 * 3600.0) if has_live_feed else max(watch_exp_sec, 3.0 * 3600.0)
                 if age_sec >= hard_watch_ttl:
                     if self.db.expire_audit(addr, f"Watchlist kedaluwarsa (batas pantau {int(hard_watch_ttl/3600)}j terlampaui)", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                        self._mark_watch_passive(addr, 3600.0)
                         self._bump_state_rev()
                         self.log("info", f"Riwayat (Expired) {sym}: batas pantau Watchlist {int(hard_watch_ttl/3600)}j selesai")
                     continue
                 if age_sec >= eff_watch_exp_sec and (live_v5 < max(250.0, min_vol_5m * 0.25) or live_v1h < min_watch_vol):
                     if self.db.expire_audit(addr, f"Watchlist kedaluwarsa ({int(eff_watch_exp_sec/60)}m volume sepi: 5m ${live_v5:,.0f})", expected_verdict="WATCHLIST", expected_updated_ts=row_uts):
+                        self._mark_watch_passive(addr, 3600.0)
                         self._bump_state_rev()
                         self.log("info", f"Riwayat (Expired) {sym}: volume Watchlist mati > {int(eff_watch_exp_sec/60)}m")
                     continue
@@ -1195,10 +1204,12 @@ class RadarEngine:
                     self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Entry Siap ({rc_tr_msg})")
             elif sl_breached:
                 if self.db.expire_audit(addr, f"Entry Siap batal: harga jebol SL ({delta_pct:+.1f}%)", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
+                    self._mark_watch_passive(addr, 1800.0)
                     self._bump_state_rev()
                     self.log("warn", f"Riwayat (SL Hit) {sym}: turun {delta_pct:.1f}% dari harga Entry Siap")
             elif (now - trig_ts) >= entry_exp_sec:
                 if self.db.expire_audit(addr, f"Jendela Entry Siap berakhir ({int(entry_exp_sec/3600)}j, Peak {a.get('peak_mult',1):.2f}x)", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
+                    self._mark_watch_passive(addr, 1800.0)
                     self._bump_state_rev()
                     self.log("info", f"Riwayat (Expired) {sym}: jendela entry {int(entry_exp_sec/3600)} jam selesai.")
 
@@ -1217,6 +1228,7 @@ class RadarEngine:
                     self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Siap Bidik ({rc_arm_msg})")
             elif (now - armed_ts) >= armed_exp_sec:
                 if self.db.expire_audit(addr, f"Siap Bidik kedaluwarsa ({int(armed_exp_sec/3600)}j tanpa pantulan bersih)", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
+                    self._mark_watch_passive(addr, 1800.0)
                     self._bump_state_rev()
                     self.log("info", f"Riwayat (Expired) {sym}: antrean Siap Bidik selesai > {int(armed_exp_sec/3600)} jam.")
 
@@ -1310,6 +1322,7 @@ class RadarEngine:
                         self._send_alert_async(settings, msg)
             elif action == "DISARM":
                 if self.db.disarm_audit(addr, note):
+                    self._mark_watch_passive(addr, 1800.0)
                     self._bump_state_rev()
                     self.log("warn", f"Batal Bidik → Riwayat ({sym}): {note}")
             else:
@@ -1445,6 +1458,10 @@ class RadarEngine:
             )
             if (now_m - self._audited_ts.get(addr, -1e9)) < cd_req:
                 return False
+
+        # Never waste GMGN quota or queue slots re-auditing an already-active ARMED / ENTRY_TRIGGERED token!
+        if self.db.is_active_scout_pass(addr):
+            return False
 
         if quick_cand is not None:
             passed, _ = quick_screen_candidate(quick_cand, settings)
@@ -1695,12 +1712,54 @@ class RadarEngine:
         pre_existing = self.db.get_audit(addr)
         if pre_existing and int(pre_existing.get("archived") or 0) == 1:
             return
+        # Never re-audit a token already active in ARMED / ENTRY_TRIGGERED (_sniper_tick & _lifecycle_tick manage it live!)
+        if pre_existing and pre_existing.get("verdict") == "SCOUT_PASS":
+            self._mark_watch_passive(addr, 1800.0)
+            return
         rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
         is_active_wake = any(k in src_tag for k in ("wakeup", "velocity_spike", "reversal_15m"))
         if self.db.in_revenge_cooldown(addr, rev_hours)[0]:
             return
         if (not is_active_wake) and self.db.has_recent_closed_paper(addr, within_sec=600):
             return
+
+        # Zero-quota passive skip: if token is ALREADY in WATCHLIST (not an active wakeup) and fresh live DexScreener
+        # ALREADY proves healthy LP, MC bounds & MC/LP ratio while volume is still below any passing gate -> extend
+        # passive cooldown without burning GMGN/RPC! (Fail-open NEVER allowed: missing/zero/illiquid LP or MC runs full check!)
+        if (not is_active_wake) and pre_existing and pre_existing.get("verdict") == "WATCHLIST":
+            live_chk = self.price_feed.get(addr) or {}
+            if _dexs_fresh(live_chk, 240) and ("vol_1h" in live_chk) and ("vol_5m" in live_chk) and ("liquidity" in live_chk):
+                lv1 = ffloat(live_chk.get("vol_1h"))
+                lv5 = ffloat(live_chk.get("vol_5m"))
+                lv6 = ffloat(live_chk.get("vol_6h"))
+                llp = ffloat(live_chk.get("liquidity"))
+                lv_p = ffloat(live_chk.get("price"))
+                sup_chk = ffloat(pre_existing.get("supply")) or (
+                    ffloat(pre_existing.get("mc")) / ffloat(pre_existing.get("price"))
+                    if ffloat(pre_existing.get("price")) > 0 else 0.0
+                )
+                lmc = (lv_p * sup_chk) if (lv_p > 0.0 and sup_chk > 0.0) else ffloat(live_chk.get("mc"))
+                min_liq_chk = ffloat(settings.get("min_liquidity", 30000))
+                mc_min_chk = ffloat(settings.get("mc_min", 250000))
+                mc_max_chk = ffloat(settings.get("mc_max", 15000000))
+                min_v1_chk = ffloat(settings.get("min_vol_1h", 25000))
+                min_v5_chk = ffloat(settings.get("min_vol_5m", 2000))
+                adapt_v1_chk = ffloat(settings.get("adaptive_min_vol_1h", 15000))
+                min_v5_ad_chk = min(min_v5_chk, max(750.0, min_v5_chk * 0.50)) if min_v5_chk > 0 else 0.0
+                plausible_vol = (
+                    (lv1 >= min_v1_chk * 0.85 and lv5 >= min_v5_chk * 0.85)
+                    or (
+                        adapt_v1_chk > 0
+                        and lv1 >= adapt_v1_chk * 0.85
+                        and lv5 >= min_v5_ad_chk * 0.85
+                        and (llp >= 150_000.0 or lv6 >= 120_000.0)
+                    )
+                )
+                mc_still_ok = (lmc > 0.0) and (mc_min_chk <= lmc <= mc_max_chk)
+                lp_still_ok = (llp >= min_liq_chk) and (llp > 0.0) and ((lmc / llp) <= max_mc_lp_for(lmc, llp))
+                if (not plausible_vol) and lp_still_ok and mc_still_ok:
+                    self._mark_watch_passive(addr, 1800.0)
+                    return
 
         mc_min = ffloat(settings.get("mc_min", 250000))
         mc_max = ffloat(settings.get("mc_max", 15000000))
@@ -1725,6 +1784,10 @@ class RadarEngine:
         if rpc_url:
             rpc_res = self.rpc_checker.check_token(rpc_url, addr)
             if rpc_res and not rpc_res["passed"]:
+                self._apply_reject_cooldown(addr, list(rpc_res.get("reasons") or []))
+                if pre_existing and pre_existing.get("verdict") == "WATCHLIST":
+                    if self.db.expire_audit(addr, f"Dicoret RPC Pre-Check: {rpc_res['reasons'][0]}", expected_verdict="WATCHLIST"):
+                        self._bump_state_rev()
                 with self._state_lock:
                     self._session_filtered += 1
                 self.log("warn", f"RPC Pre-Check DISARING {addr[:6]}…: {rpc_res['reasons'][0]} (0 kuota GMGN)")
@@ -1762,6 +1825,7 @@ class RadarEngine:
                 sym_oob = str(pre_oob.get("symbol") or "").strip().lstrip("$").lower()
                 if not (ct_oob and ((addr.lower() in ct_oob) or (bool(sym_oob) and sym_oob in ct_oob))):
                     if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC di luar rentang Mid-Cap (${mc:,.0f})", expected_verdict="WATCHLIST"):
+                        self._mark_watch_passive(addr, 3600.0)
                         self._bump_state_rev()
             return
 
@@ -1961,6 +2025,7 @@ class RadarEngine:
         min_alert_sc = fint(settings.get("min_alert_score", 76))
 
         if audit["verdict"] == "SCOUT_PASS":
+            self._mark_watch_passive(addr, 1800.0)
             stage = audit.get("entry_stage", "ENTRY_TRIGGERED")
             if stage == "ARMED":
                 self.log(

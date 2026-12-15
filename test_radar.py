@@ -2111,7 +2111,141 @@ def test_soak_24h_12_bug_regressions() -> None:
         ord_still_safe = db.get_audit(ca_ord)
         assert ord_still_safe["verdict"] == "EXPIRED" and ord_still_safe["hold_tag"] != "DATA KURANG"
 
-    print("[TEST 11] 24h VPS Soak 12-Bug + 11 Adversarial Audit Regression Suite PASSED")
+        # ---- 20h Live VPS Soak Bugfixes (#1 ARMED re-audit loop, #2 Watchlist churn & dead-vol skip, #3 Fail-closed MC=0) ----
+        import radar_engine as _re20
+        orig_m20 = _re20.time.monotonic
+        try:
+            _re20.time.monotonic = lambda: 50_000.0
+            # Bug #1: Already-ARMED token MUST NEVER be re-enqueued or re-audited (0 GMGN calls, preserves sniper_note!)
+            ca_arm = "ARM2011111111111111111111111111111111111111"
+            info_arm = _sample_midcap_info(addr=ca_arm, sym="ARM20", price=0.0046, mc=4_600_000.0, liq=190_000.0)
+            info_arm["price"]["price_5m"] = 0.0054  # -14.8% 5m -> PISAU_JATUH -> ARMED!
+            a_arm = evaluate_deep_audit(info_arm, _sample_sec(), _sample_holders(), cfg)
+            assert a_arm["verdict"] == "SCOUT_PASS" and a_arm["entry_stage"] == "ARMED"
+            db.upsert_audit(a_arm)
+            db.update_sniper_note(ca_arm, "Menunggu pantulan sehat")
+            assert db.is_active_scout_pass(ca_arm) is True
+            assert eng._enqueue_candidate(ca_arm, "hot_search:24h", None, cfg) is False
+            arm_calls = {"n": 0}
+            def _count_info(addr, **kw):
+                arm_calls["n"] += 1
+                return _sample_midcap_info(addr=addr, sym="ARM20", price=0.0046, mc=4_600_000.0, liq=190_000.0)
+            eng.client.token_info = _count_info
+            eng._run_auto_audit(ca_arm, "hot_search:24h", cfg)
+            assert arm_calls["n"] == 0, f"ARMED token burned {arm_calls['n']} GMGN calls!"
+            arm_after = db.get_audit(ca_arm)
+            assert arm_after["entry_stage"] == "ARMED" and arm_after["detail"].get("sniper_note") == "Menunggu pantulan sehat"
+            # Disarming clears is_active_scout_pass
+            db.disarm_audit(ca_arm, "Test disarm")
+            assert db.is_active_scout_pass(ca_arm) is False
+
+            # Bug #2a: Watchlist dead-volume expiry applies 60m passive cooldown (blocks 30m churn, allows after 60m & on restore!)
+            ca_ch = "CHRN111111111111111111111111111111111111111"
+            a_ch = evaluate_deep_audit(_sample_midcap_info(addr=ca_ch, sym="CHRN", vol_1h=6_000.0, vol_5m=100.0), None, None, cfg, deferred_security=True)
+            a_ch["verdict"] = "WATCHLIST"; a_ch["entry_stage"] = "NONE"
+            db.upsert_audit(a_ch)
+            with db._conn() as conn:
+                conn.execute("UPDATE audits SET updated_ts=? WHERE address=?", (now_i - 3000, ca_ch))
+            eng.price_feed.prices[ca_ch] = {"price": 0.001, "mc": 1_000_000.0, "liquidity": 80_000.0, "vol_1h": 2_000.0, "vol_5m": 50.0, "ts": now_i, "dexs_ts": now_i}
+            eng._lifecycle_tick([db.get_audit(ca_ch)], [], [], {ca_ch: 1e9}, cfg, armed_list=[])
+            assert db.get_audit(ca_ch)["verdict"] == "EXPIRED"
+            _re20.time.monotonic = lambda: 51_800.0  # +30m -> still blocked by 60m expiry cooldown!
+            assert eng._enqueue_candidate(ca_ch, "hot_search:24h", None, cfg) is False
+            _re20.time.monotonic = lambda: 53_700.0  # +61.6m -> allowed again
+            assert eng._enqueue_candidate(ca_ch, "hot_search:24h", None, cfg) is True
+            eng._queued_prio.pop(ca_ch, None)
+
+            # Bug #2b: Passive re-audit on already-WATCHLIST token with fresh dead DexS vol skips with 0 GMGN calls; active velocity_spike still audits!
+            _re20.time.monotonic = lambda: 55_000.0
+            ca_dw = "DWL2011111111111111111111111111111111111111"
+            a_dw = evaluate_deep_audit(_sample_midcap_info(addr=ca_dw, sym="DWL20", vol_1h=6_000.0, vol_5m=120.0), None, None, cfg, deferred_security=True)
+            a_dw["verdict"] = "WATCHLIST"; a_dw["entry_stage"] = "NONE"
+            db.upsert_audit(a_dw)
+            eng.price_feed.prices[ca_dw] = {"price": 0.001, "mc": 1_000_000.0, "liquidity": 75_000.0, "vol_1h": 1_800.0, "vol_5m": 80.0, "ts": now_i, "dexs_ts": now_i}
+            dw_calls = {"n": 0}
+            def _dw_info(addr, **kw):
+                dw_calls["n"] += 1
+                return _sample_midcap_info(addr=addr, sym="DWL20", vol_1h=6_000.0, vol_5m=120.0)
+            eng.client.token_info = _dw_info
+            eng._run_auto_audit(ca_dw, "hot_search:24h", cfg)
+            assert dw_calls["n"] == 0, f"Dead-vol passive Watchlist burned {dw_calls['n']} GMGN calls!"
+            eng._run_auto_audit(ca_dw, "watchlist:velocity_spike", cfg)
+            assert dw_calls["n"] == 1, "Active velocity_spike MUST still run GMGN audit!"
+
+            # Bug #2c: RPC Pre-Check rejection applies 3600s contract cooldown (blocks at +600s > 540s!)
+            _re20.time.monotonic = lambda: 58_000.0
+            ca_rpc = "RPC2011111111111111111111111111111111111111"
+            orig_rpc = eng.rpc_checker.check_token
+            try:
+                eng.rpc_checker.check_token = lambda url, a: {"passed": False, "reasons": ["Mint authority BELUM renounced"]}
+                eng._run_auto_audit(ca_rpc, "trending:6h:midcap", dict(cfg, solana_rpc_url="https://rpc.example"))
+                _re20.time.monotonic = lambda: 58_600.0  # +10m (> 9m default cooldown, < 60m contract cooldown!)
+                assert eng._enqueue_candidate(ca_rpc, "trending:6h:midcap", None, cfg) is False
+            finally:
+                eng.rpc_checker.check_token = orig_rpc
+        finally:
+            _re20.time.monotonic = orig_m20
+
+        # Bug #3: Fail-closed MC=0 guard in open_paper_trade (manual & auto), evaluate_sniper_trigger, and force_trigger_sniper!
+        a_mc0 = evaluate_deep_audit(_sample_midcap_info(addr="MC01111111111111111111111111111111111111111", sym="MC0"), _sample_sec(), _sample_holders(), cfg)
+        a_mc0["mc"] = 0.0
+        assert db.open_paper_trade(a_mc0, cfg, live_price=0.001, live_mc=0.0, live_liq=90_000.0, is_auto=False) is None
+        assert "kosong" in (db.last_paper_error or "").lower()
+        act_mc0, _ = evaluate_sniper_trigger(a_mc0, 0.001, 0.0, 90_000.0, 3.0, 10, 2, 5000.0, [], cfg)
+        assert act_mc0 == "WAIT"
+        # Adversarial #3: evaluate_sniper_trigger with live_mc=0 MUST STILL DISARM on LP=$0 rug or SL breach!
+        act_mc0_rug, _ = evaluate_sniper_trigger(a_mc0, 0.001, 0.0, 0.0, 3.0, 10, 2, 5000.0, [], cfg)
+        assert act_mc0_rug == "DISARM", f"live_mc=0 masked LP=$0 DISARM: {act_mc0_rug}"
+        act_mc0_sl, _ = evaluate_sniper_trigger(a_mc0, 0.0005, 0.0, 90_000.0, -5.0, 2, 10, 5000.0, [], cfg)
+        assert act_mc0_sl == "DISARM", f"live_mc=0 masked SL crash DISARM: {act_mc0_sl}"
+        # Adversarial #6: force_trigger_sniper MUST reject mc=0 instead of promoting to ENTRY_TRIGGERED @ MC $0!
+        a_mc0_arm = dict(a_mc0, verdict="SCOUT_PASS", entry_stage="ARMED", mc=0.0, supply=0.0)
+        db.upsert_audit(a_mc0_arm)
+        ft_mc0 = eng.force_trigger_sniper(a_mc0["address"], open_paper=True)
+        assert ft_mc0["ok"] is False and db.get_audit(a_mc0["address"])["entry_stage"] == "ARMED"
+
+        # Adversarial #1, #2, #4, #5: MC/LP ratio & missing-LP never skipped; >600 _audited_ts no mass-wipe; RPC Vault cooldown & Watchlist expiry!
+        try:
+            _re20.time.monotonic = lambda: 60_000.0
+            # Adv #1: WATCHLIST token with MC/LP = 62.5x ($2.5M / $40K > 20x) MUST NOT be skipped by dead-vol passive skip!
+            ca_mclp = "MCLP111111111111111111111111111111111111111"
+            a_mclp = evaluate_deep_audit(_sample_midcap_info(addr=ca_mclp, sym="MCLP", price=0.0025, mc=2_500_000.0, liq=150_000.0, vol_1h=6_000.0, vol_5m=100.0), None, None, cfg, deferred_security=True)
+            a_mclp["verdict"] = "WATCHLIST"; a_mclp["entry_stage"] = "NONE"
+            db.upsert_audit(a_mclp)
+            eng.price_feed.prices[ca_mclp] = {"price": 0.0025, "mc": 2_500_000.0, "liquidity": 40_000.0, "vol_1h": 5_000.0, "vol_5m": 80.0, "ts": now_i, "dexs_ts": now_i}
+            mclp_calls = {"n": 0}
+            def _mclp_info(addr, **kw):
+                mclp_calls["n"] += 1
+                return _sample_midcap_info(addr=addr, sym="MCLP", price=0.0025, mc=2_500_000.0, liq=40_000.0, vol_1h=5_000.0, vol_5m=80.0)
+            eng.client.token_info = _mclp_info
+            eng._run_auto_audit(ca_mclp, "hot_search:24h", cfg)
+            assert mclp_calls["n"] == 1, "Illiquid MC/LP=62.5x WATCHLIST token was falsely skipped!"
+
+            # Adv #2: _apply_reject_cooldown with >600 entries MUST NOT wipe active cooldowns!
+            eng_wipe = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+            for wi in range(605):
+                eng_wipe._audited_ts[f"W{wi:03d}111111111111111111111111111111111111111"] = 59_950.0  # active 50s ago!
+            eng_wipe._apply_reject_cooldown("RPW111111111111111111111111111111111111111", ["Mint authority BELUM renounced"])
+            assert len(eng_wipe._audited_ts) >= 605, f"Future timestamp mass-wiped _audited_ts to {len(eng_wipe._audited_ts)}!"
+
+            # Adv #4 & #5: RPC Vault ("Akun #1/Vault") applies 3600s cooldown AND expires existing WATCHLIST row!
+            ca_rv = "RVLT111111111111111111111111111111111111111"
+            a_rv = evaluate_deep_audit(_sample_midcap_info(addr=ca_rv, sym="RVLT", vol_1h=6_000.0, vol_5m=100.0), None, None, cfg, deferred_security=True)
+            a_rv["verdict"] = "WATCHLIST"; a_rv["entry_stage"] = "NONE"
+            db.upsert_audit(a_rv)
+            orig_rpc2 = eng.rpc_checker.check_token
+            try:
+                eng.rpc_checker.check_token = lambda url, a: {"passed": False, "reasons": ["RPC On-Chain: Akun #1/Vault pegang 71.0% supply"]}
+                eng._run_auto_audit(ca_rv, "trending:6h:midcap", dict(cfg, solana_rpc_url="https://rpc.example"))
+                assert db.get_audit(ca_rv)["verdict"] == "EXPIRED", "RPC Pre-Check did not expire existing WATCHLIST row!"
+                _re20.time.monotonic = lambda: 61_000.0  # +1000s (> 540s, < 3600s) -> must stay blocked!
+                assert eng._enqueue_candidate(ca_rv, "trending:6h:midcap", None, cfg) is False
+            finally:
+                eng.rpc_checker.check_token = orig_rpc2
+        finally:
+            _re20.time.monotonic = orig_m20
+
+    print("[TEST 11] 24h VPS Soak 12-Bug + 11 Adversarial Audit + 20h Live Soak + 7 Re-Audit Regressions PASSED")
 
 
 if __name__ == "__main__":

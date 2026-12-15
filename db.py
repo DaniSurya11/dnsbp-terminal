@@ -576,6 +576,14 @@ class RadarDB:
             row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
         return self._row_to_audit(row) if row else None
 
+    def is_active_scout_pass(self, address: str) -> bool:
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                "SELECT 1 FROM audits WHERE address = ? AND verdict = 'SCOUT_PASS' AND archived = 0 LIMIT 1",
+                (address,),
+            ).fetchone()
+        return row is not None
+
     def upsert_audit(self, audit: dict[str, Any], preserve_signal_on_reaudit: bool = False, preserve_updated_ts: bool = False) -> bool:
         now = int(time.time())
         addr = audit["address"]
@@ -1109,8 +1117,12 @@ class RadarDB:
             return None
         mc_min = float(settings.get("mc_min", 250000))
         min_liq = float(settings.get("min_liquidity", 30000))
-        if mc > 0 and mc_min > 0 and mc < mc_min * 0.90:
-            self.last_paper_error = f"Entry dibatalkan: MC jatuh di bawah batas Mid-Cap (${mc:,.0f} < ${mc_min * 0.90:,.0f})."
+        if mc_min > 0 and (mc <= 0.0 or mc < mc_min * 0.90):
+            self.last_paper_error = (
+                "Entry dibatalkan: Market Cap token kosong ($0) — tidak valid untuk Mid-Cap."
+                if mc <= 0.0
+                else f"Entry dibatalkan: MC jatuh di bawah batas Mid-Cap (${mc:,.0f} < ${mc_min * 0.90:,.0f})."
+            )
             return None
         if min_liq > 0 and (live_liq is not None or liq > 0) and liq < min_liq * 0.85:
             self.last_paper_error = f"Entry dibatalkan: LP live terlalu tipis (${liq:,.0f} < ${min_liq * 0.85:,.0f})."

@@ -807,6 +807,8 @@ def evaluate_sniper_trigger(
         return "DISARM", f"Batal bidik: LP menyusut drastis ke ${live_liq:,.0f}"
     if live_mc > 0 and live_mc > mc_max * 1.6:
         return "DISARM", f"Batal bidik: MC sudah lari terlalu tinggi (${live_mc:,.0f})"
+    if mc_min > 0 and not (live_mc > 0):
+        return "WAIT", "Menunggu data Market Cap live..."
 
     # V4.1 Support-Distance Guard in Rebound Watcher: don't trigger while still overextended above active Support!
     if eff_sup > 0 and max_dist_sup > 0:
