@@ -7,9 +7,13 @@ BACKUP_DIR="${DNSBP_BACKUP_DIR:-/opt/dnsbp-backups}"
 STAMP="$(date -u +%Y%m%d_%H%M%S)"
 OUT_DB="${BACKUP_DIR}/radar_${STAMP}.db"
 OUT_GZ="${OUT_DB}.gz"
+BACKUP_VERIFIED=0
 
 cleanup() {
     rm -f "${OUT_DB}"
+    if [[ "${BACKUP_VERIFIED}" -ne 1 ]]; then
+        rm -f "${OUT_GZ}"
+    fi
 }
 trap cleanup EXIT
 
@@ -31,6 +35,7 @@ fi
 gzip -f "${OUT_DB}"
 chmod 600 "${OUT_GZ}"
 gzip -t "${OUT_GZ}"
+BACKUP_VERIFIED=1
 
 # Prune old backups ONLY after new backup passes integrity & gzip verification
 find "${BACKUP_DIR}" -maxdepth 1 -type f -name "radar_*.db.gz" -mtime +14 -delete

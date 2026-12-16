@@ -2,7 +2,7 @@
 
 > [!NOTE]
 > **Catatan Arsip / Playbook Manual Historis (Bukan Spesifikasi Engine V4.3+):**  
-> Dokumen ini adalah catatan edukasi manual pra-trending micro-cap (`$15K–$80K` MC). Engine otomatis **DNSBP Terminal V4.3.3** berfokus 100% pada **Pure Mid-Cap Swing (`$250K–$15M` MC)** — lihat [`GLOSSARY.md`](../GLOSSARY.md) dan [`docs/adr/`](adr/) untuk aturan teknis engine.
+> Dokumen ini adalah catatan edukasi manual pra-trending micro-cap (`$15K–$80K` MC). Engine otomatis **DNSBP Terminal V4.3.4** berfokus 100% pada **Pure Mid-Cap Swing (`$250K–$15M` MC)** — lihat [`GLOSSARY.md`](../GLOSSARY.md) dan [`docs/adr/`](adr/) untuk aturan teknis engine.
 
 Panduan ini adalah pasangan lanjutan dari [sol_trading_playbook.md](sol_trading_playbook.md) (yang fokus pada target `+30%` s/d `1x` di mid-cap). Di sini kita membedah cara kerja khusus **berburu 10x sebelum sebuah koin masuk papan Trending** — lengkap dengan **praktek langsung live pasar Solana tanggal 12 Desember 2026 pukul 13:24–13:31 WIB**.
 

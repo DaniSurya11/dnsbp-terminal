@@ -11,4 +11,4 @@ Restrict the terminal exclusively to Pure Mid-Cap Solana Swings (`$250K–$15M` 
 
 ## Consequences
 - **Benefits:** Compact 24/7 SQLite database (<1 MB), high signal-to-noise dashboard, preserved forensic history for every Paper Trade.
-- **Trade-offs:** Auto-filtered false negatives are not persisted to SQLite for post-hoc batch study (only emitted to structured logs).
+- **Trade-offs:** Auto-filtered false negatives are not persisted to SQLite for post-hoc batch study (full kill-switch rejections are emitted to structured logs, while cheap pre-screen/dead-volume skips increment `_session_filtered` silently).

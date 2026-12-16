@@ -1,4 +1,4 @@
-"""Zero-dependency HTTP API, SSE Delta Stream & web dashboard server for DNSBP Terminal V4.3.3 (Hardened Pure Mid-Cap)."""
+"""Zero-dependency HTTP API, SSE Delta Stream & web dashboard server for DNSBP Terminal V4.3.4 (Hardened Pure Mid-Cap)."""
 
 import argparse
 import base64
@@ -268,8 +268,8 @@ class RadarHandler(BaseHTTPRequestHandler):
                 if valid_focus and (now_m - last_focus_refresh) >= 120.0:
                     self.server.engine.set_focus(valid_focus)
                     last_focus_refresh = now_m
-                cur_dseq = self.server.engine.price_feed.delta_seq
-                cur_srev = self.server.engine.state_rev
+                cur_dseq = self.server.engine.price_feed.get_delta_seq()
+                cur_srev = self.server.engine.get_state_rev()
                 if cur_dseq != last_dseq or cur_srev != last_srev or (now_m - last_sent) >= 2.0:
                     pkt = self.server.engine.delta_snapshot(focus_ca="")
                     last_dseq = pkt["delta_seq"]
@@ -351,6 +351,9 @@ class RadarHandler(BaseHTTPRequestHandler):
                 self.send_header("Content-Type", "text/html; charset=utf-8")
                 self.send_header("Content-Length", str(len(body)))
                 self.send_header("Cache-Control", "no-store")
+                self.send_header("X-Content-Type-Options", "nosniff")
+                self.send_header("X-Frame-Options", "DENY")
+                self.send_header("Referrer-Policy", "no-referrer")
                 self.end_headers()
                 self._safe_write(body)
             except FileNotFoundError:
@@ -513,10 +516,17 @@ class RadarHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/paper/close":
-            try:
-                tid = int(body.get("id", 0) or 0)
-            except (ValueError, TypeError):
+            raw_tid = body.get("id", 0)
+            if isinstance(raw_tid, bool):
                 self._send_json({"ok": False, "error": "ID posisi tidak valid."}, status=400)
+                return
+            try:
+                tid = int(raw_tid or 0)
+            except (ValueError, TypeError, OverflowError):
+                self._send_json({"ok": False, "error": "ID posisi tidak valid."}, status=400)
+                return
+            if tid <= 0 or tid > 9223372036854775807:
+                self._send_json({"ok": False, "error": "ID posisi di luar rentang valid."}, status=400)
                 return
             ok_c, payload_c = self.server.engine.close_manual_paper_trade(tid)
             self._send_json(payload_c, status=200 if ok_c else 400)
@@ -553,7 +563,9 @@ class RadarHandler(BaseHTTPRequestHandler):
             if not res:
                 self._send_json({"ok": False, "error": "Isi Telegram Bot Token + Chat ID atau Discord Webhook URL dulu."}, status=400)
                 return
-            self._send_json({"ok": True, "results": res})
+            any_ok = any(bool(v.get("ok")) for v in res.values())
+            err_msg = "" if any_ok else "Semua kanal webhook gagal terkirim — cek token/URL."
+            self._send_json({"ok": any_ok, "error": err_msg, "results": res})
             return
 
         self._send_json({"ok": False, "error": "Unknown endpoint"}, status=404)

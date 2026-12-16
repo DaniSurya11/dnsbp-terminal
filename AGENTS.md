@@ -5,7 +5,8 @@ Verify every change with one command: `python3 scripts/check.py`
 
 ## Context Pointers
 - Editing domain terms, audit states, Paper Trade lifecycle, or UI labels -> read `GLOSSARY.md`
-- Changing architecture, soak invariants, SSRF transport, or GMGN rate limits -> read `docs/adr/`
-- Reviewing a diff or PR -> read `CODING_STANDARDS.md` (review-only; mechanical rules live in `scripts/check.py` & `pyproject.toml`)
-- Deploying, backing up, restoring, or debugging VPS -> inspect `deploy/` (`deploy.sh`, `rollback.sh`, `restore_db.sh`, `backup_db.sh`)
-- `docs/sol_*.md` are historical manual trading playbooks, NOT specs for the V4.3+ automated engine.
+- Implementing or reviewing code (fail-closed trading rules, lock boundaries, SSRF/auth/soak invariants, SQLite & SSE discipline) -> read `CODING_STANDARDS.md`
+- Changing core architecture decisions or GMGN rate-limit / SQLite WAL trade-offs -> read `docs/adr/`
+- Changing outbound SSRF HTTP / IPv4-first DNS pinning -> read `net_utils.py`
+- Deploying, backing up, restoring, or hardening VPS -> inspect `deploy/`
+- Historical manual trading notes live in `docs/sol_*.md` (automated V4.3+ engine rules are defined in `GLOSSARY.md`, `CODING_STANDARDS.md`, and `docs/adr/`).

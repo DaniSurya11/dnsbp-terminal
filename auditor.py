@@ -1,4 +1,4 @@
-"""DNSBP Terminal V4.3.3 — Pure Mid-Cap Solana Swing: 5-Layer Forensics, Support/Resistance Guards, Dynamic Support SL, Adaptive TP & Equal-Risk Sizing, Adaptive Volume/Velocity Spike & Smart Money Active-Hold Filter."""
+"""DNSBP Terminal V4.3.4 — Pure Mid-Cap Solana Swing: 5-Layer Forensics, Support/Resistance Guards, Dynamic Support SL, Adaptive TP & Equal-Risk Sizing, Adaptive Volume/Velocity Spike & Smart Money Active-Hold Filter."""
 
 import re
 import time
@@ -798,9 +798,12 @@ def evaluate_sniper_trigger(
             return "WAIT", f"Mepet atap Resistance 12j (sisa ruang {live_dist_res:+.1f}% < +{min_room_res:.0f}%) — menunggu pullback atau breakout bersih"
 
     ka = analyze_kline_5m(ohlcv_5m, live_price) if ohlcv_5m else None
-    has_kline = bool(ka and ka.get("candles", 0) >= 2)
-    last_green = bool(ka.get("last_candle_green")) if has_kline else (live_chg_5m >= 1.5)
-    higher_low = bool(ka.get("higher_low")) if has_kline else (live_chg_5m >= 2.5)
+    if ka is not None and ka.get("candles", 0) >= 2:
+        last_green = bool(ka.get("last_candle_green"))
+        higher_low = bool(ka.get("higher_low"))
+    else:
+        last_green = live_chg_5m >= 1.5
+        higher_low = live_chg_5m >= 2.5
     candle_vol = ffloat((ka or {}).get("last_vol_5m"))
     live_v5 = float(vol_5m) if vol_5m is not None else 0.0
     eff_vol_5m = max(live_v5, candle_vol)
@@ -1191,11 +1194,12 @@ def evaluate_deep_audit(
     max_dist_sup = ffloat(settings.get("max_dist_support_pct", 32.0))
     min_room_res = ffloat(settings.get("min_room_resistance_pct", 8.0))
     if kline_15m and fint(kline_15m.get("candles")) >= 8 and ffloat(kline_15m.get("support_12h")) > 0:
-        # On steady UPTREND with higher lows, measure extension from active 6h swing support (catches sharp spikes like TWO without falsely blocking healthy 12h uptrends!)
+        # On steady UPTREND with higher lows, measure extension from active 6h swing support ONLY while price holds above it
         sup_6h_v = ffloat(kline_15m.get("recent_support_6h"))
-        dist_sup_eff = ffloat(kline_15m.get("dist_recent_support_pct")) if (trend_12h == "UPTREND" and sup_6h_v > 0) else ffloat(kline_15m.get("dist_support_pct"))
         sup_v = ffloat(kline_15m.get("support_12h"))
-        eff_sup_da = sup_6h_v if (trend_12h == "UPTREND" and sup_6h_v > sup_v and sup_6h_v < price) else sup_v
+        use_sup_6h = trend_12h == "UPTREND" and sup_6h_v > sup_v and sup_6h_v < price
+        dist_sup_eff = ffloat(kline_15m.get("dist_recent_support_pct")) if use_sup_6h else ffloat(kline_15m.get("dist_support_pct"))
+        eff_sup_da = sup_6h_v if use_sup_6h else sup_v
         res_v = ffloat(kline_15m.get("resistance_12h"))
         raw_dist_res = ((res_v - price) / price * 100.0) if (price > 0 and res_v > 0) else 999.0
         if max_dist_sup > 0 and dist_sup_eff > max_dist_sup:
@@ -1384,6 +1388,7 @@ def evaluate_deep_audit(
         and safety_score >= 65
         and score >= 68
         and in_mc_band
+        and timing_status != "VOL_SEPI"
     ):
         verdict = "SCOUT_PASS"
     else:

@@ -1,6 +1,6 @@
-# DNSBP Terminal V4.3.3 (Pure Mid-Cap Solana Swing) — Hardened Linux systemd Service
+# DNSBP Terminal V4.3.4 (Pure Mid-Cap Solana Swing) — Hardened Linux systemd Service
 [Unit]
-Description=DNSBP Terminal V4.3.3 - Pure Mid-Cap Solana Swing Radar
+Description=DNSBP Terminal V4.3.4 - Pure Mid-Cap Solana Swing Radar
 After=network-online.target
 Wants=network-online.target
 

@@ -1,4 +1,4 @@
-"""Optional Telegram Bot (HTML-safe) and Discord Webhook alert dispatcher for DNSBP Terminal V4.3.3 (DNS-pinned SSRF-safe)."""
+"""Optional Telegram Bot (HTML-safe) and Discord Webhook alert dispatcher for DNSBP Terminal V4.3.4 (DNS-pinned SSRF-safe)."""
 
 import html
 import json

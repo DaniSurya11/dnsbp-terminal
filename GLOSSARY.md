@@ -2,6 +2,8 @@
 
 Monitors established Solana mid-cap tokens (`$250K–$15M` MC), performs five-layer on-chain and off-chain forensics, tracks pullback setups for disciplined entries, and evaluates strategy expectancy through simulated paper trading.
 
+> **Language convention:** This glossary defines canonical **English** domain terms for specs, ADRs, and code review. User-facing dashboard copy in `static/index.html` intentionally uses localized Indonesian trader labels (e.g., `Siap Bidik`, `Entry Siap`, `Riwayat`, `Soft BEP`, `BEP Bersih`).
+
 ## Discovery, Forensics & Entry Pipeline
 
 **Mid-Cap Token**:
@@ -13,39 +15,39 @@ A complete five-layer forensic evaluation of a **Mid-Cap Token** covering contra
 _Avoid_: Bedah CA, deep scan
 
 **Lite Audit**:
-A partial evaluation of a **Mid-Cap Token** (`deferred_security=True`) that defers contract security and top-holder forensics while market activity or catalyst fuel remains insufficient.
-_Avoid_: Watch-lite, deferred security, Audit Lite
+A partial evaluation of a **Mid-Cap Token** that defers contract security and top-holder forensics while market activity or catalyst fuel remains insufficient.
+_Avoid_: Watch-lite, deferred security
 
 **Market Preview**:
-A live price, liquidity, and chart snapshot (`source_tag="free_fallback"`) assembled without forensic data when upstream GMGN sources are cooling down; ineligible for opening a **Paper Position**.
-_Avoid_: Free fallback, Preview Gratis, Audit Lite
+A live price, liquidity, and chart snapshot assembled without GMGN forensic data while upstream sources are cooling down; tagged separately from **Lite Audit** and ineligible for opening a **Paper Position**.
+_Avoid_: Free fallback, Audit Lite
 
 **Kill-Switch Rejection**:
-Disqualification of a token that violates a hard safety, liquidity, concentration, or developer-history rule. Never stored in SQLite (`verdict="REJECTED"` stays transient in RAM).
+Disqualification of a token that violates a hard safety, liquidity, concentration, or developer-history rule. Never persisted to SQLite; kept transient in memory for manual inspection.
 _Avoid_: Disaring, Dicoret, hard reject
 
 **Watchlist Candidate**:
-A **Mid-Cap Token** that passes hard kill-switch checks (`verdict="WATCHLIST"`) but is held out of entry consideration due to one or more active **Hold Reasons**.
+A **Mid-Cap Token** that passes hard kill-switch checks but is held out of entry consideration due to one or more active **Hold Reasons**.
 _Avoid_: Pantau
 
 **Hold Reason**:
-The primary non-fatal condition (`hold_tag`) preventing a **Watchlist Candidate** from becoming an actionable setup (such as `DOWNTREND`, `ARUS JUAL`, `DISTRIBUSI`, `VOL SEPI`, `OVEREXTENDED`, `DATA KURANG`).
+The primary non-fatal condition preventing a **Watchlist Candidate** from becoming an actionable setup (downtrend, heavy sell flow, distribution, low volume, overextended above support, missing data, or mandatory re-audit).
 _Avoid_: Yellow flag
 
 **Rebound Watch**:
-A qualified **Mid-Cap Token** (`verdict="SCOUT_PASS"`, `entry_stage="ARMED"`) whose forensics and catalyst fuel pass, held pending a healthier pullback and green short-term reversal confirmation before entry.
-_Avoid_: Sniper, ARMED, Siap Bidik, Stage-2 watcher
+A qualified **Mid-Cap Token** whose forensics and catalyst fuel pass, held pending a healthier pullback and green short-term reversal confirmation before entry.
+_Avoid_: Sniper, ARMED, Stage-2 watcher
 
 **Confirmed Entry**:
-A qualified **Mid-Cap Token** (`verdict="SCOUT_PASS"`, `entry_stage="ENTRY_TRIGGERED"`) whose forensics, catalyst fuel, and entry timing are all satisfied and actionable for opening a **Paper Position**.
-_Avoid_: SCOUT_PASS, Signal, Entry Siap, SIAP_ENTRY
+A qualified **Mid-Cap Token** whose forensics, catalyst fuel, and entry timing are all satisfied and actionable for opening a **Paper Position**.
+_Avoid_: SCOUT_PASS, Signal, SIAP_ENTRY
 
 **Invalidated Setup**:
-A **Watchlist Candidate**, **Rebound Watch**, or **Confirmed Entry** transitioned to `verdict="EXPIRED"` because price broke invalidation support, market bounds were violated, the entry window elapsed, or a subsequent **Audit** failed kill-switch checks.
+A **Watchlist Candidate**, **Rebound Watch**, or **Confirmed Entry** retired to history because price broke invalidation support, market bounds or liquidity failed, the entry window elapsed, a subsequent **Audit** failed kill-switch checks, or an active **Paper Position** closed.
 _Avoid_: Disarm, Batal Bidik, EXPIRED
 
 **Archived Token**:
-A non-`ENTERED` token explicitly dismissed (`archived=1`) by the trader from active lists; ignored by background scans until manually restored or re-audited.
+A non-active token explicitly dismissed by the trader from active lists; ignored by background scans until manually restored or re-audited.
 _Avoid_: History, Riwayat
 
 **CT Alpha Watchlist**:
@@ -55,7 +57,7 @@ _Avoid_: X Alpha list, pinned list
 ## Paper Trading & Performance
 
 **Paper Position**:
-A simulated trade opened on a **Mid-Cap Token** (`paper_trades` row + `audits.verdict="ENTERED"`) with simulated entry slippage, transaction fees, stop-loss, and staged take-profit targets.
+A simulated trade opened on a **Mid-Cap Token** with simulated entry slippage, transaction fees, stop-loss, and staged take-profit targets; mutually exclusive with active discovery lists while open.
 _Avoid_: Scout, peluru, bullet, ENTERED
 
 **Soft Loss-Protection Stop**:
@@ -71,19 +73,19 @@ A ratcheting exit floor that follows upward price movement on a **Paper Position
 _Avoid_: TRL, TRL-TP1, moonbag trail
 
 **Anti-Revenge Cooldown**:
-A mandatory waiting period blocking automated re-entry into a token after `CLOSED_SL`, `CLOSED_BEP` (failed post-TP1 rally), losing `CLOSED_TIMESTOP`, or `CLOSED_LP_DRAIN` (`>=24h`) exits on a prior **Paper Position**.
+A mandatory waiting period blocking automated re-entry into a token after stop-loss, any breakeven/soft-protection exit (pre-TP1 or failed post-TP1 rally), losing time-stop, losing trailing gap-down, or liquidity-drain (`>=24h`) exits on a prior **Paper Position**.
 _Avoid_: Cooldown, SL block
 
 **Total Net PnL**:
-Combined profit or loss across both closed and currently open **Paper Positions**, net of simulated fees and slippage (`paper_summary.net_pnl_usd`).
+Combined profit or loss across both closed and currently open **Paper Positions**, net of simulated fees and slippage.
 _Avoid_: Unqualified "Net PnL"
 
 **Realized Net PnL**:
-Locked-in profit or loss from completed closed **Paper Positions**, net of fees and slippage (`paper_analytics.*.net_pnl_usd`).
+Locked-in profit or loss from completed closed **Paper Positions**, net of fees and slippage.
 _Avoid_: Unqualified "Net PnL"
 
 **Unrealized PnL**:
-Mark-to-market profit or loss on currently open **Paper Positions** (`paper_analytics.*.unrealized_pnl_usd`).
+Mark-to-market profit or loss on currently open **Paper Positions** (computed per open trade and per source/score/MC breakdown in `analytics`).
 _Avoid_: Floating PnL
 
 **Live Readiness**:

@@ -16,11 +16,11 @@ DNSBP Terminal is a self-hosted, single-process Python 3 standard-library web ap
   3. **15m Market Structure:** Support/resistance zone detection, liquidity depth, and pullback quality scoring.
   4. **Flow & Smart Money Tracking:** Buy/sell pressure analysis and active Smart Money / KOL retention checks.
   5. **Narrative & CT Alpha Watchlist:** Track narrative buckets and manually inspect or pin any Solana Contract Address (CA).
-- **Stage-2 Rebound Watcher (`ARMED`):** Monitors qualified tokens for healthier pullback/rebound entries instead of blindly market-buying local tops.
-- **Paper Trading Engine (V4.3.3):**
+- **Rebound Watch (`ARMED`):** Monitors qualified tokens for healthier pullback/rebound entries instead of blindly market-buying local tops.
+- **Paper Trading Engine (V4.3.4):**
   - Dynamic Support Stop-Loss & Equal-Risk position sizing.
-  - Soft Break-Even Protection (`+20%` moves SL to `-3%`), TP1 Partial Take-Profit with `+3%` Net BEP, and Post-TP1 Trailing Stop (`>= 1.55x`).
-  - Liquidity-aware dynamic slippage simulation, Smart Time-Stop (`12h` / `24h` / `36h`), and `12h` Anti-Revenge re-entry cooldown (blocking SL, failed-rally `CLOSED_BEP`, losing Time-Stop, and `24h` LP-Drain).
+  - Soft Loss-Protection Stop (`+20%` moves SL to `-3%`), TP1 Partial Take-Profit with `+3%` Post-TP1 Breakeven Stop, and Post-TP1 Trailing Stop (`>= 1.55x`).
+  - Liquidity-aware dynamic slippage simulation, Smart Time-Stop (`12h` / `24h` / `36h`, plus `48h` dead-vol / `72h–96h` post-TP1 moonbag cap), and `12h` Anti-Revenge re-entry cooldown (blocking SL, all `CLOSED_BEP`, losing Time-Stop/Trailing, and `24h` LP-Drain).
   - Equity Curve, Profit Factor, Max Drawdown, Live Readiness Scorecard, and persistent per-trade event timelines.
 - **Security, Observability & Production Hardening:**
   - Constant-time HTTP Basic Auth (`--require-auth` fail-closed mode) with per-client IP rate-limiting (reverse-proxy `X-Forwarded-For` aware, lockout-eviction immune), CSRF origin checks, IPv4-first DNS-pinned SSRF protection for outbound websites/RPC/webhooks, and strict Base58 CA validation.
@@ -43,7 +43,7 @@ dnsbp-terminal/
 ├── narrative.py        # Off-chain website liveness, narrative tagging & CT Alpha confluence
 ├── alerts.py           # DNS-pinned SSRF-safe Telegram & Discord alert dispatcher
 ├── db.py               # Thread-safe SQLite (WAL) persistence, Paper Trading simulator & analytics
-├── test_radar.py       # Self-contained unit & integration test suite (12 suites)
+├── test_radar.py       # Self-contained unit & integration test suite (13 suites)
 ├── scripts/check.py    # Zero-dependency guardrail runner (AST, version, JS syntax, route parity & tests)
 ├── static/             # Single-page web dashboard & favicon assets
 ├── deploy/             # Hardened Ubuntu systemd, Caddy HTTPS, backup, deploy, rollback & restore scripts
@@ -89,8 +89,10 @@ dnsbp-terminal/
 | `--db` | `data/radar.db` | Path to the SQLite database file |
 | `--no-auto-scan` | `false` | Start UI/API without the background radar scanning loop |
 | `--require-auth` | `false` | Fail closed (exit 2) if `DNSBP_AUTH_PASS` is empty (used in production systemd) |
+| `--auth` | *(empty)* | Inline `user:pass` Basic Auth override (CLI alternative to env vars) |
 | `DNSBP_AUTH_USER` | `admin` | HTTP Basic Auth username |
 | `DNSBP_AUTH_PASS` | *(empty)* | HTTP Basic Auth password (enables auth when set) |
+| `DNSBP_LOG_LEVEL` | `INFO` | Stdlib logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`) |
 
 Example with authentication enabled:
 

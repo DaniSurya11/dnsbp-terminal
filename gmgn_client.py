@@ -1,7 +1,7 @@
 """Thread-safe GMGN CLI wrapper with:
 - Global 429 / RATE_LIMIT_BANNED Circuit Breaker (stops ALL calls during GMGN reset window!)
 - Calm background pacing (max 10 req/60s, min gap 3.5s) + 4 reserved user priority slots (up to 14/60s)
-- In-memory TTL Response Cache (security 5m, holders 60s, info 30s) to slash redundant CLI spawns
+- In-memory TTL Response Cache (security 10m, holders 120s, info 45s) to slash redundant CLI spawns
 """
 
 import copy
@@ -56,7 +56,7 @@ class RateLimiter:
     def acquire(self, priority: bool = False, timeout: float = 25.0) -> tuple[bool, str]:
         """Acquire a rate-limit slot. Fails fast (never sends!) during active 429 circuit-breaker cooldown."""
         limit = self.max_calls + (self.priority_extra if priority else 0)
-        gap = 1.4 if priority else self.min_gap_sec
+        gap = min(1.4, self.min_gap_sec) if priority else self.min_gap_sec
         deadline = time.monotonic() + timeout
         while True:
             with self._lock:

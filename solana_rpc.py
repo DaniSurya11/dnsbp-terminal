@@ -1,4 +1,4 @@
-"""Optional Solana JSON-RPC (e.g. Helius Free Tier) On-Chain Pre-Check (V4.3.3, DNS-pinned SSRF-safe, 0 GMGN quota)."""
+"""Optional Solana JSON-RPC (e.g. Helius Free Tier) On-Chain Pre-Check (V4.3.4, DNS-pinned SSRF-safe, 0 GMGN quota)."""
 
 import ipaddress
 import json
@@ -11,6 +11,7 @@ from typing import Any, Optional
 from net_utils import (
     APP_USER_AGENT,
     is_public_host,
+    is_strict_public_ip,
     is_valid_sol_address,
     normalize_helius_url,
     pinned_http_request,
@@ -135,7 +136,7 @@ class SolanaRpcPreChecker:
         if host in ("localhost", "127.0.0.1", "::1") or host.endswith(".local") or host.endswith(".internal"):
             return ""
         try:
-            if not ipaddress.ip_address(host).is_global:
+            if not is_strict_public_ip(ipaddress.ip_address(host)):
                 return ""
         except ValueError:
             pass

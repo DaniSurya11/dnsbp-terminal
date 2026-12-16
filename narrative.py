@@ -1,4 +1,4 @@
-"""Layer 5 — Off-Chain Narrative, DNS-Pinned SSRF-Safe Website Liveness & CT Alpha Confluence Verifier (V4.3.3, 0 GMGN quota)."""
+"""Layer 5 — Off-Chain Narrative, DNS-Pinned SSRF-Safe Website Liveness & CT Alpha Confluence Verifier (V4.3.4, 0 GMGN quota)."""
 
 from html.parser import HTMLParser
 import re

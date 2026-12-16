@@ -4,8 +4,8 @@ set -euo pipefail
 # Safe reproducible deployment with pre-deploy backup, non-root execution, test gate, /healthz check & real rollback
 # Usage:
 #   ./deploy/deploy.sh               (in-place verify/restart of already-synced files; rolls back to prior verified snapshot if /healthz fails)
-#   ./deploy/deploy.sh --pull        (snapshots current working code FIRST, runs git pull --ff-only, verifies, restarts, auto-rollbacks on failure)
-#   ./deploy/deploy.sh --from <dir>  (snapshots current working code FIRST, copies staged code from <dir>, verifies, restarts, auto-rollbacks on failure)
+#   ./deploy/deploy.sh --pull        (records git HEAD + snapshots current code FIRST, runs git pull --ff-only, verifies, restarts, auto-rollbacks cleanly via git reset on failure)
+#   ./deploy/deploy.sh --from <dir>  (snapshots current code FIRST, copies staged code from <dir>, verifies, restarts, auto-rollbacks on failure)
 APP_DIR="${DNSBP_APP_DIR:-/opt/dnsbp-terminal}"
 BACKUP_DIR="${DNSBP_BACKUP_DIR:-/opt/dnsbp-backups}"
 MODE="inplace"
@@ -50,8 +50,37 @@ sudo_sys() {
     fi
 }
 
+wait_healthz() {
+    for _ in $(seq 1 15); do
+        if systemctl is-active --quiet dnsbp-terminal && curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+            curl -fsS http://127.0.0.1:8787/healthz
+            echo ""
+            return 0
+        fi
+        sleep 1
+    done
+    return 1
+}
+
+rollback_code() {
+    if [[ "${MODE}" == "pull" && -n "${PREV_GIT_SHA}" ]]; then
+        echo "Rollback Git bersih ke ${PREV_GIT_SHA} (user=${RUN_USER})..." >&2
+        run_as_app git -C "${APP_DIR}" reset --hard "${PREV_GIT_SHA}"
+        run_as_app git -C "${APP_DIR}" clean -fd --exclude=data
+        return 0
+    fi
+    if [[ -n "${ROLLBACK_TAR}" ]] && run_as_app test -f "${ROLLBACK_TAR}"; then
+        echo "Rollback tarball dari ${ROLLBACK_TAR} (user=${RUN_USER})..." >&2
+        run_as_app tar -xzf "${ROLLBACK_TAR}" -C "${APP_DIR}"
+        return 0
+    fi
+    echo "ERROR: Tidak ada snapshot known-good sebelumnya untuk auto-rollback!" >&2
+    return 1
+}
+
 cd "${APP_DIR}"
-PREV_GOOD="$(readlink -f "${BACKUP_DIR}/code_latest_prev.tar.gz" 2>/dev/null || true)"
+PREV_GOOD="$(run_as_app readlink -f "${BACKUP_DIR}/code_latest_prev.tar.gz" 2>/dev/null || true)"
+PREV_GIT_SHA=""
 ROLLBACK_TAR=""
 
 echo "[1/5] Pre-deploy SQLite online backup (user=${RUN_USER})..."
@@ -62,14 +91,15 @@ fi
 if [[ "${MODE}" != "inplace" ]]; then
     RELEASE_BAK="${BACKUP_DIR}/code_pre_deploy_$(date -u +%Y%m%d_%H%M%S).tar.gz"
     echo "[2/5] Snapshot kode LAMA sebelum update (${RELEASE_BAK})..."
-    run_as_app bash -c 'umask 077; mkdir -p "$1"; tar -czf "$2" --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$3" .' _ "${BACKUP_DIR}" "${RELEASE_BAK}" "${APP_DIR}"
+    run_as_app bash -c 'set -euo pipefail; umask 077; mkdir -p "$1"; tar -czf "$2" --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$3" .' _ "${BACKUP_DIR}" "${RELEASE_BAK}" "${APP_DIR}"
     ROLLBACK_TAR="${RELEASE_BAK}"
 
     echo "[2b/5] Menerapkan kode baru (mode=${MODE})..."
     if [[ "${MODE}" == "pull" ]]; then
+        PREV_GIT_SHA="$(run_as_app git -C "${APP_DIR}" rev-parse HEAD)"
         run_as_app git -C "${APP_DIR}" pull --ff-only
     else
-        run_as_app bash -c 'tar -cf - --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$1" . | tar -xf - -C "$2"' _ "${SRC_DIR}" "${APP_DIR}"
+        run_as_app bash -c 'set -euo pipefail; tar -cf - --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$1" . | tar -xf - -C "$2"' _ "${SRC_DIR}" "${APP_DIR}"
     fi
 else
     echo "[2/5] Mode in-place: mempertahankan snapshot known-good sebelumnya (${PREV_GOOD:-none})..."
@@ -79,9 +109,8 @@ fi
 echo "[3/5] Jalankan automated checks & test suite (user=${RUN_USER})..."
 if ! run_as_app env PYTHONDONTWRITEBYTECODE=1 python3 "${APP_DIR}/scripts/check.py"; then
     echo "ERROR: scripts/check.py gagal!" >&2
-    if [[ "${MODE}" != "inplace" && -n "${ROLLBACK_TAR}" && -f "${ROLLBACK_TAR}" ]]; then
-        echo "Memulihkan kode sebelum restart..." >&2
-        run_as_app tar -xzf "${ROLLBACK_TAR}" -C "${APP_DIR}"
+    if [[ "${MODE}" != "inplace" ]]; then
+        rollback_code || true
     fi
     exit 1
 fi
@@ -90,22 +119,35 @@ echo "[4/5] Restart service dnsbp-terminal..."
 sudo_sys systemctl restart dnsbp-terminal
 
 echo "[5/5] Verifikasi /healthz (maks 15 detik)..."
-for _ in $(seq 1 15); do
-    if systemctl is-active --quiet dnsbp-terminal && curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
-        curl -fsS http://127.0.0.1:8787/healthz
-        echo ""
-        VERIFIED_BAK="${BACKUP_DIR}/code_verified_$(date -u +%Y%m%d_%H%M%S).tar.gz"
-        run_as_app bash -c 'umask 077; mkdir -p "$1"; tar -czf "$2" --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$3" .; ln -sfn "$2" "$1/code_latest_prev.tar.gz"' _ "${BACKUP_DIR}" "${VERIFIED_BAK}" "${APP_DIR}"
-        echo "DEPLOY VERIFIED OK! (known-good snapshot: ${VERIFIED_BAK})"
-        exit 0
-    fi
-    sleep 1
-done
+if wait_healthz; then
+    VERIFIED_BAK="${BACKUP_DIR}/code_verified_$(date -u +%Y%m%d_%H%M%S).tar.gz"
+    run_as_app bash -c '
+        set -euo pipefail
+        umask 077
+        mkdir -p "$1"
+        tar -czf "$2" --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$3" .
+        ln -sfn "$2" "$1/code_latest_prev.tar.gz"
+        # Retain newest 5 code snapshots to prevent unbounded backup disk growth
+        for pat in "code_verified_*.tar.gz" "code_pre_deploy_*.tar.gz"; do
+            mapfile -t old_files < <(find "$1" -maxdepth 1 -type f -name "${pat}" -printf "%T@ %p\n" | sort -rn | tail -n +6 | cut -d" " -f2-)
+            for f in "${old_files[@]}"; do
+                if [[ -n "${f}" && "${f}" != "$2" ]]; then
+                    rm -f "${f}"
+                fi
+            done
+        done
+    ' _ "${BACKUP_DIR}" "${VERIFIED_BAK}" "${APP_DIR}"
+    echo "DEPLOY VERIFIED OK! (known-good snapshot: ${VERIFIED_BAK})"
+    exit 0
+fi
 
 echo "ERROR: /healthz gagal — menjalankan rollback otomatis!" >&2
-if [[ -n "${ROLLBACK_TAR}" && -f "${ROLLBACK_TAR}" ]]; then
-    "${APP_DIR}/deploy/rollback.sh" "${ROLLBACK_TAR}"
-else
-    echo "ERROR: Tidak ada snapshot known-good sebelumnya untuk auto-rollback!" >&2
+if rollback_code; then
+    sudo_sys systemctl restart dnsbp-terminal
+    if wait_healthz; then
+        echo "AUTO-ROLLBACK BERHASIL!" >&2
+    else
+        echo "ERROR: Service tetap gagal setelah auto-rollback!" >&2
+    fi
 fi
 exit 1

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent, hardened VPS installer for DNSBP Terminal V4.3.3 (Ubuntu 24.04 / 26.04 LTS)
+# Idempotent, hardened VPS installer for DNSBP Terminal V4.3.4 (Ubuntu 24.04 / 26.04 LTS)
 APP_DIR="/opt/dnsbp-terminal"
 GMGN_CLI_VERSION="${GMGN_CLI_VERSION:-1.7.4}"
 RUN_USER="${DNSBP_RUN_USER:-${SUDO_USER:-dnsbp}}"

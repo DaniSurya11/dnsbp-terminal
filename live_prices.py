@@ -1,4 +1,4 @@
-"""Free multi-source Solana real-time 2.5s price engine + GeckoTerminal 15m/5m OHLCV (V4.3.3, rate-limited & Base58-safe)."""
+"""Free multi-source Solana real-time 2.5s price engine + GeckoTerminal 15m/5m OHLCV (V4.3.4, rate-limited & Base58-safe)."""
 
 import json
 import threading
@@ -41,11 +41,6 @@ def _get_json_status(url: str, timeout: int = 6) -> tuple[Optional[Any], int]:
         return None, code
     except Exception:
         return None, 0
-
-
-def _get_json(url: str, timeout: int = 6) -> Optional[Any]:
-    data, _ = _get_json_status(url, timeout=timeout)
-    return data
 
 
 class LivePriceFeed:
@@ -428,6 +423,10 @@ class LivePriceFeed:
                     self.history.pop(addr, None)
             self._ohlcv_cache = {k: v for k, v in self._ohlcv_cache.items() if (now_m - v[0]) < v[1]}
         return removed
+
+    def get_delta_seq(self) -> int:
+        with self._lock:
+            return self.delta_seq
 
     def status(self) -> dict[str, Any]:
         with self._lock:

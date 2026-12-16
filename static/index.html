@@ -4,7 +4,8 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta name="theme-color" content="#060510" />
-<title>dnsbp — V4.3.3 Pure Mid-Cap Solana Swing Terminal</title>
+<meta name="referrer" content="no-referrer" />
+<title>dnsbp — V4.3.4 Pure Mid-Cap Solana Swing Terminal</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
@@ -1147,7 +1148,7 @@
 <div class="modal-bg" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" onclick="if(event.target===this) closeModal('settingsModal')">
   <div class="modal-box">
     <div class="modal-head">
-      <h2 id="settingsTitle">Pengaturan V4.3.3 — Pure Mid-Cap Swing, Exit Intelligence & Paper Trade</h2>
+      <h2 id="settingsTitle">Pengaturan V4.3.4 — Pure Mid-Cap Swing, Exit Intelligence & Paper Trade</h2>
       <button class="btn-ghost" onclick="closeModal('settingsModal')">Tutup</button>
     </div>
     <div class="form-grid" id="settingsForm"></div>
@@ -1362,8 +1363,8 @@ function timingBadge(st) {
 function holdTagBadge(tag) {
   const t = String(tag || '').trim().toUpperCase();
   if (!t) return '<span class="pill-tag pill-yellow">PANTAU</span>';
-  if (t === 'DOWNTREND' || t === 'PISAU JATUH' || t === 'ARUS JUAL' || t === 'DISTRIBUSI') return `<span class="pill-tag pill-red">${esc(t)}</span>`;
-  if (t === 'AUDIT LITE' || t === 'PANTAU') return `<span class="pill-tag pill-muted">${esc(t)}</span>`;
+  if (t === 'DOWNTREND' || t === 'PISAU JATUH' || t === 'ARUS JUAL' || t === 'DISTRIBUSI' || t === 'WAJIB RE-AUDIT') return `<span class="pill-tag pill-red">${esc(t)}</span>`;
+  if (t === 'AUDIT LITE' || t === 'PREVIEW GRATIS' || t === 'PANTAU') return `<span class="pill-tag pill-muted">${esc(t)}</span>`;
   return `<span class="pill-tag pill-yellow">${esc(t)}</span>`;
 }
 function trendBadge(tr) {
@@ -1379,10 +1380,12 @@ function liveStatusBadge(st) {
   if (st === '3X_HIT' || st === '5X_HIT') return '<span class="pill-tag pill-green">3x+ HIT</span>';
   if (st === '2X_HIT') return '<span class="pill-tag pill-green">2x+ HIT</span>';
   if (st === 'SL_HIT') return '<span class="pill-tag pill-red">JEBOL SL</span>';
+  if (st === 'ARCHIVED') return '<span class="pill-tag pill-muted">ARSIP</span>';
   if (st === 'EXPIRED') return '<span class="pill-tag pill-muted">RIWAYAT</span>';
   return '';
 }
-function verdictBadge(v, stage) {
+function verdictBadge(v, stage, archived = false) {
+  if (archived && v !== 'ENTERED') return '<span class="pill-tag pill-muted">ARSIP</span>';
   if (v === 'ENTERED') return '<span class="pill-tag pill-green">DI PAPER</span>';
   if (v === 'SCOUT_PASS' && stage === 'ARMED') return '<span class="pill-tag pill-yellow">SIAP BIDIK</span>';
   if (v === 'SCOUT_PASS') return '<span class="pill-tag pill-green">ENTRY SIAP</span>';
@@ -2034,6 +2037,7 @@ function patchMarqueeItems(list) {
 // ---- Left Table Renderer & Tab <-> Inspector Sync ----
 function switchTab(t) {
   if (t === 'rejected') t = 'logs';
+  AUDIT_REQ_SEQ++;
   ACTIVE_TAB = t;
   MANUAL_INSPECT_MODE = false;
   MANUAL_AUDIT = null;
@@ -2445,7 +2449,7 @@ function renderReadinessCard(sum) {
     <div class="ready-card">
       <div class="ready-head">
         <h3>Papan Skor Siap Live</h3>
-        <span class="pill-tag ${badgeCls}">${esc(lr.label || 'SOAK TEST')}</span>
+        <span class="pill-tag ${badgeCls}" id="rdStatusBadge">${esc(lr.label || 'SOAK TEST')}</span>
       </div>
       <div class="ready-grid">
         <div class="r-tile">
@@ -2541,7 +2545,7 @@ function renderPaperView() {
     if (allTrades.length > 0 && rawQ && !isSolCa(rawQ)) {
       html += `<div class="panel-table"><div class="empty-box"><b>Tidak Ditemukan</b><span>Tidak ada posisi Paper Trade yang cocok dengan "${esc(rawQ)}".</span></div></div>`;
     } else {
-      html += `<div class="panel-table"><div class="empty-box"><b>Belum Ada Posisi Paper Trade V4.3.3</b><span>Posisi Mid-Cap simulasi $${s.scout_size_usd} otomatis terbuka saat sinyal lolos ke <b>Entry Siap</b> (dan langsung keluar dari daftar Entry Siap), atau klik tombol <b>Simulasi Paper</b> di panel kanan.</span></div></div>`;
+      html += `<div class="panel-table"><div class="empty-box"><b>Belum Ada Posisi Paper Trade V4.3.4</b><span>Posisi Mid-Cap simulasi $${s.scout_size_usd} otomatis terbuka saat sinyal lolos ke <b>Entry Siap</b> (dan langsung keluar dari daftar Entry Siap), atau klik tombol <b>Simulasi Paper</b> di panel kanan.</span></div></div>`;
     }
   } else {
     const trParts = [];
@@ -2701,7 +2705,7 @@ function renderPaperView() {
         </div>
       </div>
       <div class="ana-card">
-        <h3><span>Performa per Skor Audit</span><span class="muted" style="font-size:11px;font-weight:500;">Kalibrasi V4.3.3</span></h3>
+        <h3><span>Performa per Skor Audit</span><span class="muted" style="font-size:11px;font-weight:500;">Kalibrasi V4.3.4</span></h3>
         <div class="table-scroll">
         <table><thead><tr><th style="padding:5px 8px;">Tier</th><th class="r" style="padding:5px 8px;">Jml</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">Realized PnL</th></tr></thead><tbody>${scoreRows}</tbody></table>
         </div>
@@ -2731,7 +2735,7 @@ function renderLogsView() {
   return `
     <div class="log-panel">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:6px;">
-        <span style="font-weight:700;">Aktivitas Radar Real-Time V4.3.3 (Mid-Cap)</span>
+        <span style="font-weight:700;">Aktivitas Radar Real-Time V4.3.4 (Mid-Cap)</span>
         <span id="logHeaderStats" class="muted mono" style="font-size:11.5px;">Scan #${STATE.scan_count || 0} · Queue ${STATE.queue_len || 0} · GMGN ${cs.total_calls || 0} (cache ${cs.cache_hits || 0}, err ${cs.failed_calls || 0}) · Ticks ${pf.total_ticks || 0}</span>
       </div>
       <div class="log-feed" id="logFeedBox">
@@ -2809,25 +2813,27 @@ async function ensureKline(addr, tf = CHART_TF) {
           dist_resistance_pct: Number(d.dist_resistance_pct || (keepOldOhlcv && c ? c.dist_resistance_pct : 0) || 0),
           ts: keepOldOhlcv ? (Date.now() - 25000) : Date.now(),
         });
-        if (SELECTED_CA === addr && normTf === CHART_TF) {
+        if (normTf === CHART_TF && (SELECTED_CA === addr || (CHART_MODAL_OPEN && MODAL_CA === addr))) {
           const curA = findAudit(addr);
           if (curA) {
             const cd = getChartData(curA);
-            const srEl = document.getElementById('inspSrStrip');
-            if (srEl && cd.sup12 > 0 && cd.res12 > 0) {
-              srEl.style.display = 'flex';
-              srEl.innerHTML = `<span><span class="muted">SUP 12j</span> <b class="up">${fmtPrice(cd.sup12)}</b></span><span><span class="muted">RES 12j</span> <b style="color:var(--yellow);">${fmtPrice(cd.res12)}</b></span>${trendBadge(cd.trend12)}`;
-            }
-            const mSr = document.getElementById('modalSrStrip');
-            if (mSr) {
-              mSr.innerHTML = `${cd.sup12 > 0 ? `<span style="white-space:nowrap;">SUP 12j <b class="up">${fmtPrice(cd.sup12)}</b></span>` : ''}${cd.res12 > 0 ? `<span style="white-space:nowrap;">RES 12j <b style="color:var(--yellow);">${fmtPrice(cd.res12)}</b></span>` : ''}${trendBadge(cd.trend12)}`;
-            }
-            if (CHART_MODE !== 'tv') {
-              if (!(CHART_HOVER_CTX.side && CHART_HOVER_CTX.side.hovering)) {
+            if (SELECTED_CA === addr) {
+              const srEl = document.getElementById('inspSrStrip');
+              if (srEl && cd.sup12 > 0 && cd.res12 > 0) {
+                srEl.style.display = 'flex';
+                srEl.innerHTML = `<span><span class="muted">SUP 12j</span> <b class="up">${fmtPrice(cd.sup12)}</b></span><span><span class="muted">RES 12j</span> <b style="color:var(--yellow);">${fmtPrice(cd.res12)}</b></span>${trendBadge(cd.trend12)}`;
+              }
+              if (CHART_MODE !== 'tv' && !(CHART_HOVER_CTX.side && CHART_HOVER_CTX.side.hovering)) {
                 const cf = document.getElementById('inspChartFrame');
                 if (cf) cf.innerHTML = renderChartMarkup(curA, 'side');
               }
-              if (CHART_MODAL_OPEN && !(CHART_HOVER_CTX.modal && CHART_HOVER_CTX.modal.hovering)) {
+            }
+            if (CHART_MODAL_OPEN && MODAL_CA === addr) {
+              const mSr = document.getElementById('modalSrStrip');
+              if (mSr) {
+                mSr.innerHTML = `${cd.sup12 > 0 ? `<span style="white-space:nowrap;">SUP 12j <b class="up">${fmtPrice(cd.sup12)}</b></span>` : ''}${cd.res12 > 0 ? `<span style="white-space:nowrap;">RES 12j <b style="color:var(--yellow);">${fmtPrice(cd.res12)}</b></span>` : ''}${trendBadge(cd.trend12)}`;
+              }
+              if (CHART_MODE !== 'tv' && !(CHART_HOVER_CTX.modal && CHART_HOVER_CTX.modal.hovering)) {
                 const mc = document.getElementById('modalChartCanvas');
                 if (mc) mc.innerHTML = renderChartMarkup(curA, 'modal');
               }
@@ -2857,11 +2863,13 @@ function scrollToList() {
 }
 
 async function selectToken(addr) {
+  AUDIT_REQ_SEQ++;
   MANUAL_INSPECT_MODE = false;
   CALC_USD_OVERRIDE = null;
   CHART_HOVER_CTX.side = null;
   CHART_HOVER_CTX.modal = null;
   SELECTED_CA = addr;
+  if (CHART_MODAL_OPEN) MODAL_CA = addr;
   LAST_LEFT_KEY = '';
   notifyFocus(addr);
   renderLeft();
@@ -2885,7 +2893,10 @@ async function setChartMode(m) {
   CHART_HOVER_CTX.modal = null;
   MOUNTED_TOP_KEY = '';
   renderInspector(false);
-  if (SELECTED_CA && m !== 'tv') await ensureKline(SELECTED_CA, CHART_TF);
+  if (CHART_MODAL_OPEN) renderChartModal(true);
+  const fetchCa = (CHART_MODAL_OPEN && MODAL_CA) ? MODAL_CA : SELECTED_CA;
+  if (fetchCa && m !== 'tv') await ensureKline(fetchCa, CHART_TF);
+  if (SELECTED_CA && SELECTED_CA !== fetchCa && m !== 'tv') await ensureKline(SELECTED_CA, CHART_TF);
 }
 async function setChartTf(tf) {
   const next = tf === '5m' ? '5m' : '15m';
@@ -2895,7 +2906,10 @@ async function setChartTf(tf) {
   CHART_HOVER_CTX.modal = null;
   MOUNTED_TOP_KEY = '';
   renderInspector(false);
-  if (SELECTED_CA && CHART_MODE !== 'tv') await ensureKline(SELECTED_CA, CHART_TF);
+  if (CHART_MODAL_OPEN) renderChartModal(true);
+  const fetchCa = (CHART_MODAL_OPEN && MODAL_CA) ? MODAL_CA : SELECTED_CA;
+  if (fetchCa && CHART_MODE !== 'tv') await ensureKline(fetchCa, CHART_TF);
+  if (SELECTED_CA && SELECTED_CA !== fetchCa && CHART_MODE !== 'tv') await ensureKline(SELECTED_CA, CHART_TF);
 }
 function setCalcUsd(val) {
   const n = Number(val);
@@ -3230,7 +3244,7 @@ function renderInspector(forceMount = false) {
   }
 
   if (!a) {
-    if (CHART_MODAL_OPEN) closeChartModal();
+    if (CHART_MODAL_OPEN && (!MODAL_CA || !findAudit(MODAL_CA))) closeChartModal();
     MOUNTED_TOP_KEY = '';
     MOUNTED_SUB_KEY = '';
     const tabNames = { signals: 'Entry Siap', armed: 'Siap Bidik', watchlist: 'Watchlist', history: 'Riwayat', paper: 'Paper Trade', logs: 'Log' };
@@ -3306,7 +3320,7 @@ function renderInspector(forceMount = false) {
             <div style="min-width:0;">
               <div class="insp-title">
                 <span>${esc(a.symbol)}</span>
-                ${verdictBadge(a.verdict, a.entry_stage)}
+                ${verdictBadge(a.verdict, a.entry_stage, !!a.archived)}
                 <span class="score-pill" style="background:var(--bg-tertiary-solid);color:${a.score>=70?'var(--green)':(a.score>=45?'var(--yellow)':'var(--red)')}">${a.score}</span>
               </div>
               <div class="ca-copy mono" data-ca="${esc(a.address)}" onclick="copyCa(this.dataset.ca, event)">
@@ -3365,12 +3379,15 @@ function renderInspector(forceMount = false) {
           ${(() => {
             const expLow = String(a.expired_reason || '').trim().toLowerCase();
             const holdUp = String(a.hold_tag || d.hold_tag || '').trim().toUpperCase();
+            const hasRedFlags = Array.isArray(d.red_flags) && d.red_flags.length > 0;
             const canPaper = a.verdict !== 'REJECTED'
               && a.source_tag !== 'free_fallback'
               && !d.deferred_security
               && !d.fail_closed
-              && holdUp !== 'DATA KURANG'
-              && !(a.verdict === 'EXPIRED' && (expLow.startsWith('dicoret') || expLow.startsWith('batal bidik: lp')));
+              && !hasRedFlags
+              && !d.reaudit_warning
+              && !['DATA KURANG', 'WAJIB RE-AUDIT', 'PREVIEW GRATIS'].includes(holdUp)
+              && !(a.verdict === 'EXPIRED' && (expLow.startsWith('dicoret') || expLow.startsWith('batal bidik: lp') || expLow.includes('emergency exit: lp bocor')));
             if (a.in_paper) return `<button class="social-btn" style="color:var(--green);border-color:rgba(33,201,94,0.4);" onclick="switchTab('paper')">Aktif di Paper →</button>`;
             if (canPaper) return `<button class="social-btn" style="color:var(--green);border-color:rgba(33,201,94,0.3);" data-ca="${esc(a.address)}" onclick="openPaper(this.dataset.ca)">Simulasi Paper $${scoutUsd}</button>`;
             return `<button class="social-btn" style="opacity:0.55;cursor:not-allowed;" disabled title="Token ini belum lolos audit penuh atau dicoret — klik Re-Audit dulu">Paper Tidak Tersedia</button>`;
@@ -3416,7 +3433,22 @@ function renderInspector(forceMount = false) {
     const tpTagTxt = tpIsRes12 ? ' · Res 12j' : (plan.tp_source === 'MC_LARGE' ? ' · MC $6M+' : (plan.tp_source === 'MC_MID' ? ' · MC $2M+' : (openPt ? ' · Live Paper' : '')));
 
     let sniperHtml = '';
-    if (a.verdict === 'SCOUT_PASS' && a.entry_stage === 'ARMED') {
+    if (a.verdict === 'ENTERED') {
+      const warnRow = d.reaudit_warning
+        ? `<div style="font-size:11.5px;margin-top:4px;color:var(--red);font-weight:600;">⚠ Peringatan Re-Audit Kill-Switch: ${esc(d.reaudit_warning)}</div>`
+        : '';
+      sniperHtml = `
+        <div class="sniper-banner ${d.reaudit_warning ? 'armed' : 'triggered'}">
+          <div><b>AKTIF DI PAPER TRADE</b> · Sedang dipantau live SL/TP di tab Paper${warnRow}</div>
+          <button class="btn-soft-green" style="height:26px;padding:0 9px;font-size:11px;flex-shrink:0;" onclick="switchTab('paper')">Ke Paper</button>
+        </div>`;
+    } else if (a.archived) {
+      sniperHtml = `
+        <div class="sniper-banner armed">
+          <div><b>DIARSIPKAN DI RIWAYAT</b> · Token dikeluarkan dari daftar aktif — pulihkan atau Re-Audit untuk pantau ulang</div>
+          <button class="btn-soft-green" style="height:26px;padding:0 9px;font-size:11px;flex-shrink:0;" data-ca="${esc(a.address)}" onclick="restoreToken(this.dataset.ca)">Pulihkan</button>
+        </div>`;
+    } else if (a.verdict === 'SCOUT_PASS' && a.entry_stage === 'ARMED') {
       sniperHtml = `
         <div class="sniper-banner armed">
           <div><b>SIAP BIDIK</b><div id="inspSniperNote" style="font-size:11.5px;margin-top:2px;">${esc(d.sniper_note || 'Memantau pantulan candle 5m gratis tiap 22 dtk…')}</div></div>
@@ -3426,12 +3458,6 @@ function renderInspector(forceMount = false) {
       sniperHtml = `
         <div class="sniper-banner triggered">
           <div><b>ENTRY MID-CAP TERKONFIRMASI</b> · <span id="inspSniperNote">${esc(d.sniper_note || d.timing_note || 'Arus beli mendukung entry')}</span></div>
-        </div>`;
-    } else if (a.verdict === 'ENTERED') {
-      sniperHtml = `
-        <div class="sniper-banner triggered">
-          <div><b>AKTIF DI PAPER TRADE</b> · Sedang dipantau live SL/TP di tab Paper</div>
-          <button class="btn-soft-green" style="height:26px;padding:0 9px;font-size:11px;flex-shrink:0;" onclick="switchTab('paper')">Ke Paper</button>
         </div>`;
     } else if (a.verdict === 'EXPIRED' && a.expired_reason) {
       sniperHtml = `
@@ -3665,11 +3691,17 @@ function renderAll() {
 
   renderToolbarStats();
   renderMarquee(STATE.trending_1h || []);
+  const sseConnected = !!(SSE_SRC && SSE_SRC.readyState === 1);
   const leftKey = computeLeftKey();
-  if (leftKey !== LAST_LEFT_KEY) {
+  if (leftKey !== LAST_LEFT_KEY || !sseConnected) {
     renderLeft();
   }
   renderInspector(false);
+  if (CHART_MODAL_OPEN && MODAL_CA && MODAL_CA !== SELECTED_CA) {
+    const ma = findAudit(MODAL_CA);
+    if (ma) patchChartModalLive(ma, 0, false);
+    else closeChartModal();
+  }
 }
 
 // ---- Lightweight SSE Real-Time 2s Delta Patcher ----
@@ -3784,6 +3816,8 @@ function applyDeltaPacket(pkt) {
       if (ca === SELECTED_CA) {
         selPatched = true;
         patchInspectorLive(a, dir, dir !== 0);
+      } else if (CHART_MODAL_OPEN && MODAL_CA === ca) {
+        patchChartModalLive(a, dir, dir !== 0);
       }
     }
 
@@ -3877,10 +3911,13 @@ function applyDeltaPacket(pkt) {
     const livePeak = Math.max(closedPeak, eq);
     const liveDdUsd = Math.max(0, livePeak - eq);
     const liveDdPct = livePeak > 0 ? Math.min(100, (liveDdUsd / livePeak) * 100) : 0;
-    const effMaxDdPct = Math.max(Number(STATE.paper_summary.max_drawdown_pct || 0), liveDdPct);
+    const baseDdPct = Number(STATE.paper_summary.closed_max_drawdown_pct ?? STATE.paper_summary.max_drawdown_pct ?? 0);
+    const baseDdUsd = Number(STATE.paper_summary.closed_max_drawdown_usd ?? STATE.paper_summary.max_drawdown_usd ?? 0);
+    const effMaxDdPct = Math.max(baseDdPct, liveDdPct);
     const effDdRnd = Number(effMaxDdPct.toFixed(1));
-    const effMaxDdUsd = Math.max(Number(STATE.paper_summary.max_drawdown_usd || 0), liveDdUsd);
-    const ddLim = Number((STATE.paper_summary.live_readiness || {}).max_dd_limit || 25);
+    const effMaxDdUsd = Math.max(baseDdUsd, liveDdUsd);
+    const lr = STATE.paper_summary.live_readiness || {};
+    const ddLim = Number(lr.max_dd_limit || 25);
     const ddCls = effDdRnd > ddLim ? 'dn' : (effDdRnd > 15 ? 'warn' : 'up');
 
     const elEqDd = document.getElementById('eqFootDd');
@@ -3888,12 +3925,18 @@ function applyDeltaPacket(pkt) {
     const elRdDd = document.getElementById('rdMaxDd');
     const elRdSub = document.getElementById('rdMaxDdSub');
     const elRdChk = document.getElementById('rdDdChk');
+    const elRdBadge = document.getElementById('rdStatusBadge');
     if (elRdDd) { elRdDd.textContent = `-${effDdRnd.toFixed(1)}%`; elRdDd.className = `rv num ${ddCls}`; }
     if (elRdSub) elRdSub.textContent = `Puncak turun -$${effMaxDdUsd.toFixed(2)}`;
     if (elRdChk) {
       const ok = effDdRnd <= ddLim;
       elRdChk.className = `r-chk ${ok ? 'ok' : 'bad'}`;
       elRdChk.textContent = `${ok ? '✓' : '✕'} DD ≤ ${ddLim}%`;
+      if (elRdBadge && lr.trades_ok) {
+        const allReady = !!(lr.pf_ok && lr.pnl_ok && ok);
+        elRdBadge.className = `pill-tag ${allReady ? 'pill-green' : 'pill-red'}`;
+        elRdBadge.textContent = allReady ? 'SIAP LIVE' : 'PERLU KALIBRASI';
+      }
     }
 
     const eqWrap = document.getElementById('eqSvgWrap');
@@ -4202,7 +4245,7 @@ async function scanNow() {
     const r = await postJson('/api/scan-now', {});
     const d = await safeJson(r);
     if (!r.ok || d.ok === false) { showToast(d.error || 'Gagal memicu scan'); return; }
-    showToast(d.triggered ? 'Scan radar V4.3.3 Mid-Cap dipicu' : 'Tunggu 15 detik sebelum scan manual lagi');
+    showToast(d.triggered ? 'Scan radar V4.3.4 Mid-Cap dipicu' : 'Tunggu 15 detik sebelum scan manual lagi');
   } catch (e) { showToast('Gagal memicu scan'); }
   finally { ACTION_INFLIGHT.delete('scan'); }
 }
@@ -4276,7 +4319,15 @@ async function resetPaper() {
   finally { ACTION_INFLIGHT.delete('resetp'); }
 }
 
-function closeModal(id) { document.getElementById(id).style.display = 'none'; }
+let LAST_SETTINGS_TRIGGER = null;
+function closeModal(id) {
+  const el = document.getElementById(id);
+  if (el) el.style.display = 'none';
+  if (id === 'settingsModal' && LAST_SETTINGS_TRIGGER && typeof LAST_SETTINGS_TRIGGER.focus === 'function') {
+    try { LAST_SETTINGS_TRIGGER.focus(); } catch (e) {}
+    LAST_SETTINGS_TRIGGER = null;
+  }
+}
 function renderSettingsForm(s) {
   const fields = [
     ['mc_min', 'MC Minimum Mid-Cap ($)', 'number'],
@@ -4346,9 +4397,12 @@ function renderSettingsForm(s) {
 }
 function openSettings() {
   if (!STATE) return;
+  LAST_SETTINGS_TRIGGER = document.activeElement;
   renderSettingsForm(STATE.settings);
   document.getElementById('settingsMsg').textContent = '';
   document.getElementById('settingsModal').style.display = 'flex';
+  const firstInp = document.querySelector('#settingsForm input');
+  if (firstInp && typeof firstInp.focus === 'function') setTimeout(() => firstInp.focus(), 0);
 }
 async function saveSettings() {
   if (ACTION_INFLIGHT.has('settings')) return;
@@ -4468,7 +4522,7 @@ async function saveSettings() {
     const d = await safeJson(r);
     const ok = r.ok && d.ok;
     msgEl.style.color = ok ? 'var(--green)' : 'var(--red)';
-    msgEl.textContent = ok ? 'Pengaturan V4.3.3 berhasil disimpan ke server.' : (d.error || 'Gagal menyimpan pengaturan.');
+    msgEl.textContent = ok ? 'Pengaturan V4.3.4 berhasil disimpan ke server.' : (d.error || 'Gagal menyimpan pengaturan.');
     if (ok) {
       if (d.settings) {
         if (STATE) STATE.settings = d.settings;
@@ -4477,7 +4531,7 @@ async function saveSettings() {
       CALC_USD_OVERRIDE = null;
       LAST_MARQUEE_SIG = null;
       MOUNTED_TOP_KEY = ''; MOUNTED_SUB_KEY = ''; LAST_LEFT_KEY = '';
-      showToast('Pengaturan V4.3.3 tersimpan!');
+      showToast('Pengaturan V4.3.4 tersimpan!');
       await pollState(true);
     }
   } catch (e) { setErr('Gagal menghubungi server.'); }

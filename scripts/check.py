@@ -1,15 +1,14 @@
 #!/usr/bin/env python3
 """Canonical zero-dependency guardrail & verification runner for DNSBP Terminal.
 
-Checks:
-1. Python syntax & zero non-stdlib runtime imports across production modules
-2. Zero cross-module private symbol imports across production modules
-3. Single-source APP_VERSION parity across backend, frontend & deploy templates
-4. Zero broken local file:/// links in Markdown docs
-5. Pinned gmgn-cli@x.y.z version in deploy/install_vps.sh
-6. Frontend JavaScript syntax check via `node --check`
-7. Frontend <-> Backend /api/* route parity
-8. Full automated test suite (`test_radar.py`)
+Checks (7 automated gates):
+1. Python AST syntax, zero non-stdlib runtime imports & zero cross-module private imports
+2. Single-source APP_VERSION parity across backend, frontend, docs & deploy templates
+3. Zero broken local file:/// links in Markdown docs
+4. Deploy & VPS hardening checks (pinned gmgn-cli, non-root backup cron, fail-closed auth, Caddy headers)
+5. Frontend JavaScript syntax check (`node --check`) & complete Frontend <-> Backend /api/* route parity
+6. Shell script syntax check (`bash -n deploy/*.sh` on Linux/CI)
+7. Full automated test suite (`test_radar.py`)
 """
 
 import ast
@@ -74,6 +73,7 @@ def check_version_parity() -> str:
     ver = m.group(1)
     targets = [
         ("pyproject.toml", f'version = "{ver}"'),
+        ("README.md", f"V{ver}"),
         ("static/index.html", f"V{ver}"),
         ("deploy/dnsbp-terminal.service", f"V{ver}"),
         ("deploy/install_vps.sh", f"V{ver}"),
@@ -146,7 +146,7 @@ def check_frontend_js_and_routes() -> None:
 
     srv_src = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
     srv_routes = set(re.findall(r'parsed\.path\s*==\s*"(/api/[a-z0-9/_-]+)"', srv_src))
-    ui_routes = set(re.findall(r"['\"](/api/[a-z0-9/_-]+)['\"]", js))
+    ui_routes = set(re.findall(r"['\"](/api/[a-z0-9/_-]+)(?:[?'\"])", js))
     missing = sorted(ui_routes - srv_routes)
     if missing:
         fail(f"Frontend calls /api/* routes missing in server.py: {missing}")

@@ -1,4 +1,4 @@
-"""SQLite WAL persistence for DNSBP Terminal V4.3.3 — Pure Mid-Cap Solana Swing & Paper Trading."""
+"""SQLite WAL persistence for DNSBP Terminal V4.3.4 — Pure Mid-Cap Solana Swing & Paper Trading."""
 
 from contextlib import contextmanager
 import json
@@ -441,6 +441,17 @@ class RadarDB:
                   AND verdict != 'ENTERED'
                 """
             )
+            # Repair inverse orphan: ENTERED audit with no OPEN paper trade -> EXPIRED so it never stays invisible forever
+            conn.execute(
+                """
+                UPDATE audits SET verdict = 'EXPIRED', entry_stage = 'NONE', archived = 0,
+                    expired_reason = CASE WHEN expired_reason = '' OR expired_reason = 'Sedang aktif di Paper Trade'
+                                          THEN 'Sinkronisasi otomatis: posisi Paper Trade sudah tutup'
+                                          ELSE expired_reason END
+                WHERE verdict = 'ENTERED'
+                  AND address NOT IN (SELECT address FROM paper_trades WHERE status = 'OPEN')
+                """
+            )
 
             for k, v in DEFAULT_SETTINGS.items():
                 conn.execute(
@@ -595,10 +606,11 @@ class RadarDB:
             eff_adap_tp = bool(clean.get("adaptive_tp_by_mc", cur.get("adaptive_tp_by_mc", True)))
             min_trl = 1.05 if eff_adap_tp else t1
             pt1_trl = float(clean.get("post_tp1_trailing_mult", cur.get("post_tp1_trailing_mult", 1.55)))
+            max_trl = float(num_bounds["post_tp1_trailing_mult"][1])
             if pt1_trl > 0.0:
-                if pt1_trl <= min_trl or pt1_trl >= t2:
-                    mid_trl = round(min_trl + (t2 - min_trl) * 0.4, 4)
-                    clean["post_tp1_trailing_mult"] = mid_trl if (min_trl < mid_trl < t2) else 0.0
+                if pt1_trl <= min_trl or pt1_trl >= t2 or pt1_trl > max_trl:
+                    mid_trl = min(max_trl, round(min_trl + (t2 - min_trl) * 0.4, 4))
+                    clean["post_tp1_trailing_mult"] = mid_trl if (min_trl < mid_trl < t2 and mid_trl <= max_trl) else 0.0
 
             for k, v in clean.items():
                 conn.execute(
@@ -685,12 +697,23 @@ class RadarDB:
                 expired_reason = "Sedang aktif di Paper Trade"
             elif verdict == "REJECTED":
                 return False
+            elif verdict != "SCOUT_PASS":
+                entry_stage = "NONE"
+                audit["entry_stage"] = "NONE"
             elif prev and prev["verdict"] == "SCOUT_PASS" and verdict == "SCOUT_PASS":
-                if (prev["entry_stage"] or "") == "ENTRY_TRIGGERED":
-                    entry_stage = "ENTRY_TRIGGERED"
-                    audit["entry_stage"] = "ENTRY_TRIGGERED"
-                    if isinstance(audit.get("detail"), dict):
-                        audit["detail"]["overextended_guard"] = False
+                if (prev["entry_stage"] or "") == "ENTRY_TRIGGERED" and int(prev["archived"] or 0) == 0:
+                    det_new = audit.get("detail") if isinstance(audit.get("detail"), dict) else {}
+                    t_new = str(audit.get("timing_status") or "")
+                    has_fresh_block = (
+                        t_new in ("PISAU_JATUH", "TUNGGU_PULLBACK")
+                        or bool(det_new.get("near_resistance_guard"))
+                        or bool(det_new.get("overextended_guard"))
+                    )
+                    if not has_fresh_block:
+                        entry_stage = "ENTRY_TRIGGERED"
+                        audit["entry_stage"] = "ENTRY_TRIGGERED"
+                        if isinstance(audit.get("detail"), dict):
+                            audit["detail"]["overextended_guard"] = False
 
             upgraded_to_triggered = (
                 verdict == "SCOUT_PASS"
@@ -721,18 +744,23 @@ class RadarDB:
                 peak_m = max(peak_m, float(prev["peak_mult"] or 1.0))
 
             # Respect user manual archive (×) during background scans — NEVER fire alerts/auto-paper on archived tokens!
+            was_archived = bool(prev and int(prev["archived"] or 0) == 1)
             archived = 0 if (audit.get("source_tag") in ("manual_audit", "re_audit") or verdict == "ENTERED") else (int(prev["archived"] or 0) if prev else 0)
+            unarchived_now = was_archived and (archived == 0)
             is_new_pass = (
                 (not has_open_paper)
                 and (archived == 0)
                 and (
-                    (verdict == "SCOUT_PASS" and (prev is None or prev["verdict"] != "SCOUT_PASS"))
+                    (verdict == "SCOUT_PASS" and (prev is None or prev["verdict"] != "SCOUT_PASS" or unarchived_now))
                     or upgraded_to_triggered
                 )
             )
-            armed_ts = int(prev["armed_ts"] or 0) if prev else 0
-            triggered_ts = int(prev["triggered_ts"] or 0) if prev else 0
-            if entry_stage == "ARMED" and (armed_ts == 0 or is_new_pass):
+            armed_ts = int(prev["armed_ts"] or 0) if (prev and not unarchived_now) else 0
+            triggered_ts = int(prev["triggered_ts"] or 0) if (prev and not unarchived_now) else 0
+            if verdict != "SCOUT_PASS":
+                armed_ts = 0
+                triggered_ts = 0
+            elif entry_stage == "ARMED" and (armed_ts == 0 or is_new_pass):
                 armed_ts = now
             elif entry_stage == "ENTRY_TRIGGERED" and (triggered_ts == 0 or is_new_pass):
                 triggered_ts = now
@@ -966,14 +994,23 @@ class RadarDB:
             if not row:
                 return None
             if conn.execute("SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (address,)).fetchone():
-                return self._row_to_audit(row)
+                return None
             detail = json.loads(row["detail_json"] or "{}")
             prev_exp_low = str(row["expired_reason"] or "").strip().lower()
-            was_kill_switched = prev_exp_low.startswith("dicoret") or prev_exp_low.startswith("batal bidik: lp")
-            if was_kill_switched:
+            was_kill_switched = (
+                prev_exp_low.startswith("dicoret")
+                or prev_exp_low.startswith("batal bidik: lp")
+                or ("emergency exit: lp bocor" in prev_exp_low)
+                or bool(detail.get("red_flags"))
+                or bool(detail.get("reaudit_warning"))
+            )
+            if was_kill_switched or bool(detail.get("fail_closed")):
                 detail["fail_closed"] = True
                 detail["hold_tag"] = "WAJIB RE-AUDIT"
-                clean_reasons = ["Dipulihkan dari Riwayat pasca-kill-switch — WAJIB Re-Audit sebelum Paper Trade"]
+                clean_reasons = ["Dipulihkan dari Riwayat pasca-kill-switch/LP-drain — WAJIB Re-Audit sebelum Paper Trade"]
+            elif bool(detail.get("deferred_security")):
+                detail["hold_tag"] = "AUDIT LITE"
+                clean_reasons = ["Dipulihkan dari Riwayat (Audit Lite) — klik Re-Audit untuk forensik penuh"]
             else:
                 detail["hold_tag"] = "PANTAU"
                 clean_reasons = ["Dipulihkan manual dari Riwayat — klik Re-Audit untuk evaluasi terbaru"]
@@ -1160,10 +1197,10 @@ class RadarDB:
             SELECT
                 MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
                 MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_BEP')
-                           OR (status = 'CLOSED_TIMESTOP' AND (realized_usd - initial_usd - fee_usd) < 0)
+                           OR (status IN ('CLOSED_TIMESTOP', 'CLOSED_TRAILING') AND (realized_usd - initial_usd - fee_usd) < 0)
                          THEN close_ts END) AS last_sl_ts
             FROM paper_trades
-            WHERE address = ? AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP')
+            WHERE address = ? AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP', 'CLOSED_TRAILING')
             """,
             (address,),
         ).fetchone()
@@ -1200,11 +1237,11 @@ class RadarDB:
                         address,
                         MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
                         MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_BEP')
-                                   OR (status = 'CLOSED_TIMESTOP' AND (realized_usd - initial_usd - fee_usd) < 0)
+                                   OR (status IN ('CLOSED_TIMESTOP', 'CLOSED_TRAILING') AND (realized_usd - initial_usd - fee_usd) < 0)
                                  THEN close_ts END) AS last_sl_ts
                     FROM paper_trades
                     WHERE address IN ({placeholders})
-                      AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP')
+                      AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP', 'CLOSED_TRAILING')
                     GROUP BY address
                     """,
                     tuple(chunk),
@@ -1236,13 +1273,14 @@ class RadarDB:
         raw_price = live_price if live_price > 0 else float(audit.get("price", 0))
         mc = live_mc if live_mc > 0 else float(audit.get("mc", 0))
         liq = float(live_liq) if (live_liq is not None) else float(audit.get("liquidity", 0))
-        if not math.isfinite(raw_price) or raw_price <= 0:
-            self.last_paper_error = "Harga token belum tersedia."
+        if not (math.isfinite(raw_price) and math.isfinite(mc) and math.isfinite(liq)) or raw_price <= 0:
+            self.last_paper_error = "Harga/MC/LP token belum tersedia atau tidak valid."
             return None
         if live_liq is not None and liq <= 0.0:
             self.last_paper_error = "LP live token $0 (indikasi rug pull — posisi tidak dibuka)."
             return None
         mc_min = float(settings.get("mc_min", 250000))
+        mc_max = float(settings.get("mc_max", 15000000))
         min_liq = float(settings.get("min_liquidity", 30000))
         if mc_min > 0 and (mc <= 0.0 or mc < mc_min * 0.90):
             self.last_paper_error = (
@@ -1251,7 +1289,10 @@ class RadarDB:
                 else f"Entry dibatalkan: MC jatuh di bawah batas Mid-Cap (${mc:,.0f} < ${mc_min * 0.90:,.0f})."
             )
             return None
-        if min_liq > 0 and (live_liq is not None or liq > 0) and liq < min_liq * 0.85:
+        if mc_max > 0 and mc > mc_max * 1.15:
+            self.last_paper_error = f"Entry dibatalkan: MC melewati batas atas Mid-Cap (${mc:,.0f} > ${mc_max * 1.15:,.0f})."
+            return None
+        if min_liq > 0 and liq < min_liq * 0.85:
             self.last_paper_error = f"Entry dibatalkan: LP live terlalu tipis (${liq:,.0f} < ${min_liq * 0.85:,.0f})."
             return None
         if is_auto and settings.get("skip_falling_knife_paper", True) and audit.get("timing_status") == "PISAU_JATUH":
@@ -1323,7 +1364,7 @@ class RadarDB:
                 self.last_paper_error = "Sudah ada posisi OPEN untuk CA ini."
                 return None
 
-            # V4.2 Flexible Anti-Revenge Cooldown (SL / Time-Stop / losing Soft-BEP; strictly >= 24h for LP-Drain!)
+            # V4.3+ Anti-Revenge Cooldown (SL / ALL BEP / losing Time-Stop / losing Trailing; strictly >= 24h for LP-Drain!)
             if is_auto:
                 in_cd, cd_msg = self._check_revenge_cooldown_tx(conn, addr, now, rev_hours)
                 if in_cd:
@@ -1396,8 +1437,8 @@ class RadarDB:
                     json.dumps(init_events, ensure_ascii=False),
                 ),
             )
-            # Atomic Anti-Duplicate: remove immediately from Entry Siap / Siap Bidik / Watchlist!
-            conn.execute(
+            # Atomic Anti-Duplicate: ensure audit row exists & transitions to ENTERED in the SAME transaction!
+            upd_cur = conn.execute(
                 """
                 UPDATE audits SET
                     verdict='ENTERED', entry_stage='NONE', archived=0,
@@ -1406,6 +1447,63 @@ class RadarDB:
                 """,
                 (now, addr),
             )
+            if upd_cur.rowcount == 0:
+                conn.execute(
+                    """
+                    INSERT OR REPLACE INTO audits (
+                        address, symbol, name, logo, supply, verdict, entry_stage, mode,
+                        score, safety_score, fuel_score, price, mc, liquidity, mc_lp_ratio,
+                        holders, bundler_pct, top10_pct, bot_pct, dev_hold_pct, vol_5m, vol_1h,
+                        visiting_count, smart_wallets, kol_wallets, transfer_in_cnt, transfer_in_pct,
+                        source_tag, timing_status, archived, signal_price, signal_mc,
+                        peak_price, peak_mult, expired_reason, armed_ts, triggered_ts,
+                        reasons_json, detail_json, first_seen_ts, updated_ts
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        addr,
+                        audit.get("symbol", "?"),
+                        audit.get("name", ""),
+                        audit.get("logo", ""),
+                        float(audit.get("supply", 0)),
+                        "ENTERED",
+                        "NONE",
+                        MODE_MIDCAP,
+                        int(audit.get("score", 0)),
+                        int(audit.get("safety_score", 0)),
+                        int(audit.get("fuel_score", 0)),
+                        raw_price,
+                        mc,
+                        liq,
+                        float(audit.get("mc_lp_ratio", 0)),
+                        int(audit.get("holders", 0)),
+                        float(audit.get("bundler_pct", 0)),
+                        float(audit.get("top10_pct", 0)),
+                        float(audit.get("bot_pct", 0)),
+                        float(audit.get("dev_hold_pct", 0)),
+                        float(audit.get("vol_5m", 0)),
+                        float(audit.get("vol_1h", 0)),
+                        int(audit.get("visiting_count", 0)),
+                        int(audit.get("smart_wallets", 0)),
+                        int(audit.get("kol_wallets", 0)),
+                        int(audit.get("transfer_in_cnt", 0)),
+                        float(audit.get("transfer_in_pct", 0)),
+                        str(audit.get("source_tag", "")),
+                        str(audit.get("timing_status", "VOL_SEPI")),
+                        0,
+                        raw_price,
+                        mc,
+                        raw_price,
+                        1.0,
+                        "Sedang aktif di Paper Trade",
+                        0,
+                        0,
+                        json.dumps(audit.get("reasons", []), ensure_ascii=False),
+                        json.dumps(audit.get("detail", {}), ensure_ascii=False),
+                        now,
+                        now,
+                    ),
+                )
             row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (cur.lastrowid,)).fetchone()
         return _hydrate_paper_row(row) if row else None
 
@@ -1442,7 +1540,7 @@ class RadarDB:
         settings: Optional[dict[str, Any]] = None,
         sl_min_confirm_sec: float = 0.0,
     ) -> Optional[dict[str, Any]]:
-        if not math.isfinite(price) or price <= 0:
+        if not math.isfinite(price) or price <= 0 or not math.isfinite(mc):
             return None
         now = self._now_ts()
         cfg = settings or {}
@@ -1621,7 +1719,8 @@ class RadarDB:
                         self._post_tp1_strikes[trade_id] = (p_strikes, first_pm)
                         trl_confirmed = (p_strikes >= 2) and ((now_m - first_pm) >= float(sl_min_confirm_sec))
                     if trl_confirmed:
-                        sm_trl, slip_trl = _sell_mult(rem)
+                        is_trl_gap = price <= trailing_p * 0.92
+                        sm_trl, slip_trl = _sell_mult(rem, is_panic=is_trl_gap)
                         realized += init_usd * rem * sm_trl
                         fee_usd += gas_fee
                         rem = 0.0
@@ -1714,15 +1813,16 @@ class RadarDB:
                             close_reason = f"Time-Stop {hrs}j ({lbl_ts} {(mult - 1.0)*100:+.1f}%, Peak {peak_m:.2f}x)"
                             events.append(close_reason)
                             _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
-                    elif tp1_hit and trailing_p <= 0.0:
-                        # Post-TP1 moonbag anti-lock backstop: close dead sideways moonbag at 48h (low vol) or 72h hard cap!
+                    elif tp1_hit:
+                        # Post-TP1 moonbag anti-lock backstop (even with active trailing): close dead sideways moonbag at 48h (low vol) or 72h hard cap!
                         moon_dead_48h = (
                             age_sec >= max(48.0 * 3600.0, time_stop_sec * 4.0)
                             and live_vol_1h is not None
                             and live_vol_1h < dead_vol_1h * 2.0
                         )
-                        moon_hard_72h = age_sec >= max(72.0 * 3600.0, time_stop_sec * 6.0)
-                        if moon_dead_48h or moon_hard_72h:
+                        moon_hard_72h = (trailing_p <= 0.0) and (age_sec >= max(72.0 * 3600.0, time_stop_sec * 6.0))
+                        moon_hard_96h = age_sec >= max(96.0 * 3600.0, time_stop_sec * 8.0)
+                        if moon_dead_48h or moon_hard_72h or moon_hard_96h:
                             sm_ts, _ = _sell_mult(rem)
                             realized += init_usd * rem * sm_ts
                             fee_usd += gas_fee
@@ -1949,6 +2049,8 @@ class RadarDB:
             })
 
         closed_peak_eq = peak_eq
+        closed_max_dd_pct = round(max_dd_pct, 1)
+        closed_max_dd_usd = round(max_dd_usd, 2)
         live_eq = start_budget + total_net_pnl
         if open_count > 0:
             live_peak = max(peak_eq, live_eq)
@@ -2068,6 +2170,8 @@ class RadarDB:
             "expectancy_usd": expectancy,
             "max_drawdown_pct": max_dd_pct_r,
             "max_drawdown_usd": round(max_dd_usd, 2),
+            "closed_max_drawdown_pct": closed_max_dd_pct,
+            "closed_max_drawdown_usd": closed_max_dd_usd,
             "equity_curve": equity_curve,
             "live_readiness": {
                 "status": r_status,
@@ -2198,7 +2302,7 @@ class RadarDB:
                 "best_mult": round(v["best_mult"], 2),
             })
 
-        exit_breakdown = []
+        exit_breakdown: list[dict[str, Any]] = []
         for st_key, cnt in exits.items():
             exit_breakdown.append({
                 "status": st_key,

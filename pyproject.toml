@@ -1,6 +1,6 @@
 [project]
 name = "dnsbp-terminal"
-version = "4.3.3"
+version = "4.3.4"
 description = "Zero-dependency Solana Pure Mid-Cap ($250K-$15M MC) Swing Radar, 5-Layer Forensics, and Realistic Paper Trading Terminal."
 readme = "README.md"
 license = { file = "LICENSE" }

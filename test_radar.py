@@ -796,8 +796,12 @@ def test_v42_exit_retention_and_analytics() -> None:
     p_off = build_trade_plan(0.0115, 11_500_000.0, dict(cfg, adaptive_tp_by_mc=False))
     assert p_off["tp_source"] == "FIXED" and abs(p_off["tp1_mult"] - 1.40) < 1e-4
 
-    # 2. Equal-Risk Sizing (tight SL scales up up to 1.35x; wide SL scales down to 0.75x)
-    assert abs(p_res["scout_usd"] - round(35.0 * min(1.35, 20.0 / p_res["sl_pct"]), 2)) < 0.05
+    # 2. Equal-Risk Sizing (hand-derived literals: tight SL caps at 1.35x = $47.25; wide SL floors at 0.75x = $26.25)
+    p_tight = build_trade_plan(0.0010, 1_000_000.0, dict(cfg, min_sl_pct=12.0), kline_15m={"support_12h": 0.00090, "resistance_12h": 0.00150, "trend_12h": "SIDEWAYS"})
+    assert p_tight["sl_pct"] == 14.1 and p_tight["scout_usd"] == 47.25, f"Expected 1.35x cap ($47.25), got {p_tight}"
+    p_wide = build_trade_plan(0.0010, 1_000_000.0, dict(cfg, max_sl_pct=30.0), kline_15m={"support_12h": 0.00074, "resistance_12h": 0.00150, "trend_12h": "SIDEWAYS"})
+    assert p_wide["sl_pct"] == 29.3 and p_wide["scout_usd"] == 26.25, f"Expected 0.75x floor ($26.25), got {p_wide}"
+    assert p_res["scout_usd"] == 37.18, f"Expected literal $37.18 for 18.825% SL, got {p_res}"
     p_eq_off = build_trade_plan(0.0010, 1_000_000.0, dict(cfg, equal_risk_sizing=False), kline_15m={"support_12h": 0.00090, "resistance_12h": 0.00150})
     assert p_eq_off["scout_usd"] == 35.0
 
@@ -899,11 +903,15 @@ def test_v42_exit_retention_and_analytics() -> None:
         )
         a_pin["verdict"] = "WATCHLIST"
         db.upsert_audit(a_pin)
+        with db._lock, db._conn() as conn:
+            conn.execute("UPDATE audits SET updated_ts = ? WHERE address = ?", (now_i - 240 * 60, a_pin["address"]))
         w_pin = db.get_audit(a_pin["address"])
-        w_pin["updated_ts"] = now_i - 240 * 60  # 4 hours old, dead vol, still KEPT because pinned in CT Alpha!
         eng.price_feed.prices[a_pin["address"]] = {"price": 0.0006, "mc": 600_000.0, "liquidity": 60_000.0, "vol_1h": 2_000.0, "vol_5m": 50.0, "ts": now_i}
         eng._lifecycle_tick([w_pin], [], [], {}, cfg_ct, armed_list=[])
         assert db.get_audit(a_pin["address"])["verdict"] == "WATCHLIST"
+        # Prove mutation: removing PINNED from ct_alpha_watchlist actually expires the SAME DB row!
+        eng._lifecycle_tick([w_pin], [], [], {}, dict(cfg, ct_alpha_watchlist=""), armed_list=[])
+        assert db.get_audit(a_pin["address"])["verdict"] == "EXPIRED"
 
         # Free 15m Reversal Detector (0 GMGN calls!)
         a_dt = evaluate_deep_audit(
@@ -1195,9 +1203,10 @@ def test_v42_full_audit_20_regressions() -> None:
 
         # RadarEngine checks
         eng = RadarEngine(db, GmgnClient(max_calls_per_min=10, priority_extra=4))
-        eng._peak_cache["X"] = (2.0, 200.0)
+        eng._peak_cache["X"] = 2.0
+        g0 = eng._peak_gen.get("X", 0)
         eng.clear_peak_cache("X")
-        assert "X" not in eng._peak_cache
+        assert "X" not in eng._peak_cache and eng._peak_gen.get("X", 0) == g0 + 1
 
         # Anti-zombie hard Watchlist TTL expires unpriced stale watchlist (>3h)
         a_zmb = evaluate_deep_audit(
@@ -1549,9 +1558,9 @@ def test_v43_exit_slippage_equity_and_timeline() -> None:
         ]
         s_mic = db.paper_summary(cfg, trades=micro_loss_trades)
         assert s_mic["profit_factor"] == 99.9 and s_mic["payoff_ratio"] == 99.9
-        # Huge loss exceeding budget -> max_drawdown_pct clamped <= 100.0%
+        # Huge loss exceeding budget -> max_drawdown_pct clamped strictly to 100.0%
         s_neg = db.paper_summary(dict(cfg, paper_starting_budget=50.0), trades=bad_trades)
-        assert 0.0 <= s_neg["max_drawdown_pct"] <= 100.0
+        assert s_neg["max_drawdown_pct"] == 100.0
         # 250 trades -> equity_curve cleanly downsampled to <= 120 points!
         many_trades = [dict(syn_trades[i % 30], id=i + 1, close_ts=now_i - (300 - i) * 600) for i in range(250)]
         s_many = db.paper_summary(cfg, trades=many_trades)
@@ -2288,7 +2297,8 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
         live_prices._get_json_status = lambda url, timeout=6: (
             {live_prices.SOL_MINT: {"usdPrice": "185.42"}, ca_jup: {"usdPrice": "0.0123", "priceChange24h": "14.5"}}
             if "jup.ag" in url else (
-                {"data": {"attributes": {"ohlcv_list": [[now_i - 1800, 0.01, 0.013, 0.009, 0.012, 5000.0], [now_i - 900, 0.012, 0.015, 0.011, 0.014, 7000.0]]}}}
+                # Real GeckoTerminal API returns newest-first (descending) ohlcv_list!
+                {"data": {"attributes": {"ohlcv_list": [[now_i - 900, 0.012, 0.015, 0.011, 0.014, 7000.0], [now_i - 1800, 0.01, 0.013, 0.009, 0.012, 5000.0]]}}}
                 if "geckoterminal.com" in url else (None, 429)
             ),
             200 if ("jup.ag" in url or "geckoterminal.com" in url) else 429,
@@ -2567,13 +2577,14 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
         eng_cex._build_narrative = lambda info, cfg: {"category": "Utility", "web_status": "LIVE_PRODUCT", "score_delta": 6, "ct_confluence": False}
         eng_cex.price_feed.fetch_ohlcv_15m = lambda pool, limit=64: k15_cex
         eng_cex.price_feed.fetch_dexs_quick = lambda a: {
-            "price": k15_cex[-1]["close"], "mc": 2_500_000.0, "liquidity": 300_000.0, "vol_1h": 95_000.0, "vol_6h": 280_000.0, "dexs_ts": time.time()
+            "price": k15_cex[-1]["close"], "mc": 2_500_000.0, "liquidity": 300_000.0, "vol_1h": 95_000.0, "vol_6h": 280_000.0,
         }
         eng_cex._run_auto_audit(ca_cex, "test_bm2", cfg_big)
         saved_cex = db.get_audit(ca_cex)
         assert saved_cex is not None and not bool((saved_cex.get("detail") or {}).get("deferred_security")), (
             f"B-M2 CEX Catch-22 breaker failed to promote established CEX mid-cap: {saved_cex}"
         )
+        assert "MEXC" in ((saved_cex.get("detail") or {}).get("cex_names") or [])
 
         # Re-Audit Fix #11: net_utils.pinned_http_request rejects explicit :0 port
         try:
@@ -2608,6 +2619,263 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
     print("[TEST 12] V4.3.3 Full Matt Pocock Bug-Fix, Hardening, Clock Seam & HTTP Contract Suite PASSED")
 
 
+def test_v434_superpowers_zero_bug_regressions() -> None:
+    """Suite 13 (Superpowers TDD): Failing-first regression suite for every HIGH/MEDIUM/LOW bug from the V4.3.3 Matt Pocock re-audit."""
+    import alerts as _alerts
+    import net_utils
+    import solana_rpc
+
+    cfg = dict(DEFAULT_SETTINGS)
+    now_i = int(time.time())
+
+    # 1. MEDIUM-1: SSRF guard MUST reject multicast (224.0.0.1, ff02::1) and RFC 6052 NAT64 (64:ff9b::169.254.169.254, 64:ff9b::127.0.0.1)
+    for bad_host in ("224.0.0.1", "239.255.255.250", "ff02::1", "64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1"):
+        assert net_utils.resolve_public_ips(bad_host) == [], f"SSRF bypass allowed {bad_host}"
+    rpc_s = solana_rpc.SolanaRpcPreChecker()
+    assert rpc_s._valid_url("http://[64:ff9b::169.254.169.254]/", check_dns=True) == ""
+    assert rpc_s._valid_url("http://224.0.0.1/", check_dns=True) == ""
+
+    # 2. MEDIUM-3: evaluate_deep_audit MUST NOT use broken 6h support when price <= recent_support_6h!
+    k15_brk = _make_candles_15m("up", base=0.0010, n=48)
+    # Build synthetic candles where 12h support=0.0010, 6h support=0.0015, and current live price=0.00148 (+48% above 12h sup!)
+    for idx_c, c in enumerate(k15_brk):
+        if idx_c < 24:
+            c["open"], c["high"], c["low"], c["close"] = 0.00102, 0.00120, 0.00100, 0.00118
+        else:
+            c["open"], c["high"], c["low"], c["close"] = 0.00155, 0.00175, 0.00150, 0.00160
+    info_brk = _sample_midcap_info(addr="BRK1111111111111111111111111111111111111111", sym="BRK", price=0.00148, mc=1_480_000.0)
+    res_brk = evaluate_deep_audit(info_brk, _sample_sec(), _sample_holders(with_cex=True), cfg, kline_15m_data=k15_brk)
+    assert res_brk["detail"]["overextended_guard"] is True, f"Broken 6h support bypassed overextended_guard: {res_brk['detail']}"
+    assert res_brk["entry_stage"] != "ENTRY_TRIGGERED", "Broken 6h support emitted ENTRY_TRIGGERED while +48% above 12h support!"
+
+    # 3. B-M8: Dynamic-SL fallback in open_paper_trade MUST respect min(min_sl_pct, sl_pct)
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_now = [float(now_i)]
+        fake_mono = [1000.0]
+        db = RadarDB(os.path.join(tmp, "v434.db"), clock_fn=lambda: int(fake_now[0]), mono_fn=lambda: fake_mono[0])
+        cfg_big = db.update_settings({"paper_starting_budget": 1000.0, "max_open_paper": 10})
+
+        cfg_bm8 = dict(cfg_big, min_sl_pct=15.0, max_sl_pct=24.0, sl_pct=10.0, dynamic_support_sl=True)
+        ca_bm8 = "BM81111111111111111111111111111111111111111"
+        a_bm8 = evaluate_deep_audit(_sample_midcap_info(addr=ca_bm8, sym="BM8", price=0.0010, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_bm8)
+        a_bm8["detail"]["plan"] = {}  # Force fallback dynamic-SL calculation inside open_paper_trade
+        a_bm8["detail"]["kline_15m"] = {"support_12h": 0.00095, "trend_12h": "SIDEWAYS", "candles": 20}
+        db.upsert_audit(a_bm8)
+        pt_bm8 = db.open_paper_trade(a_bm8, cfg_bm8, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        assert pt_bm8 is not None
+        # With support=0.00095 -> raw sl ~10.65%, allowed because eff_min_s = min(15, 10) = 10% (NOT forced to 15%!)
+        assert pt_bm8["sl_price"] > pt_bm8["entry_price"] * 0.88, f"B-M8 ignored min(min_sl_pct, sl_pct): sl={pt_bm8['sl_price']} ep={pt_bm8['entry_price']}"
+        db.close_paper_trade_manual(pt_bm8["id"], cfg_bm8)
+
+        # 4. HIGH-1 Path A & B: Kill-switched ENTERED re-audit & CLOSED_LP_DRAIN MUST block re-entry after close & mark fail_closed on restore!
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        ca_h1a = "H1A1111111111111111111111111111111111111111"
+        a_h1a = evaluate_deep_audit(_sample_midcap_info(addr=ca_h1a, sym="H1A", price=0.0010, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_h1a)
+        pt_h1a = db.open_paper_trade(a_h1a, cfg_big, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        assert pt_h1a is not None
+        # Simulate kill-switch Re-Audit on OPEN position (saves red_flags + reaudit_warning on ENTERED row)
+        a_h1a_bad = evaluate_deep_audit(_sample_midcap_info(addr=ca_h1a, sym="H1A", price=0.0010, mc=1_000_000.0), dict(_sample_sec(), renounced_mint=False), _sample_holders(), cfg_big)
+        assert a_h1a_bad["verdict"] == "REJECTED"
+        a_h1a_bad.setdefault("detail", {})["reaudit_warning"] = a_h1a_bad["reasons"][0]
+        assert db.upsert_audit(a_h1a_bad, only_if_open_paper=True) is True
+        # Close the position -> audit transitions to EXPIRED ("Selesai Paper Trade: ...")
+        db.close_paper_trade_manual(pt_h1a["id"], cfg_big, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        ok_h1a, res_h1a = eng.open_manual_paper_trade(ca_h1a)
+        assert not ok_h1a, f"HIGH-1 Path A allowed manual Paper Trade on kill-switched token after close: {res_h1a}"
+        rest_h1a = db.restore_audit(ca_h1a)
+        assert rest_h1a is not None and bool((rest_h1a.get("detail") or {}).get("fail_closed")) is True
+        assert (rest_h1a.get("detail") or {}).get("hold_tag") == "WAJIB RE-AUDIT"
+
+        # HIGH-1 Path B: CLOSED_LP_DRAIN blocks manual re-entry even if remaining LP >= min_liq * 0.85
+        ca_h1b = "H1B1111111111111111111111111111111111111111"
+        a_h1b = evaluate_deep_audit(_sample_midcap_info(addr=ca_h1b, sym="H1B", price=0.0010, mc=1_000_000.0, liq=200_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_h1b)
+        pt_h1b = db.open_paper_trade(a_h1b, cfg_big, live_price=0.0010, live_mc=1_000_000.0, live_liq=200_000.0)
+        assert pt_h1b is not None
+        u_lpd = db.update_paper_trade_price(pt_h1b["id"], 0.0010, 1_000_000.0, live_liq=60_000.0, settings=cfg_big)
+        assert u_lpd is not None and u_lpd["status"] == "CLOSED_LP_DRAIN"
+        ok_h1b, res_h1b = eng.open_manual_paper_trade(ca_h1b)
+        assert not ok_h1b, f"HIGH-1 Path B allowed manual Paper Trade after CLOSED_LP_DRAIN: {res_h1b}"
+        rest_h1b = db.restore_audit(ca_h1b)
+        assert rest_h1b is not None and bool((rest_h1b.get("detail") or {}).get("fail_closed")) is True
+
+        # 5. HIGH-2: open_manual_paper_trade & force_trigger_sniper MUST use fresh price & mc from fetch_dexs_quick (never stale DB price!)
+        ca_h2 = "H2S1111111111111111111111111111111111111111"
+        a_h2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_h2, sym="H2S", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_h2)
+        db.expire_audit(ca_h2, "Jendela Entry Siap berakhir")
+        # Stale price_feed entry (>180s old) at $1M while live DexS crashed to $180K (below mc_min * 0.90 = $225K)
+        eng.price_feed.prices[ca_h2] = {"price": 0.0010, "mc": 1_000_000.0, "liquidity": 120_000.0, "ts": now_i - 600, "dexs_ts": now_i - 600}
+        eng.price_feed.fetch_dexs_quick = lambda a: {"price": 0.00018, "mc": 180_000.0, "liquidity": 40_000.0} if a == ca_h2 else None
+        ok_h2, res_h2 = eng.open_manual_paper_trade(ca_h2)
+        assert not ok_h2, f"HIGH-2 opened crashed $180K token at stale $1M DB price: {res_h2}"
+
+        # Same for force_trigger_sniper: fresh crashed quote must block promotion!
+        ca_h2f = "H2F1111111111111111111111111111111111111111"
+        a_h2f = evaluate_deep_audit(_sample_midcap_info(addr=ca_h2f, sym="H2F", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_h2f["verdict"] = "SCOUT_PASS"; a_h2f["entry_stage"] = "ARMED"
+        db.upsert_audit(a_h2f)
+        eng.price_feed.prices[ca_h2f] = {"price": 0.0010, "mc": 1_000_000.0, "ts": now_i - 600}
+        eng.price_feed.fetch_dexs_quick = lambda a: {"price": 0.00015, "mc": 150_000.0, "liquidity": 40_000.0} if a == ca_h2f else None
+        ft_h2 = eng.force_trigger_sniper(ca_h2f, open_paper=True)
+        assert not ft_h2["ok"], f"HIGH-2 force_trigger promoted crashed $150K token at stale $1M: {ft_h2}"
+
+        # 6. MEDIUM-2: Losing CLOSED_TRAILING gap-down applies panic slippage AND triggers Anti-Revenge cooldown!
+        ca_m2 = "M2T1111111111111111111111111111111111111111"
+        cfg_m2 = dict(cfg_big, revenge_cooldown_hours=12.0, adaptive_tp_by_mc=True)
+        a_m2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_m2, sym="M2T", price=0.0070, mc=7_000_000.0, liq=150_000.0), _sample_sec(), _sample_holders(), cfg_m2)
+        db.upsert_audit(a_m2)
+        pt_m2 = db.open_paper_trade(a_m2, cfg_m2, live_price=0.0070, live_mc=7_000_000.0, live_liq=150_000.0)
+        assert pt_m2 is not None
+        ep_m2 = pt_m2["entry_price"]
+        # Hit TP1 (1.25x) & arm post-TP1 trailing (1.56x)
+        u_m2_1 = db.update_paper_trade_price(pt_m2["id"], ep_m2 * 1.58, 11_000_000.0, live_liq=150_000.0, settings=cfg_m2)
+        assert u_m2_1 is not None and u_m2_1["tp1_hit"] == 1 and u_m2_1["trailing_stop_price"] > 0
+        # Flash-crash to 0.25x -> closes CLOSED_TRAILING at net loss -> MUST trigger Anti-Revenge!
+        u_m2_2 = db.update_paper_trade_price(pt_m2["id"], ep_m2 * 0.25, 1_750_000.0, live_liq=150_000.0, settings=cfg_m2)
+        assert u_m2_2 is not None and u_m2_2["status"] == "CLOSED_TRAILING"
+        assert db._trade_net_pnl(u_m2_2) < 0
+        assert ca_m2 in db.get_revenge_cooldown_map([ca_m2], 12.0), "Losing CLOSED_TRAILING did not trigger Anti-Revenge!"
+        assert db.open_paper_trade(a_m2, cfg_m2, live_price=ep_m2, live_mc=7_000_000.0, live_liq=150_000.0, is_auto=True) is None
+
+        # 7. Domain #4 & #5: Archived SCOUT_PASS shows live_status="ARCHIVED" & force_trigger rejects without DexS call; restore_token on ENTERED returns ok=False
+        ca_ar = "ARC1111111111111111111111111111111111111111"
+        a_ar = evaluate_deep_audit(_sample_midcap_info(addr=ca_ar, sym="ARC", price=0.0010, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_ar["verdict"] = "SCOUT_PASS"; a_ar["entry_stage"] = "ARMED"
+        db.upsert_audit(a_ar)
+        assert eng.archive_token(ca_ar) is True
+        enr_ar = eng._enrich_audit_live(db.get_audit(ca_ar), cfg_big, set())
+        assert enr_ar["live_status"] == "ARCHIVED", f"Archived SCOUT_PASS showed {enr_ar['live_status']}"
+        dexs_hit = {"n": 0}
+        eng.price_feed.fetch_dexs_quick = lambda a: (dexs_hit.__setitem__("n", dexs_hit["n"] + 1) or None)
+        assert eng.force_trigger_sniper(ca_ar)["ok"] is False and dexs_hit["n"] == 0
+
+        # Domain #5: restore_token on ENTERED returns ok=False (not 200 OK!)
+        ca_en = "ENT1111111111111111111111111111111111111111"
+        a_en = evaluate_deep_audit(_sample_midcap_info(addr=ca_en, sym="ENT", price=0.0010, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_en)
+        pt_en = db.open_paper_trade(a_en, cfg_big, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        assert pt_en is not None
+        assert db.restore_audit(ca_en) is None and eng.restore_token(ca_en)["ok"] is False
+
+        # 8. Domain #6: paper_summary exposes closed_max_drawdown_pct & closed_max_drawdown_usd
+        summ_d6 = db.paper_summary(cfg_big)
+        assert "closed_max_drawdown_pct" in summ_d6 and "closed_max_drawdown_usd" in summ_d6
+
+        # 9. Domain #7a/b/c & #9: mc_max block ($500M manual cache), atomic ENTERED audit insert, get_any_audit newer manual cache, PREVIEW GRATIS
+        ca_big = "BIG1111111111111111111111111111111111111111"
+        a_big = evaluate_deep_audit(_sample_midcap_info(addr=ca_big, sym="BIG", price=0.50, mc=500_000_000.0, liq=5_000_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_big["verdict"] = "WATCHLIST"; a_big["updated_ts"] = now_i + 10
+        with eng._state_lock:
+            eng._manual_cache[ca_big] = a_big
+        eng.price_feed.prices[ca_big] = {"price": 0.50, "mc": 500_000_000.0, "liquidity": 5_000_000.0, "ts": now_i, "dexs_ts": now_i}
+        ok_big, res_big = eng.open_manual_paper_trade(ca_big)
+        assert not ok_big, f"Domain #7a allowed $500M token above mc_max: {res_big}"
+
+        # Domain #7b: open_paper_trade atomically inserts ENTERED audit row for manual-cache-only token
+        ca_atm = "ATM1111111111111111111111111111111111111111"
+        a_atm = evaluate_deep_audit(_sample_midcap_info(addr=ca_atm, sym="ATM", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        assert db.get_audit(ca_atm) is None
+        pt_atm = db.open_paper_trade(a_atm, cfg_big, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        assert pt_atm is not None
+        atm_row = db.get_audit(ca_atm)
+        assert atm_row is not None and atm_row["verdict"] == "ENTERED", f"Domain #7b did not atomically persist ENTERED audit: {atm_row}"
+
+        # Domain #9: _build_free_fallback_audit uses PREVIEW GRATIS (not AUDIT LITE)
+        ca_fb = "FBP1111111111111111111111111111111111111111"
+        eng.price_feed.fetch_dexs_quick = lambda a: {"price": 0.001, "mc": 1_000_000.0, "liquidity": 120_000.0, "symbol": "FBP", "name": "Free Preview"}
+        fb_a = eng._build_free_fallback_audit(ca_fb, cfg_big, "GMGN 429 cooldown")
+        assert fb_a is not None and fb_a["hold_tag"] == "PREVIEW GRATIS" and fb_a["detail"]["hold_tag"] == "PREVIEW GRATIS"
+
+        # 10. Domain #8: ENTRY_TRIGGERED expires in _lifecycle_tick on $0 LP rug or live MC crash
+        ca_tr = "TRG1111111111111111111111111111111111111111"
+        a_tr = evaluate_deep_audit(_sample_midcap_info(addr=ca_tr, sym="TRG", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_tr["verdict"] = "SCOUT_PASS"; a_tr["entry_stage"] = "ENTRY_TRIGGERED"
+        db.upsert_audit(a_tr)
+        tr_row = db.get_audit(ca_tr)
+        eng.price_feed.prices[ca_tr] = {"price": 0.0010, "mc": 1_000_000.0, "liquidity": 0.0, "ts": now_i, "dexs_ts": now_i}
+        eng._lifecycle_tick([], [tr_row], [], {}, cfg_big, armed_list=[])
+        assert db.get_audit(ca_tr)["verdict"] == "EXPIRED", "Domain #8 left $0 LP ENTRY_TRIGGERED active!"
+
+        # 11. LOW-3: Dead-volume moonbag WITH trailing_p > 0 closes at 48h dead vol instead of locking slot forever!
+        ca_mb = "MNB1111111111111111111111111111111111111111"
+        a_mb = evaluate_deep_audit(_sample_midcap_info(addr=ca_mb, sym="MNB", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_mb)
+        pt_mb = db.open_paper_trade(a_mb, cfg_big, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        assert pt_mb is not None
+        ep_mb = pt_mb["entry_price"]
+        u_mb1 = db.update_paper_trade_price(pt_mb["id"], ep_mb * 1.60, 1_600_000.0, live_liq=120_000.0, settings=cfg_big)
+        assert u_mb1 is not None and u_mb1["tp1_hit"] == 1 and u_mb1["trailing_stop_price"] > 0
+        fake_now[0] += 50 * 3600  # 50 hours later, dead volume ($200/h) while price sits flat above trailing!
+        u_mb2 = db.update_paper_trade_price(pt_mb["id"], ep_mb * 1.50, 1_500_000.0, live_liq=120_000.0, live_vol_1h=200.0, settings=cfg_big)
+        assert u_mb2 is not None and u_mb2["status"] == "CLOSED_TIMESTOP", f"LOW-3 locked dead trailing moonbag forever: {u_mb2}"
+
+        # 12. LOW-4: update_settings clamps post_tp1_trailing_mult <= 10.0; _init_schema repairs orphan ENTERED rows
+        cfg_cl = db.update_settings({"adaptive_tp_by_mc": False, "tp1_mult": 1.5, "tp2_mult": 50.0, "tp3_mult": 60.0, "post_tp1_trailing_mult": 1.2})
+        assert cfg_cl["post_tp1_trailing_mult"] <= 10.0, f"LOW-4 stored post_tp1_trailing_mult > 10.0: {cfg_cl['post_tp1_trailing_mult']}"
+        with db._lock, db._conn() as conn:
+            conn.execute("UPDATE audits SET verdict='ENTERED', archived=1 WHERE address=?", (ca_mb,))
+        db._init_schema()
+        rep_mb = db.get_audit(ca_mb)
+        assert rep_mb is not None and rep_mb["verdict"] == "EXPIRED" and rep_mb["archived"] == 0, f"Orphan ENTERED not repaired: {rep_mb}"
+
+        # 13. LOW-1 & L-1 HTTP tests: /api/paper/close rejects 1e309 / 10**22 / true with 400; /api/test-webhook returns ok=False when all fail
+        httpd = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, engine=eng, db=db, auth_user="admin", auth_pass="secret434")
+        port = httpd.server_address[1]
+        t_h = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_h.start()
+        orig_sa = _alerts.send_alerts
+        try:
+            auth_h = "Basic " + base64.b64encode(b"admin:secret434").decode()
+            for raw_body in (b'{"id": 1e309}', b'{"id": 1000000000000000000000}', b'{"id": true}'):
+                req_ov = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/paper/close",
+                    data=raw_body,
+                    headers={"Authorization": auth_h, "Content-Type": "application/json", "X-DNSBP-Req": "1"},
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(req_ov, timeout=5)
+                    raise AssertionError(f"Expected 400 for {raw_body!r}")
+                except urllib.error.HTTPError as e:
+                    assert e.code == 400, f"Expected 400 for {raw_body!r}, got {e.code}"
+            # /api/restore on ENTERED returns 400
+            req_re = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/restore",
+                data=json.dumps({"address": ca_en}).encode(),
+                headers={"Authorization": auth_h, "Content-Type": "application/json", "X-DNSBP-Req": "1"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_re, timeout=5)
+                raise AssertionError("Expected 400 for /api/restore on ENTERED token")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+            # /api/test-webhook when all channels fail returns ok=False
+            import server as _srv_mod
+            orig_srv_sa = _srv_mod.send_alerts
+            try:
+                _srv_mod.send_alerts = lambda *a, **kw: {"telegram": {"ok": False, "info": "HTTP 401"}}
+                req_wh = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/test-webhook",
+                    data=b"{}",
+                    headers={"Authorization": auth_h, "Content-Type": "application/json", "X-DNSBP-Req": "1"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_wh, timeout=5) as rwh:
+                    dwh = json.loads(rwh.read().decode())
+                    assert dwh["ok"] is False, f"L-1 returned ok=True when all webhooks failed: {dwh}"
+            finally:
+                _srv_mod.send_alerts = orig_srv_sa
+        finally:
+            _alerts.send_alerts = orig_sa
+            httpd.shutdown()
+            httpd.server_close()
+
+    print("[TEST 13] V4.3.4 Superpowers Zero-Bug TDD Regressions PASSED")
+
+
 if __name__ == "__main__":
     test_circuit_breaker_and_limiter()
     test_auditor_v4_midcap_guards()
@@ -2621,4 +2889,5 @@ if __name__ == "__main__":
     test_v43_exit_slippage_equity_and_timeline()
     test_soak_24h_12_bug_regressions()
     test_v433_full_matt_pocock_bug_fixes()
-    print(f"\nALL 12 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")
+    test_v434_superpowers_zero_bug_regressions()
+    print(f"\nALL 13 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")

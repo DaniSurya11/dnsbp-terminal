@@ -10,7 +10,7 @@ import time
 import urllib.parse
 from typing import Any, Callable, Optional
 
-APP_VERSION = "4.3.3"
+APP_VERSION = "4.3.4"
 APP_NAME = f"DNSBP Terminal V{APP_VERSION}"
 APP_USER_AGENT = f"DNSBP-Terminal/{APP_VERSION}"
 
@@ -49,14 +49,44 @@ def fint(val: Any, default: int = 0) -> int:
         return default
 
 
+_NAT64_WELL_KNOWN = ipaddress.ip_network("64:ff9b::/96")
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
+
+
+def is_strict_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
+    """Return True only for globally routable unicast public IPs (rejecting multicast, reserved, NAT64, private, loopback, link-local)."""
+    if (
+        not ip_obj.is_global
+        or ip_obj.is_private
+        or ip_obj.is_loopback
+        or ip_obj.is_link_local
+        or ip_obj.is_multicast
+        or ip_obj.is_reserved
+        or ip_obj.is_unspecified
+    ):
+        return False
+    if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
+            return False
+        if ip_obj.ipv4_mapped is not None and not is_strict_public_ip(ip_obj.ipv4_mapped):
+            return False
+        if ip_obj.sixtofour is not None and not is_strict_public_ip(ip_obj.sixtofour):
+            return False
+        if ip_obj.teredo is not None:
+            t_srv, t_cli = ip_obj.teredo
+            if not is_strict_public_ip(t_srv) or not is_strict_public_ip(t_cli):
+                return False
+    return True
+
+
 def resolve_public_ips(hostname: str) -> list[str]:
-    """Resolve hostname ONCE, require ALL returned IPs to be globally routable, and return IPv4-first list."""
+    """Resolve hostname ONCE, require ALL returned IPs to be strictly public unicast, and return IPv4-first list."""
     h = (hostname or "").strip().lower().rstrip(".")
     if not h or h == "localhost" or h.endswith(".local") or h.endswith(".internal"):
         return []
     try:
         ip_obj = ipaddress.ip_address(h)
-        return [str(ip_obj)] if ip_obj.is_global else []
+        return [str(ip_obj)] if is_strict_public_ip(ip_obj) else []
     except ValueError:
         pass
     try:
@@ -73,7 +103,7 @@ def resolve_public_ips(hostname: str) -> list[str]:
         ip_str = info[4][0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
-            if not ip_obj.is_global:
+            if not is_strict_public_ip(ip_obj):
                 return []
             norm_ip = str(ip_obj)
             if norm_ip not in seen:
