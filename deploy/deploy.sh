@@ -52,10 +52,10 @@ sudo_sys() {
 }
 
 wait_healthz() {
+    local body=""
     for _ in $(seq 1 15); do
-        if systemctl is-active --quiet dnsbp-terminal && curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
-            curl -fsS http://127.0.0.1:8787/healthz
-            echo ""
+        if systemctl is-active --quiet dnsbp-terminal && body="$(curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:8787/healthz 2>/dev/null)"; then
+            echo "${body}"
             return 0
         fi
         sleep 1
@@ -66,14 +66,19 @@ wait_healthz() {
 rollback_code() {
     if [[ "${MODE}" == "pull" && -n "${PREV_GIT_SHA}" ]]; then
         echo "Rollback Git bersih ke ${PREV_GIT_SHA} (user=${RUN_USER})..." >&2
-        run_as_app git -C "${APP_DIR}" reset --hard "${PREV_GIT_SHA}"
-        run_as_app git -C "${APP_DIR}" clean -fd --exclude=data
-        return 0
+        if run_as_app git -C "${APP_DIR}" reset --hard "${PREV_GIT_SHA}" \
+            && run_as_app git -C "${APP_DIR}" clean -fd --exclude=data; then
+            return 0
+        fi
+        echo "PERINGATAN: Rollback Git gagal — mencoba fallback tarball ${ROLLBACK_TAR:-none}..." >&2
     fi
     if [[ -n "${ROLLBACK_TAR}" ]] && run_as_app test -f "${ROLLBACK_TAR}"; then
         echo "Rollback tarball dari ${ROLLBACK_TAR} (user=${RUN_USER})..." >&2
-        run_as_app tar -xzf "${ROLLBACK_TAR}" -C "${APP_DIR}"
-        return 0
+        if run_as_app tar -xzf "${ROLLBACK_TAR}" -C "${APP_DIR}"; then
+            return 0
+        fi
+        echo "ERROR: Rollback tarball dari ${ROLLBACK_TAR} gagal!" >&2
+        return 1
     fi
     echo "ERROR: Tidak ada snapshot known-good sebelumnya untuk auto-rollback!" >&2
     return 1

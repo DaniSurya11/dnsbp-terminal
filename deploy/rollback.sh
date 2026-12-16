@@ -43,13 +43,12 @@ sudo_sys systemctl restart dnsbp-terminal
 
 echo "[3/3] Verifikasi /healthz..."
 for _ in $(seq 1 15); do
-    if systemctl is-active --quiet dnsbp-terminal && curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+    if systemctl is-active --quiet dnsbp-terminal && HBODY="$(curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:8787/healthz 2>/dev/null)"; then
         RESOLVED_TAR="$(run_as_app readlink -e "${TARBALL}" 2>/dev/null || true)"
         if [[ -n "${RESOLVED_TAR}" ]] && run_as_app test -f "${RESOLVED_TAR}"; then
             run_as_app ln -sfn "${RESOLVED_TAR}" "${BACKUP_DIR}/code_latest_verified.tar.gz"
         fi
-        curl -fsS http://127.0.0.1:8787/healthz
-        echo ""
+        echo "${HBODY}"
         echo "ROLLBACK BERHASIL!"
         exit 0
     fi

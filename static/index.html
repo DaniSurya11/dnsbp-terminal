@@ -2981,6 +2981,16 @@ function getChartData(a) {
 }
 
 // ---- Full-Screen Chart Modal (⤢ / Shortcut F) ----
+function computeAuditContentKey(a, d, hf, plan) {
+  const holdTag = a.hold_tag || d.hold_tag || '';
+  const redLen = Array.isArray(d.red_flags) ? d.red_flags.length : 0;
+  const reasonsSig = Array.isArray(a.reasons) ? a.reasons.join(';') : '';
+  const hfLen = (hf && Array.isArray(hf.rows)) ? hf.rows.length : 0;
+  const slSig = Number(plan.sl_price || 0).toPrecision(6);
+  const tp1Sig = Number(plan.tp1_price || 0).toPrecision(6);
+  return `${a.updated_ts || 0}|${a.verdict || ''}|${a.entry_stage || ''}|${a.archived ? 1 : 0}|${a.score || 0}|${a.safety_score || 0}|${a.fuel_score || 0}|${holdTag}|${a.source_tag || ''}|${d.deferred_security ? 1 : 0}|${d.fail_closed ? 1 : 0}|${redLen}|${d.reaudit_warning || ''}|${hfLen}|${slSig}|${tp1Sig}|${reasonsSig}`;
+}
+
 function computeModalStructKey(a) {
   if (!a) return '';
   const openPt = (STATE && STATE.paper_trades || []).find(t => t.status === 'OPEN' && t.address === a.address);
@@ -3294,10 +3304,11 @@ function renderInspector(forceMount = false) {
   const c6h = a.live_chg_6h !== undefined ? a.live_chg_6h : (d.chg_6h || 0);
 
   const openPt = (STATE && STATE.paper_trades || []).find(t => t.status === 'OPEN' && t.address === a.address) || null;
-  const ptSig = openPt ? `${openPt.sl_price}:${openPt.tp1_price}:${openPt.soft_bep_hit}:${openPt.tp1_hit}:${openPt.tp2_hit}:${openPt.trailing_stop_price || 0}` : '';
+  const ptSig = openPt ? `${openPt.id}:${openPt.sl_price}:${openPt.tp1_price}:${openPt.soft_bep_hit}:${openPt.tp1_hit}:${openPt.tp2_hit}:${openPt.trailing_stop_price || 0}` : '';
   const btnScoutUsd = Math.round(Number(plan.scout_usd || sCfg.scout_size_usd || 35));
-  const topKey = `${a.address}|${CHART_MODE}|${CHART_TF}|${a.updated_ts || 0}|${a.verdict}|${a.entry_stage || ''}|${pool}|${btnScoutUsd}|${MANUAL_INSPECT_MODE ? 1 : 0}|${a.in_paper ? 1 : 0}|${ptSig}`;
-  const subKey = `${a.address}|${INSPECT_SUBTAB}|${a.updated_ts || 0}|${a.verdict}|${a.entry_stage || ''}|${plan.sl_pct || ''}|${plan.tp1_mult || ''}|${ptSig}|${CALC_USD_OVERRIDE || ''}`;
+  const contentKey = computeAuditContentKey(a, d, hf, plan);
+  const topKey = `${a.address}|${CHART_MODE}|${CHART_TF}|${contentKey}|${pool}|${btnScoutUsd}|${MANUAL_INSPECT_MODE ? 1 : 0}|${a.in_paper ? 1 : 0}|${ptSig}`;
+  const subKey = `${a.address}|${INSPECT_SUBTAB}|${contentKey}|${plan.sl_pct || ''}|${plan.tp1_mult || ''}|${ptSig}|${CALC_USD_OVERRIDE || ''}`;
 
   const needTop = forceMount || (MOUNTED_TOP_KEY !== topKey);
   const needSub = forceMount || (MOUNTED_SUB_KEY !== subKey);

@@ -43,7 +43,7 @@ dnsbp-terminal/
 ├── narrative.py        # Off-chain website liveness, narrative tagging & CT Alpha confluence
 ├── alerts.py           # DNS-pinned SSRF-safe Telegram & Discord alert dispatcher
 ├── db.py               # Thread-safe SQLite (WAL) persistence, Paper Trading simulator & analytics
-├── test_radar.py       # Self-contained unit & integration test suite (13 suites)
+├── test_radar.py       # Self-contained unit & integration test suite (14 suites)
 ├── scripts/check.py    # Zero-dependency guardrail runner (AST, version, JS syntax, route parity & tests)
 ├── static/             # Single-page web dashboard & favicon assets
 ├── deploy/             # Hardened Ubuntu systemd, Caddy HTTPS, backup, deploy, rollback & restore scripts
@@ -106,7 +106,7 @@ python3 server.py --host 127.0.0.1 --port 8787
 
 ## Running Guardrails & Tests
 
-Run all automated checks (AST stdlib-only check, version parity, JS syntax, `/api/*` route parity, deploy hardening & all 13 test suites):
+Run all automated checks (AST stdlib-only check, version parity, JS syntax, `/api/*` route parity, deploy hardening & all 14 test suites):
 
 ```bash
 python3 scripts/check.py

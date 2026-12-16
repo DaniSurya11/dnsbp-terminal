@@ -845,7 +845,7 @@ def test_v42_exit_retention_and_analytics() -> None:
 
         # 5. Smart Time-Stop: 13h stagnant closes; 13h +8% green auto-extends to 24h, then closes at 25h if still < +12%
         a_ts = evaluate_deep_audit(
-            _sample_midcap_info(addr="TST111111111111111111111111111111111111111", sym="TST", price=0.0060, mc=6_500_000.0),
+            _sample_midcap_info(addr="TST111111111111111111111111111111111111111", sym="TST", price=0.0060, mc=6_500_000.0, liq=400_000.0),
             _sample_sec(), _sample_holders(), cfg, source_tag="watchlist:velocity_spike",
         )
         db.upsert_audit(a_ts)
@@ -1067,10 +1067,15 @@ def test_v42_full_audit_20_regressions() -> None:
     a_bad_sec = evaluate_deep_audit(_sample_midcap_info(), {"foo": "bar"}, _sample_holders(), cfg)
     assert a_bad_sec["verdict"] == "WATCHLIST" and a_bad_sec["hold_tag"] == "DATA KURANG"
 
+    # Non-vacuous empty sell_amount_percentage on a real non-CEX holder with active sell volume (not MEXC index 1!)
     h_emp = _sample_holders()
-    h_emp["list"][1]["sell_amount_percentage"] = ""
+    non_cex_h = next(r for r in h_emp["list"] if r.get("addr_type") == 1 and not r.get("exchange"))
+    non_cex_h["sell_amount_percentage"] = ""
+    non_cex_h["buy_volume_cur"] = 5000.0
+    non_cex_h["sell_volume_cur"] = 1000.0
     a_emp = evaluate_deep_audit(_sample_midcap_info(), _sample_sec(), h_emp, cfg)
     assert a_emp["verdict"] == "SCOUT_PASS"
+    assert a_emp["detail"]["holders_forensics"]["distributors_cnt"] == 0
 
     sec_tax = dict(_sample_sec(), buy_tax=0.02, sell_tax=0.0)
     a_tax = evaluate_deep_audit(_sample_midcap_info(), sec_tax, _sample_holders(), cfg)
@@ -1078,8 +1083,9 @@ def test_v42_full_audit_20_regressions() -> None:
 
     a_with_hold = evaluate_deep_audit(_sample_midcap_info(), _sample_sec(), _sample_holders(), cfg)
     a_no_hold = evaluate_deep_audit(_sample_midcap_info(), _sample_sec(), None, cfg)
-    assert a_no_hold["safety_score"] < a_with_hold["safety_score"], "Missing holders must NOT receive +8 clean-transfer-in bonus!"
-    assert not any("transfer-in bersih" in p.lower() for p in a_no_hold["detail"]["positives"])
+    assert a_with_hold["safety_score"] == 100 and a_no_hold["safety_score"] == 68, (
+        f"Missing holders must lose both -25 penalty and +8 transfer-in bonus (expected 68, got {a_no_hold['safety_score']})"
+    )
 
     good_bars = _parse_candles([
         {"time": now_i - 900, "open": 0.0, "high": 1.0, "low": 0.5, "close": 0.8, "volume": 100},
@@ -1195,11 +1201,26 @@ def test_v42_full_audit_20_regressions() -> None:
         assert u_ent_tp1["tp1_hit"] == 1
         # Audit peak_mult should reflect signal_price (0.0010 -> > 1.45x)
         assert db.get_audit(a_ent["address"])["peak_mult"] >= 1.45
-        # Soft BEP at 0.97 must beat post-TP1 0.96 floor: force sl_price=entry*0.97, tick at 0.965 closes CLOSED_BEP immediately!
-        with db._conn() as conn:
-            conn.execute("UPDATE paper_trades SET sl_price = ? WHERE id = ?", (pt_ent["entry_price"] * 0.97, pt_ent["id"]))
-        u_b1 = db.update_paper_trade_price(pt_ent["id"], pt_ent["entry_price"] * 0.965, 965_000.0, settings=cfg)
-        assert u_b1["status"] == "CLOSED_BEP"
+        # Non-vacuous Soft BEP (0.97) vs lower post-TP1 floor (0.96): raise sl_price to 0.97 BEFORE TP1 and verify TP1 preserves max(0.97, 0.96)!
+        ca_sbf = "SBF111111111111111111111111111111111111111"
+        a_sbf = evaluate_deep_audit(
+            _sample_midcap_info(addr=ca_sbf, sym="SBF", price=0.0010, mc=1_000_000.0),
+            _sample_sec(), _sample_holders(), cfg,
+        )
+        db.upsert_audit(a_sbf)
+        pt_sbf = db.open_paper_trade(a_sbf, dict(cfg, max_open_paper=10), live_price=0.0010, live_mc=1_000_000.0, live_liq=110_000.0)
+        assert pt_sbf is not None
+        # Trigger Soft BEP (+20% -> sl_price = entry * 0.97) BEFORE TP1 (+40%)
+        u_sb = db.update_paper_trade_price(pt_sbf["id"], pt_sbf["entry_price"] * 1.22, 1_220_000.0, settings=dict(cfg, soft_bep_trigger_pct=20.0))
+        assert u_sb is not None and abs(u_sb["sl_price"] - pt_sbf["entry_price"] * 0.97) < 1e-12
+        # Hit TP1 with post_tp1_bep_pct=-4.0 (0.96 floor) -> MUST keep 0.97 (NOT lower SL to 0.96!)
+        cfg_f96 = dict(cfg, post_tp1_bep_pct=-4.0)
+        u_sbf_tp1 = db.update_paper_trade_price(pt_sbf["id"], pt_sbf["tp1_price"] * 1.05, 1_500_000.0, settings=cfg_f96)
+        assert u_sbf_tp1 is not None and u_sbf_tp1["tp1_hit"] == 1
+        assert abs(u_sbf_tp1["sl_price"] - pt_sbf["entry_price"] * 0.97) < 1e-12, f"TP1 lowered Soft BEP SL: {u_sbf_tp1['sl_price']}"
+        u_b1 = db.update_paper_trade_price(pt_sbf["id"], pt_sbf["entry_price"] * 0.965, 965_000.0, settings=cfg_f96)
+        assert u_b1 is not None and u_b1["status"] == "CLOSED_BEP"
+        db.close_paper_trade_manual(pt_ent["id"], settings=cfg)
 
         # RadarEngine checks
         eng = RadarEngine(db, GmgnClient(max_calls_per_min=10, priority_extra=4))
@@ -2097,6 +2118,9 @@ def test_soak_24h_12_bug_regressions() -> None:
         db.upsert_audit(a_st)
         pt_st = db.open_paper_trade(a_st, cfg, live_price=0.001, live_mc=1_000_000.0, live_liq=90_000.0)
         assert pt_st is not None
+        # Backdate entry_ts BEFORE dexs_ts so lp_post_entry is True and _dexs_fresh (180s) is what actually blocks the stale 240s LP=0.0!
+        with db._lock, db._conn() as conn:
+            conn.execute("UPDATE paper_trades SET entry_ts = ? WHERE id = ?", (now_i - 600, pt_st["id"]))
         stale_u = {"price": 0.00102, "ts": now_i, "dexs_ts": now_i - 240, "liquidity": 0.0, "vol_1h": 100.0, "chg_5m": -40.0, "source": "Jupiter"}
         eng.price_feed.prices[ca_st] = dict(stale_u)
         orig_fb = eng.price_feed.fetch_batch
@@ -2352,6 +2376,23 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
     assert parse_mint_account_info({"result": {"value": {"data": {"parsed": {"type": "mint", "info": {"decimals": 6, "supply": "BAD_NUM"}}}}}})["ok"] is False
     la = parse_largest_accounts({"result": {"value": ["not_a_dict", {"uiAmountString": "NaN"}, {"uiAmountString": "250"}]}}, 1000.0)
     assert la["ok"] is True and abs(la["top1_pct"] - 25.0) < 0.01
+    import solana_rpc as _srpc
+    rpc_c = _srpc.SolanaRpcPreChecker()
+    cached_mint = "7jHGjfwer6d7eMjvPuHJdxpRxsQk7TDZ7BxVyHEFpump"
+    cached_url = "https://rpc-cache-test.example"
+    with rpc_c._lock:
+        rpc_c._cache[f"{cached_url}|{cached_mint}"] = (time.monotonic(), {"ok": True, "renounced_mint": True})
+    orig_rpc_pub = _srpc.is_public_host
+    try:
+        dns_called = {"n": 0}
+        def _boom_dns(_h: str) -> bool:
+            dns_called["n"] += 1
+            raise AssertionError("DNS should not be called on fresh RPC cache hit!")
+        _srpc.is_public_host = _boom_dns
+        hit_c = rpc_c.check_token(cached_url, cached_mint)
+        assert hit_c is not None and hit_c["ok"] is True and dns_called["n"] == 0
+    finally:
+        _srpc.is_public_host = orig_rpc_pub
 
     # 5. B-M10: verify_website caches ValueError & uses short TTL (300s) for transient errors
     orig_p = _narr._pinned_http_request
@@ -2621,7 +2662,6 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
 
 def test_v434_superpowers_zero_bug_regressions() -> None:
     """Suite 13 (Superpowers TDD): Failing-first regression suite for every HIGH/MEDIUM/LOW bug from the V4.3.3 Matt Pocock re-audit."""
-    from db import compute_effective_slippage
     import net_utils
     import solana_rpc
 
@@ -2632,16 +2672,22 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
     for bad_host in ("224.0.0.1", "239.255.255.250", "ff02::1", "64:ff9b::169.254.169.254", "64:ff9b:1::127.0.0.1", "fec0::1", "fec0:0:0:ffff::1"):
         assert net_utils.resolve_public_ips(bad_host) == [], f"SSRF bypass allowed {bad_host}"
     rpc_s = solana_rpc.SolanaRpcPreChecker()
-    assert rpc_s._valid_url("http://[64:ff9b::169.254.169.254]/", check_dns=True) == ""
-    assert rpc_s._valid_url("http://224.0.0.1/", check_dns=True) == ""
-    assert rpc_s._valid_url("http://[fec0::1]/", check_dns=True) == ""
+    # Public status() exercises check_dns=False literal path directly (cannot be masked by is_public_host!)
+    assert rpc_s.status("http://[64:ff9b::169.254.169.254]/")["configured"] is False
+    assert rpc_s.status("http://224.0.0.1/")["configured"] is False
+    assert rpc_s.status("http://[fec0::1]/")["configured"] is False
 
     # 1b. LOW-4: pinned_http_request MUST bracket IPv6 literals in Host header (RFC 9110 §7.2)!
     seen_hosts: list[str] = []
     class _FakeIPv6Resp:
         status = 200
+        def __init__(self) -> None: self._sent = False
         def getheader(self, _k: str, _d: str = "") -> str: return ""
-        def read(self, _n: int = -1) -> bytes: return b"ok"
+        def read(self, _n: int = -1) -> bytes:
+            if self._sent:
+                return b""
+            self._sent = True
+            return b"ok"
     class _FakeIPv6Conn:
         sock = None
         def __init__(self, *_a: Any, **_kw: Any) -> None: pass
@@ -2761,7 +2807,7 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         db.upsert_audit(a_m2s)
         db.expire_audit(ca_m2s, "Jendela Entry Siap berakhir")
         with db._lock, db._conn() as conn:
-            conn.execute("UPDATE audits SET updated_ts=? WHERE address=?", (int(fake_now[0]) - 14400, ca_m2s))
+            conn.execute("UPDATE audits SET updated_ts=?, quote_ts=? WHERE address=?", (int(fake_now[0]) - 14400, int(fake_now[0]) - 14400, ca_m2s))
         eng.price_feed.prices.pop(ca_m2s, None)
         eng.price_feed.fetch_dexs_quick = lambda a: None
         ok_m2s, res_m2s = eng.open_manual_paper_trade(ca_m2s)
@@ -2776,7 +2822,7 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         a_m2f["verdict"] = "SCOUT_PASS"; a_m2f["entry_stage"] = "ARMED"
         db.upsert_audit(a_m2f)
         with db._lock, db._conn() as conn:
-            conn.execute("UPDATE audits SET updated_ts=? WHERE address=?", (int(fake_now[0]) - 14400, ca_m2f))
+            conn.execute("UPDATE audits SET updated_ts=?, quote_ts=? WHERE address=?", (int(fake_now[0]) - 14400, int(fake_now[0]) - 14400, ca_m2f))
         eng.price_feed.prices.pop(ca_m2f, None)
         ft_m2f = eng.force_trigger_sniper(ca_m2f, open_paper=True)
         assert not ft_m2f["ok"], f"MEDIUM-2 force_trigger failed open on stale ARMED audit when DexS returned None: {ft_m2f}"
@@ -2822,7 +2868,7 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         # 6. MEDIUM-2: Losing CLOSED_TRAILING gap-down applies panic slippage AND triggers Anti-Revenge cooldown!
         ca_m2 = "M2T1111111111111111111111111111111111111111"
         cfg_m2 = dict(cfg_big, revenge_cooldown_hours=12.0, adaptive_tp_by_mc=True)
-        a_m2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_m2, sym="M2T", price=0.0070, mc=7_000_000.0, liq=150_000.0), _sample_sec(), _sample_holders(), cfg_m2)
+        a_m2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_m2, sym="M2T", price=0.0070, mc=7_000_000.0, liq=400_000.0), _sample_sec(), _sample_holders(), cfg_m2)
         db.upsert_audit(a_m2)
         pt_m2 = db.open_paper_trade(a_m2, cfg_m2, live_price=0.0070, live_mc=7_000_000.0, live_liq=150_000.0)
         assert pt_m2 is not None
@@ -2832,16 +2878,11 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         assert u_m2_1 is not None and u_m2_1["tp1_hit"] == 1 and u_m2_1["trailing_stop_price"] > 0
         # Flash-crash to 0.25x -> closes CLOSED_TRAILING at net loss WITH panic slippage AND triggers Anti-Revenge!
         realized_before = float(u_m2_1["realized_usd"])
-        rem_frac_m2 = float(u_m2_1["remaining_frac"])
-        init_usd_m2 = float(u_m2_1["initial_usd"])
         u_m2_2 = db.update_paper_trade_price(pt_m2["id"], ep_m2 * 0.25, 1_750_000.0, live_liq=150_000.0, settings=cfg_m2)
         assert u_m2_2 is not None and u_m2_2["status"] == "CLOSED_TRAILING"
-        base_slip_only = compute_effective_slippage(float(cfg_m2["slippage_pct"]), init_usd_m2 * rem_frac_m2, 150_000.0, dynamic=True, is_panic=False)
-        panic_slip = compute_effective_slippage(float(cfg_m2["slippage_pct"]), init_usd_m2 * rem_frac_m2, 150_000.0, dynamic=True, is_panic=True)
-        assert panic_slip > base_slip_only
+        # Known-good literal check: 0.25x exit on remaining 50% of $35 ($4.375) with panic slippage (~2.506% -> $4.2654, NOT non-panic $4.3091!)
         exit_proceeds = float(u_m2_2["realized_usd"]) - realized_before
-        non_panic_proceeds = init_usd_m2 * rem_frac_m2 * 0.25 * (1.0 - base_slip_only)
-        assert exit_proceeds < non_panic_proceeds - 1e-4, f"CLOSED_TRAILING gap-down skipped panic slippage: {exit_proceeds} vs {non_panic_proceeds}"
+        assert abs(exit_proceeds - 4.2654) < 0.001, f"CLOSED_TRAILING gap-down exit proceeds mismatch (expected ~$4.2654): {exit_proceeds}"
         assert db._trade_net_pnl(u_m2_2) < 0
         assert ca_m2 in db.get_revenge_cooldown_map([ca_m2], 12.0), "Losing CLOSED_TRAILING did not trigger Anti-Revenge!"
         assert db.open_paper_trade(a_m2, cfg_m2, live_price=ep_m2, live_mc=7_000_000.0, live_liq=150_000.0, is_auto=True) is None
@@ -2866,9 +2907,29 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         assert pt_en is not None
         assert db.restore_audit(ca_en) is None and eng.restore_token(ca_en)["ok"] is False
 
-        # 8. Domain #6: paper_summary exposes closed_max_drawdown_pct & closed_max_drawdown_usd
-        summ_d6 = db.paper_summary(cfg_big)
-        assert "closed_max_drawdown_pct" in summ_d6 and "closed_max_drawdown_usd" in summ_d6
+        # 8. Domain #6 (non-vacuous): closed_max_drawdown excludes open unrealized DD!
+        with tempfile.TemporaryDirectory() as tmp_d6:
+            db_d6 = RadarDB(os.path.join(tmp_d6, "d6.db"))
+            cfg_d6 = db_d6.update_settings({
+                "paper_starting_budget": 100.0, "scout_size_usd": 50.0,
+                "slippage_pct": 0.0, "dynamic_slippage": False, "gas_fee_usd": 0.0,
+                "equal_risk_sizing": False, "dynamic_support_sl": False, "sl_pct": 50.0,
+            })
+            a_d6a = evaluate_deep_audit(_sample_midcap_info(addr="D6A1111111111111111111111111111111111111111", sym="D6A", price=1.0, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_d6)
+            db_d6.upsert_audit(a_d6a)
+            pt_d6a = db_d6.open_paper_trade(a_d6a, cfg_d6, live_price=1.0, live_mc=1_000_000.0, live_liq=120_000.0)
+            assert pt_d6a is not None
+            # Close -$5 (-5.0% closed DD on $100 budget)
+            db_d6.close_paper_trade_manual(pt_d6a["id"], cfg_d6, live_price=0.90, live_mc=900_000.0, live_liq=120_000.0)
+            a_d6b = evaluate_deep_audit(_sample_midcap_info(addr="D6B1111111111111111111111111111111111111111", sym="D6B", price=1.0, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_d6)
+            db_d6.upsert_audit(a_d6b)
+            pt_d6b = db_d6.open_paper_trade(a_d6b, cfg_d6, live_price=1.0, live_mc=1_000_000.0, live_liq=120_000.0)
+            assert pt_d6b is not None
+            # Open unrealized -$20 (total equity $75 -> -25.0% total DD, while closed DD remains -5.0%!)
+            db_d6.update_paper_trade_price(pt_d6b["id"], 0.60, 600_000.0, live_liq=120_000.0, settings=cfg_d6)
+            summ_d6 = db_d6.paper_summary(cfg_d6)
+            assert summ_d6["closed_max_drawdown_pct"] == 5.0 and summ_d6["closed_max_drawdown_usd"] == 5.0, f"Wrong closed DD: {summ_d6}"
+            assert summ_d6["max_drawdown_pct"] == 25.0, f"Wrong total DD: {summ_d6}"
 
         # 9. Domain #7a/b/c & #9: mc_max block ($500M manual cache over EXPIRED DB row), atomic ENTERED audit insert, get_any_audit newer manual cache, PREVIEW GRATIS
         ca_big = "BIG1111111111111111111111111111111111111111"
@@ -2932,7 +2993,7 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         rep_mb = db.get_audit(ca_mb)
         assert rep_mb is not None and rep_mb["verdict"] == "EXPIRED" and rep_mb["archived"] == 0, f"Orphan ENTERED not repaired: {rep_mb}"
 
-        # 13. LOW-1 & L-1 HTTP tests: /api/paper/close rejects 1e309 / 10**22 / true with 400; /api/test-webhook returns ok=False when all fail
+        # 13. LOW-1 & L-1 HTTP tests: /api/paper/close rejects 1e309 / 10**22 / true / 1.9 with 400; test {"id": true} while trade #1 is OPEN!
         httpd = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, engine=eng, db=db, auth_user="admin", auth_pass="secret434")
         port = httpd.server_address[1]
         t_h = threading.Thread(target=httpd.serve_forever, daemon=True)
@@ -2950,7 +3011,37 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
                     urllib.request.urlopen(req_ov, timeout=5)
                     raise AssertionError(f"Expected 400 for {raw_body!r}")
                 except urllib.error.HTTPError as e:
-                    assert e.code == 400, f"Expected 400 for {raw_body!r}, got {e.code}"
+                    err_txt = e.read().decode()
+                    assert e.code == 400 and ("tidak valid" in err_txt or "rentang" in err_txt), (
+                        f"Expected 400 validation error for {raw_body!r}, got {e.code}: {err_txt}"
+                    )
+            # Non-vacuous bool guard check: open trade id=1 on isolated DB and verify {"id": true} returns 400 and leaves #1 OPEN!
+            with tempfile.TemporaryDirectory() as tmp_b1:
+                db_b1 = RadarDB(os.path.join(tmp_b1, "b1.db"))
+                eng_b1 = RadarEngine(db=db_b1, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+                a_b1 = evaluate_deep_audit(_sample_midcap_info(addr="B111111111111111111111111111111111111111111", sym="B1", price=0.001, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg)
+                db_b1.upsert_audit(a_b1)
+                pt_b1 = db_b1.open_paper_trade(a_b1, cfg, live_price=0.001, live_mc=1_000_000.0, live_liq=120_000.0)
+                assert pt_b1 is not None and pt_b1["id"] == 1
+                hd_b1 = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, engine=eng_b1, db=db_b1, auth_user="admin", auth_pass="secret434")
+                tb1 = threading.Thread(target=hd_b1.serve_forever, daemon=True)
+                tb1.start()
+                try:
+                    req_b1 = urllib.request.Request(
+                        f"http://127.0.0.1:{hd_b1.server_address[1]}/api/paper/close",
+                        data=b'{"id": true}',
+                        headers={"Authorization": auth_h, "Content-Type": "application/json", "X-DNSBP-Req": "1"},
+                        method="POST",
+                    )
+                    try:
+                        urllib.request.urlopen(req_b1, timeout=5)
+                        raise AssertionError('Expected 400 for {"id": true} with open trade #1')
+                    except urllib.error.HTTPError as e:
+                        assert e.code == 400 and "tidak valid" in e.read().decode()
+                    assert len(db_b1.get_open_paper_trades()) == 1, '{"id": true} liquidated open trade #1!'
+                finally:
+                    hd_b1.shutdown()
+                    hd_b1.server_close()
             # /api/restore on ENTERED returns 400
             req_re = urllib.request.Request(
                 f"http://127.0.0.1:{port}/api/restore",
@@ -2986,6 +3077,135 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
     print("[TEST 13] V4.3.4 Superpowers Zero-Bug TDD Regressions PASSED")
 
 
+def test_v434_wave_a_ssot_invariants() -> None:
+    """Suite 14 (Superpowers TDD): Wave A SSOT root-cause regressions (H1 quote_ts, H2 TOCTOU forensic gate, H3 _sniper_tick, H4 LP-Drain Strike-1 TP block, M8 min_liq)."""
+    now_wall = int(time.time())
+
+    # H1: Lifecycle writes (expire_audit / restore_audit / set_archived) bump updated_ts WITHOUT bumping quote_ts!
+    with tempfile.TemporaryDirectory() as tmp:
+        clk = [float(now_wall - 100_000)]
+        db = RadarDB(os.path.join(tmp, "h1.db"), clock_fn=lambda: int(clk[0]))
+        cfg = db.update_settings({"paper_starting_budget": 1000.0})
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        eng.price_feed.fetch_dexs_quick = lambda _a: None  # DexScreener down / 429
+        ca = "H1Q1111111111111111111111111111111111111111"
+        a = evaluate_deep_audit(_sample_midcap_info(addr=ca, sym="H1Q", price=1.0, mc=1_000_000.0, liq=200_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a)
+        orig_qts = int(db.get_audit(ca)["quote_ts"])
+        # Advance 24h -> expire -> restore (sets updated_ts = now, MUST leave quote_ts untouched!)
+        clk[0] += 86400
+        db.expire_audit(ca, "Watchlist kedaluwarsa")
+        assert int(db.get_audit(ca)["quote_ts"]) == orig_qts, "expire_audit mutated quote_ts!"
+        res_rest = eng.restore_token(ca)
+        assert res_rest["ok"] is True
+        row_rest = db.get_audit(ca)
+        assert row_rest is not None and int(row_rest["quote_ts"]) == orig_qts, "restore_audit mutated quote_ts!"
+        ok_open, pay_open = eng.open_manual_paper_trade(ca)
+        assert not ok_open and "basi" in pay_open.get("error", "").lower(), f"H1 forged audit_fresh=True via restore_audit: {pay_open}"
+
+    # H2: TOCTOU race across fetch_dexs_quick MUST NOT open a concurrently Dicoret (kill-switched) token or overwrite it!
+    with tempfile.TemporaryDirectory() as tmp:
+        clk = [float(now_wall)]
+        db = RadarDB(os.path.join(tmp, "h2.db"), clock_fn=lambda: int(clk[0]))
+        cfg = db.update_settings({"paper_starting_budget": 1000.0})
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        ca = "H2T1111111111111111111111111111111111111111"
+        a = evaluate_deep_audit(_sample_midcap_info(addr=ca, sym="H2T", price=1.0, mc=1_000_000.0, liq=150_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a)
+        def _dexs_with_concurrent_kill(_addr: str) -> dict[str, Any]:
+            # Simulate concurrent re_audit killing the token IN THE SAME SECOND while HTTP fetch_dexs_quick runs!
+            db.expire_audit(ca, "Dicoret saat Re-Audit: Mint authority BELUM renounced")
+            return {"price": 1.0, "mc": 1_000_000.0, "liquidity": 150_000.0}
+        eng.price_feed.fetch_dexs_quick = _dexs_with_concurrent_kill
+        ok_h2, pay_h2 = eng.open_manual_paper_trade(ca)
+        assert not ok_h2, f"H2 TOCTOU opened concurrently Dicoret token: {pay_h2}"
+        row_h2 = db.get_audit(ca)
+        assert row_h2 is not None and row_h2["verdict"] == "EXPIRED" and "dicoret" in row_h2["expired_reason"].lower(), (
+            f"H2 TOCTOU overwrote Dicoret audit row: {row_h2}"
+        )
+        assert db.get_open_paper_trades() == []
+
+    # H3: _sniper_tick fails closed on missing live_liq (when audit stale) AND ignores hours-old Jupiter price!
+    with tempfile.TemporaryDirectory() as tmp:
+        clk = [float(now_wall)]
+        db = RadarDB(os.path.join(tmp, "h3.db"), clock_fn=lambda: int(clk[0]))
+        cfg = db.update_settings({"paper_starting_budget": 1000.0, "auto_paper_trade": True})
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        eng.price_feed.fetch_dexs_quick = lambda _a: None
+        eng.price_feed.fetch_ohlcv_5m = lambda *_a, **_kw: [{"ts": float(now_wall - 300), "open": 0.98, "high": 1.05, "low": 0.97, "close": 1.02, "volume": 5000.0}]
+        eng.price_feed.fetch_ohlcv_15m = lambda *_a, **_kw: []
+        # (a) Stale 5h ARMED audit, fresh DexS without liquidity key, fetch_dexs_quick -> None => MUST NOT open Paper Trade!
+        ca_a = "H3A1111111111111111111111111111111111111111"
+        a_a = evaluate_deep_audit(_sample_midcap_info(addr=ca_a, sym="H3A", price=1.0, mc=1_000_000.0, liq=200_000.0), _sample_sec(), _sample_holders(), cfg)
+        a_a["verdict"] = "SCOUT_PASS"; a_a["entry_stage"] = "ARMED"
+        db.upsert_audit(a_a)
+        with db._lock, db._conn() as conn:
+            conn.execute("UPDATE audits SET quote_ts = ?, updated_ts = ? WHERE address = ?", (now_wall - 18000, now_wall - 18000, ca_a))
+        eng.price_feed.prices[ca_a] = {"price": 1.02, "mc": 1_020_000.0, "ts": now_wall, "dexs_ts": now_wall, "chg_5m": 2.0, "buys_5m": 10, "sells_5m": 2, "vol_5m": 5000.0}
+        eng._sniper_tick([db.get_audit(ca_a)], {ca_a: 1_000_000.0}, cfg)
+        assert db.get_open_paper_trades() == [], "H3a _sniper_tick substituted 5h-old DB LP when live_liq was missing!"
+        # (b) Fresh ARMED audit at 1.0, stale 5h-old Jupiter price 0.50 => MUST NOT DISARM!
+        ca_b = "H3B1111111111111111111111111111111111111111"
+        a_b = evaluate_deep_audit(_sample_midcap_info(addr=ca_b, sym="H3B", price=1.0, mc=1_000_000.0, liq=200_000.0), _sample_sec(), _sample_holders(), cfg)
+        a_b["verdict"] = "SCOUT_PASS"; a_b["entry_stage"] = "ARMED"
+        db.upsert_audit(a_b)
+        eng.price_feed.prices[ca_b] = {"price": 0.50, "source": "Jupiter", "ts": now_wall - 18000}
+        eng._sniper_tick([db.get_audit(ca_b)], {ca_b: 1_000_000.0}, cfg)
+        row_b = db.get_audit(ca_b)
+        assert row_b is not None and row_b["verdict"] == "SCOUT_PASS" and row_b["entry_stage"] == "ARMED", f"H3b disarmed on stale 5h Jupiter price: {row_b}"
+
+    # H4: LP-Drain Strike 1 on partial/dust rug ($100K -> $100) MUST NOT book TP1-TP3 profits!
+    with tempfile.TemporaryDirectory() as tmp:
+        clk = [float(now_wall)]
+        db = RadarDB(os.path.join(tmp, "h4.db"), clock_fn=lambda: int(clk[0]))
+        cfg = db.update_settings({"paper_starting_budget": 1000.0, "scout_size_usd": 100.0, "equal_risk_sizing": False})
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        ca = "H4L1111111111111111111111111111111111111111"
+        a = evaluate_deep_audit(_sample_midcap_info(addr=ca, sym="H4L", price=1.0, mc=1_000_000.0, liq=100_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a)
+        pt = db.open_paper_trade(a, cfg, live_price=1.0, live_mc=1_000_000.0, live_liq=100_000.0)
+        assert pt is not None
+        tick1 = {"price": 3.5, "mc": 3_500_000.0, "liquidity": 100.0, "ts": now_wall + 5, "dexs_ts": now_wall + 5}
+        eng.price_feed.fetch_batch = lambda *_a, **_kw: {ca: dict(tick1)}
+        eng.price_feed.prices[ca] = dict(tick1)
+        eng._price_tick()
+        pt_after1 = next(t for t in db.list_all_paper_trades(limit=10) if t["id"] == pt["id"])
+        assert pt_after1["status"] == "OPEN" and pt_after1["tp1_hit"] == 0 and pt_after1["realized_usd"] == 0.0, (
+            f"H4 booked TP profits during LP-Drain Strike 1 ($100K -> $100): {pt_after1}"
+        )
+        # Follow-up Jupiter-only tick (no liquidity key) while Strike 1 is still pending MUST also block TP booking!
+        tick_jup = {"price": 4.0, "mc": 4_000_000.0, "ts": now_wall + 8, "source": "Jupiter"}
+        eng.price_feed.fetch_batch = lambda *_a, **_kw: {ca: dict(tick_jup)}
+        eng.price_feed.prices[ca] = dict(tick_jup)
+        eng._price_tick()
+        pt_after_j = next(t for t in db.list_all_paper_trades(limit=10) if t["id"] == pt["id"])
+        assert pt_after_j["status"] == "OPEN" and pt_after_j["tp1_hit"] == 0 and pt_after_j["realized_usd"] == 0.0, (
+            f"H4 booked TP profits on Jupiter tick while Strike 1 pending: {pt_after_j}"
+        )
+        # Strike 2 (distinct fresh DexS fetch still $100 LP) -> closes CLOSED_LP_DRAIN!
+        tick2 = {"price": 3.5, "mc": 3_500_000.0, "liquidity": 100.0, "ts": now_wall + 15, "dexs_ts": now_wall + 15}
+        eng.price_feed.fetch_batch = lambda *_a, **_kw: {ca: dict(tick2)}
+        eng.price_feed.prices[ca] = dict(tick2)
+        eng._price_tick()
+        pt_after2 = next(t for t in db.list_all_paper_trades(limit=10) if t["id"] == pt["id"])
+        assert pt_after2["status"] == "CLOSED_LP_DRAIN", f"H4 did not exit CLOSED_LP_DRAIN on Strike 2: {pt_after2}"
+
+    # M8 (closed via shared _resolve_live_entry_quote): force_trigger_sniper rejects thin LP (< min_liq * 0.85) before promoting!
+    with tempfile.TemporaryDirectory() as tmp:
+        db = RadarDB(os.path.join(tmp, "m8.db"))
+        cfg = db.update_settings({"min_liquidity": 30000.0})
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        ca = "M8L1111111111111111111111111111111111111111"
+        a = evaluate_deep_audit(_sample_midcap_info(addr=ca, sym="M8L", price=1.0, mc=1_000_000.0, liq=100_000.0), _sample_sec(), _sample_holders(), cfg)
+        a["verdict"] = "SCOUT_PASS"; a["entry_stage"] = "ARMED"
+        db.upsert_audit(a)
+        eng.price_feed.prices[ca] = {"price": 1.0, "mc": 1_000_000.0, "liquidity": 10_000.0, "ts": now_wall, "dexs_ts": now_wall}
+        ft_m8 = eng.force_trigger_sniper(ca, open_paper=True)
+        assert not ft_m8["ok"] and db.get_audit(ca)["entry_stage"] == "ARMED", f"M8 promoted thin-LP token: {ft_m8}"
+
+    print("[TEST 14] V4.3.4 Wave A SSOT Invariants (H1-H4, M8) PASSED")
+
+
 if __name__ == "__main__":
     test_circuit_breaker_and_limiter()
     test_auditor_v4_midcap_guards()
@@ -3000,4 +3220,5 @@ if __name__ == "__main__":
     test_soak_24h_12_bug_regressions()
     test_v433_full_matt_pocock_bug_fixes()
     test_v434_superpowers_zero_bug_regressions()
-    print(f"\nALL 13 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")
+    test_v434_wave_a_ssot_invariants()
+    print(f"\nALL 14 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")

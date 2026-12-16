@@ -177,8 +177,9 @@ systemctl enable caddy
 systemctl reload caddy || systemctl restart caddy
 
 HEALTH_OK=0
+HBODY=""
 for _ in $(seq 1 15); do
-    if systemctl is-active --quiet dnsbp-terminal && curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
+    if systemctl is-active --quiet dnsbp-terminal && HBODY="$(curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:8787/healthz 2>/dev/null)"; then
         HEALTH_OK=1
         break
     fi
@@ -189,6 +190,5 @@ if [[ "${HEALTH_OK}" -ne 1 ]]; then
     journalctl -u dnsbp-terminal -n 30 --no-pager >&2 || true
     exit 1
 fi
-curl -fsS http://127.0.0.1:8787/healthz
-echo ""
+echo "${HBODY}"
 echo "DEPLOY SUKSES! URL Dashboard: https://${DOMAIN} (Health check: https://${DOMAIN}/healthz)"

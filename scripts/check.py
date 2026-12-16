@@ -125,11 +125,29 @@ def check_deploy_hygiene() -> None:
         fail("deploy/deploy.sh must separate code_latest_verified.tar.gz from code_latest_prev.tar.gz")
     if "readlink -f" in dep or "readlink -e" not in dep:
         fail("deploy/deploy.sh must use readlink -e (not readlink -f) so non-existent symlinks resolve empty")
+    if "--max-time" not in dep:
+        fail("deploy/deploy.sh /healthz curl must specify --max-time")
+    rb_fn = re.search(r"rollback_code\(\)\s*\{([\s\S]*?)\n\}", dep)
+    if not rb_fn or "if run_as_app git" not in rb_fn.group(1) or "if run_as_app tar" not in rb_fn.group(1):
+        fail("deploy/deploy.sh rollback_code() must explicitly check git/tar exit status (set -e is disabled inside if)")
     if 'SRC_DIR="$(cd "${SRC_DIR}" && pwd)"' not in dep:
         fail("deploy/deploy.sh must canonicalize relative --from SRC_DIR before cd APP_DIR")
+    rb = open(os.path.join(ROOT, "deploy", "rollback.sh"), encoding="utf-8").read()
+    if "readlink -f" in rb or "readlink -e" not in rb:
+        fail("deploy/rollback.sh must use readlink -e (not readlink -f)")
+    if "--max-time" not in rb:
+        fail("deploy/rollback.sh /healthz curl must specify --max-time")
+    if "--max-time 5" not in inst and "--max-time 10" not in inst.split("8787/healthz")[0].splitlines()[-1]:
+        fail("deploy/install_vps.sh /healthz curl must specify --max-time")
     rst = open(os.path.join(ROOT, "deploy", "restore_db.sh"), encoding="utf-8").read()
     if 'cp -a "${DB_PATH}" "${SAFETY_DB}"' not in rst:
         fail("deploy/restore_db.sh must fall back to raw cp -a if sqlite3 .backup fails on a corrupt DB")
+    if '[[ ! -s "${TMP_DB}" ]]' not in rst and 'test -s "${TMP_DB}"' not in rst:
+        fail("deploy/restore_db.sh must reject empty 0-byte backups (PRAGMA quick_check returns ok on 0 bytes)")
+    if "sqlite_master" not in rst:
+        fail("deploy/restore_db.sh must verify required schema tables before stopping service")
+    if "id -gn" not in rst or "--max-time" not in rst or "mv -f" not in rst:
+        fail("deploy/restore_db.sh must use id -gn, atomic mv -f stage swap, and curl --max-time")
     git_bin = shutil.which("git")
     if git_bin and os.path.isdir(os.path.join(ROOT, ".git")):
         exec_files = [
@@ -176,6 +194,8 @@ def check_frontend_js_and_routes() -> None:
     missing = sorted(ui_routes - srv_routes)
     if missing:
         fail(f"Frontend calls /api/* routes missing in server.py: {missing}")
+    if "function computeAuditContentKey(" not in js:
+        fail("static/index.html must key Inspector topKey/subKey off computeAuditContentKey (not updated_ts alone)")
     print(f"[CHECK 5/7] Frontend JS syntax & /api/* route parity OK ({len(ui_routes)} UI routes verified)")
 
 

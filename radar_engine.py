@@ -9,6 +9,7 @@
 from concurrent.futures import ThreadPoolExecutor
 import heapq
 import logging
+import math
 import os
 import threading
 import time
@@ -31,7 +32,7 @@ from auditor import (
     pct_val,
     quick_screen_candidate,
 )
-from db import RadarDB
+from db import RadarDB, paper_entry_block_reason
 from gmgn_client import GmgnClient
 from live_prices import LivePriceFeed
 from narrative import evaluate_narrative, parse_ct_watchlist
@@ -405,7 +406,8 @@ class RadarEngine:
             "hold_tag": "PREVIEW GRATIS",
             "peak_price": price,
             "peak_mult": 1.0,
-            "updated_ts": int(time.time()),
+            "updated_ts": self.db.now_ts(),
+            "quote_ts": self.db.now_ts(),
             "reasons": [warn_msg],
             "detail": {
                 "gmgn_url": f"https://gmgn.ai/sol/token/{addr}",
@@ -533,7 +535,9 @@ class RadarEngine:
         in_range = ffloat(settings["mc_min"]) <= mc <= ffloat(settings["mc_max"])
 
         # Zero-Junk DB: NEVER store REJECTED tokens into SQLite! Keep transient inspection in _manual_cache.
-        audit["updated_ts"] = int(time.time())
+        now_db = self.db.now_ts()
+        audit["updated_ts"] = now_db
+        audit["quote_ts"] = now_db
         if audit["verdict"] == "REJECTED":
             why_r = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch saat audit ulang"
             audit.setdefault("detail", {})["reaudit_warning"] = why_r
@@ -592,52 +596,85 @@ class RadarEngine:
         open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
         return {"ok": True, "in_range": in_range, "audit": self._enrich_audit_live(audit, settings, open_addrs)}
 
+    @staticmethod
+    def _compute_supply(audit: dict[str, Any]) -> float:
+        sup = ffloat(audit.get("supply"))
+        if sup > 0:
+            return sup
+        p = ffloat(audit.get("price"))
+        return (ffloat(audit.get("mc")) / p) if p > 0 else 0.0
+
+    def _resolve_live_entry_quote(
+        self,
+        addr: str,
+        audit: dict[str, Any],
+        *,
+        max_price_age: int = 120,
+        max_dexs_age: int = 180,
+        max_audit_age: int = 180,
+    ) -> tuple[bool, float, float, Optional[float], str]:
+        """Single Source of Truth resolving fresh live price/MC/LP; falls back to audit only while audit.quote_ts is fresh."""
+        now_wall = int(time.time())
+        live = self.price_feed.get(addr) or {}
+        live_ts = fint(live.get("ts"))
+        live_fresh = live_ts > 0 and (now_wall - live_ts) <= max_price_age
+        live_p = ffloat(live.get("price")) if live_fresh else 0.0
+        sup = self._compute_supply(audit)
+        live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else (ffloat(live.get("mc")) if live_fresh else 0.0)
+        live_liq: Optional[float] = None
+        if _dexs_fresh(live, max_dexs_age) and "liquidity" in live:
+            raw_l = float(live["liquidity"])
+            if math.isfinite(raw_l):
+                live_liq = raw_l
+        if live_liq is None or live_p <= 0.0:
+            ds_q = self.price_feed.fetch_dexs_quick(addr)
+            if ds_q:
+                if "liquidity" in ds_q:
+                    raw_dl = float(ds_q["liquidity"])
+                    if math.isfinite(raw_dl):
+                        live_liq = raw_dl
+                if ffloat(ds_q.get("price")) > 0:
+                    live_p = ffloat(ds_q["price"])
+                if ffloat(ds_q.get("mc")) > 0:
+                    live_mc = ffloat(ds_q["mc"])
+                elif live_p > 0 and sup > 0:
+                    live_mc = live_p * sup
+        # Use quote_ts (NOT updated_ts!) so expire/restore/archive transitions never forge fresh quotes.
+        q_ts = fint(audit.get("quote_ts"))
+        audit_fresh = q_ts > 0 and (self.db.now_ts() - q_ts) <= max_audit_age
+        if live_p <= 0.0:
+            if audit_fresh:
+                live_p = ffloat(audit.get("price"))
+            else:
+                return False, 0.0, 0.0, live_liq, "Harga live token tidak tersedia & quote audit sudah basi (>3 menit) — klik Re-Audit dulu."
+        if live_liq is None and not audit_fresh:
+            return False, live_p, live_mc, None, "Liquidity live token tidak tersedia & quote audit sudah basi (>3 menit) — klik Re-Audit dulu."
+        if live_mc <= 0.0:
+            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else (ffloat(audit.get("mc")) if audit_fresh else 0.0)
+        if live_p <= 0.0:
+            return False, 0.0, 0.0, live_liq, "Harga live token belum tersedia — dibatalkan."
+        return True, live_p, live_mc, live_liq, ""
+
     def force_trigger_sniper(self, address: str, open_paper: bool = True) -> dict[str, Any]:
         addr = address.strip()
         a = self.db.get_audit(addr)
         if not a or a.get("verdict") != "SCOUT_PASS" or a.get("entry_stage") != "ARMED" or bool(a.get("archived")):
             return {"ok": False, "error": "Token tidak berada dalam antrean Siap Bidik (ARMED)."}
         settings = self.db.get_settings()
-        now_i = int(time.time())
-        live = self.price_feed.get(addr) or {}
-        live_ts = int(live.get("ts") or 0)
-        live_price_fresh = live_ts > 0 and (now_i - live_ts) <= 120
-        live_p = ffloat(live.get("price")) if live_price_fresh else 0.0
-        supply = ffloat(a.get("supply")) or (ffloat(a.get("mc")) / ffloat(a.get("price")) if ffloat(a.get("price")) > 0 else 0.0)
-        live_mc = (live_p * supply) if (live_p > 0 and supply > 0) else (ffloat(live.get("mc")) if live_price_fresh else 0.0)
-        live_liq: Optional[float] = float(live["liquidity"]) if (_dexs_fresh(live, 180) and "liquidity" in live) else None
-        if live_liq is None or live_p <= 0.0:
-            ds_q = self.price_feed.fetch_dexs_quick(addr)
-            if ds_q:
-                if "liquidity" in ds_q:
-                    live_liq = float(ds_q["liquidity"])
-                if ffloat(ds_q.get("price")) > 0:
-                    live_p = ffloat(ds_q["price"])
-                if ffloat(ds_q.get("mc")) > 0:
-                    live_mc = ffloat(ds_q["mc"])
-                elif live_p > 0 and supply > 0:
-                    live_mc = live_p * supply
-        audit_ts = int(a.get("updated_ts") or 0)
-        audit_fresh = audit_ts > 0 and (self.db.now_ts() - audit_ts) <= 180
-        if live_p <= 0.0:
-            if audit_fresh:
-                live_p = ffloat(a.get("price"))
-            else:
-                return {"ok": False, "error": "Harga live token belum tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu."}
-        if live_liq is None and not audit_fresh:
-            return {"ok": False, "error": "Liquidity live tidak tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu."}
-        if live_mc <= 0.0:
-            live_mc = (live_p * supply) if (live_p > 0 and supply > 0) else (ffloat(a.get("mc")) if audit_fresh else 0.0)
-        if live_p <= 0.0:
-            return {"ok": False, "error": "Harga live token belum tersedia — promosi dibatalkan."}
+        ok_q, live_p, live_mc, live_liq, q_err = self._resolve_live_entry_quote(addr, a)
+        if not ok_q:
+            return {"ok": False, "error": q_err}
         mc_min = ffloat(settings.get("mc_min", 250000))
         mc_max = ffloat(settings.get("mc_max", 15000000))
+        min_liq = ffloat(settings.get("min_liquidity", 30000))
         if mc_min > 0 and (live_mc <= 0.0 or live_mc < mc_min * 0.90):
             return {"ok": False, "error": f"MC token tidak valid untuk Mid-Cap (${live_mc:,.0f}) — promosi dibatalkan."}
         if mc_max > 0 and live_mc > mc_max * 1.15:
             return {"ok": False, "error": f"MC token melewati batas atas Mid-Cap (${live_mc:,.0f}) — promosi dibatalkan."}
         if live_liq is not None and live_liq <= 0.0:
             return {"ok": False, "error": "LP token terdeteksi $0 (indikasi rug pull) — promosi dibatalkan."}
+        if min_liq > 0 and live_liq is not None and live_liq < min_liq * 0.85:
+            return {"ok": False, "error": f"LP live terlalu tipis (${live_liq:,.0f} < ${min_liq * 0.85:,.0f}) — promosi dibatalkan."}
         k15_use = None
         with self._queue_lock:
             c15 = self._kline_cache.get(f"{addr}:15m")
@@ -802,68 +839,14 @@ class RadarEngine:
         audit = self.get_any_audit(addr)
         if not audit:
             return False, {"ok": False, "error": "Audit token belum tersedia. Bedah CA dulu."}
-        det_p = audit.get("detail") or {}
-        exp_r = str(audit.get("expired_reason") or "").strip().lower()
-        ht_u = str(audit.get("hold_tag") or det_p.get("hold_tag") or "").upper()
-        is_killed_exp = audit.get("verdict") == "EXPIRED" and (
-            exp_r.startswith("dicoret")
-            or exp_r.startswith("batal bidik: lp")
-            or ("emergency exit: lp bocor" in exp_r)
-        )
-        if (
-            audit.get("verdict") == "REJECTED"
-            or is_killed_exp
-            or bool(det_p.get("red_flags"))
-            or bool(det_p.get("reaudit_warning"))
-            or audit.get("source_tag") == "free_fallback"
-            or bool(det_p.get("deferred_security"))
-            or bool(det_p.get("fail_closed"))
-            or ht_u in ("DATA KURANG", "WAJIB RE-AUDIT", "PREVIEW GRATIS")
-        ):
-            return False, {
-                "ok": False,
-                "error": "Tidak bisa buka Paper Trade pada token Dicoret, LP-Drain, Audit Lite, Data Kurang, atau Preview Gratis (klik Re-Audit dulu).",
-            }
+        blk_err = paper_entry_block_reason(audit)
+        if blk_err:
+            return False, {"ok": False, "error": blk_err}
 
         settings = self.db.get_settings()
-        now_i = int(time.time())
-        live = self.price_feed.get(addr) or {}
-        live_ts = int(live.get("ts") or 0)
-        live_fresh = live_ts > 0 and (now_i - live_ts) <= 120
-        live_p = ffloat(live.get("price")) if live_fresh else 0.0
-        sup = ffloat(audit.get("supply")) or (
-            ffloat(audit["mc"]) / ffloat(audit["price"]) if ffloat(audit.get("price")) > 0 else 0.0
-        )
-        live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else (ffloat(live.get("mc")) if live_fresh else 0.0)
-        live_liq: Optional[float] = float(live["liquidity"]) if (_dexs_fresh(live, 180) and "liquidity" in live) else None
-        if live_liq is None or live_p <= 0.0:
-            ds_q = self.price_feed.fetch_dexs_quick(addr)
-            if ds_q:
-                if "liquidity" in ds_q:
-                    live_liq = float(ds_q["liquidity"])
-                if ffloat(ds_q.get("price")) > 0:
-                    live_p = ffloat(ds_q["price"])
-                if ffloat(ds_q.get("mc")) > 0:
-                    live_mc = ffloat(ds_q["mc"])
-                elif live_p > 0 and sup > 0:
-                    live_mc = live_p * sup
-        audit_ts = int(audit.get("updated_ts") or 0)
-        audit_fresh = audit_ts > 0 and (self.db.now_ts() - audit_ts) <= 180
-        if live_p <= 0.0:
-            if audit_fresh:
-                live_p = ffloat(audit.get("price"))
-            else:
-                return False, {
-                    "ok": False,
-                    "error": "Harga live token tidak tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu.",
-                }
-        if live_liq is None and not audit_fresh:
-            return False, {
-                "ok": False,
-                "error": "Liquidity live token tidak tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu.",
-            }
-        if live_mc <= 0.0:
-            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else (ffloat(audit.get("mc")) if audit_fresh else 0.0)
+        ok_q, live_p, live_mc, live_liq, q_err = self._resolve_live_entry_quote(addr, audit)
+        if not ok_q:
+            return False, {"ok": False, "error": q_err}
         pt = self.db.open_paper_trade(
             audit, settings, live_price=live_p, live_mc=live_mc, live_liq=live_liq, is_auto=False
         )
@@ -1003,6 +986,8 @@ class RadarEngine:
             price = float(u["price"])
             sup = addr_supply.get(t["address"], 0.0)
             mc = (price * sup) if sup > 0 else (ffloat(u.get("mc")) or t["current_mc"])
+            if not math.isfinite(price) or price <= 0 or not math.isfinite(float(mc)):
+                continue
             ds_ok_lp = _dexs_fresh(u, 180)
             ds_ok_vol = _dexs_fresh(u, 240)
             dexs_ts = fint(u.get("dexs_ts"))
@@ -1010,8 +995,11 @@ class RadarEngine:
             # Ignore stale (>180s) or pre-entry DexScreener LP cache so Jupiter-only ticks NEVER fire false LP-Drain!
             lp_post_entry = (dexs_ts == 0) or (dexs_ts >= entry_ts_t)
             raw_liq: Optional[float] = float(u["liquidity"]) if (ds_ok_lp and lp_post_entry and "liquidity" in u) else None
-            # Require 2 distinct fresh DexScreener low-LP fetches (ignore Jupiter-only stale liquidity echoes; $0 rug exits immediately!)
+            # Require 2 distinct fresh DexScreener low-LP fetches ($0 rug exits immediately).
+            # While Strike 1 is pending, suppress TP booking & price-spike ratchets and pass drained slip_liq (H4).
             eff_liq = raw_liq
+            lp_drain_pending = False
+            slip_liq_arg: Optional[float] = None
             tid = int(t["id"])
             entry_liq = float(t.get("entry_liq") or 0.0)
             if raw_liq is not None and entry_liq > 0:
@@ -1027,11 +1015,20 @@ class RadarEngine:
                             strikes = prev_s
                     if strikes < 2:
                         eff_liq = None  # Confirm on next fresh DexScreener fetch before emergency exit
+                        lp_drain_pending = True
+                        slip_liq_arg = raw_liq
                 else:
                     self.clear_lp_drain_strike(tid)
+            elif entry_liq > 0:
+                with self._state_lock:
+                    pend_s, _ = self._lp_drain_strikes.get(tid, (0, 0))
+                if pend_s >= 1:
+                    lp_drain_pending = True
+                    slip_liq_arg = max(1.0, entry_liq * (1.0 - lp_drain_pct))
             live_vol_1h: Optional[float] = float(u["vol_1h"]) if (ds_ok_vol and "vol_1h" in u) else None
             upd = self.db.update_paper_trade_price(
-                tid, price, mc, live_liq=eff_liq, live_vol_1h=live_vol_1h, settings=settings, sl_min_confirm_sec=6.0
+                tid, price, mc, live_liq=eff_liq, live_vol_1h=live_vol_1h, settings=settings,
+                sl_min_confirm_sec=6.0, allow_tp=not lp_drain_pending, slip_liq=slip_liq_arg,
             )
             if upd is None or upd.get("status") != "OPEN":
                 self.clear_lp_drain_strike(tid)
@@ -1456,10 +1453,14 @@ class RadarEngine:
 
     def _sniper_tick(self, armed_list: list[dict[str, Any]], addr_supply: dict[str, float], settings: dict[str, Any]) -> None:
         min_alert_sc = fint(settings.get("min_alert_score", 76))
+        now_wall_sn = int(time.time())
         for a in armed_list[:25]:
             addr = a["address"]
             sym = a.get("symbol", "?")
             live = self.price_feed.get(addr) or {}
+            live_ts_sn = fint(live.get("ts"))
+            if live_ts_sn > 0 and (now_wall_sn - live_ts_sn) > 180:
+                continue
             live_p = ffloat(live.get("price"))
             if live_p <= 0:
                 continue
@@ -1526,18 +1527,20 @@ class RadarEngine:
                         }
                     self.log("ok", f"🎯 ENTRY TERPICU: {sym} @ MC ${live_mc:,.0f} — {note}")
                     if settings.get("auto_paper_trade", True):
-                        eff_liq: Optional[float] = live_liq
-                        if eff_liq is None:
-                            ds_q = self.price_feed.fetch_dexs_quick(addr)
-                            if ds_q and ("liquidity" in ds_q):
-                                eff_liq = float(ds_q["liquidity"])
-                        pt = self.db.open_paper_trade(
-                            promoted, settings, live_price=live_p, live_mc=live_mc, live_liq=eff_liq, is_auto=True
+                        ok_q, entry_p, entry_mc, eff_liq, q_err = self._resolve_live_entry_quote(
+                            addr, promoted, max_price_age=180, max_dexs_age=240, max_audit_age=180
                         )
+                        if not ok_q:
+                            self.log("info", f"Auto-Paper {sym} dilewati pas pantulan: {q_err}")
+                            pt = None
+                        else:
+                            pt = self.db.open_paper_trade(
+                                promoted, settings, live_price=entry_p, live_mc=entry_mc, live_liq=eff_liq, is_auto=True
+                            )
                         if pt:
                             self._bump_state_rev()
                             self.log("ok", f"Paper Trade Mid-Cap dibuka pas pantulan: {sym} ${pt['initial_usd']:.0f} @ MC ${pt['entry_mc']:,.0f}")
-                        elif self.db.last_paper_error:
+                        elif ok_q and self.db.last_paper_error:
                             self.log("info", f"Auto Paper {sym} dilewati: {self.db.last_paper_error}")
                     if promoted["score"] >= min_alert_sc:
                         msg = format_scout_message(promoted, stage_label="ENTRY MID-CAP TERKONFIRMASI")

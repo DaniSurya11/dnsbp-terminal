@@ -49,8 +49,41 @@ else
     exit 1
 fi
 
+RUN_GROUP="$(id -gn "${RUN_USER}")"
 TMP_DB="$(mktemp /tmp/dnsbp_restore_XXXXXX.db)"
-trap 'rm -f "${TMP_DB}"' EXIT
+STAGE_DB=""
+SAFETY_DB=""
+SERVICE_STOPPED=0
+RESTORE_OK=0
+
+cleanup() {
+    rm -f "${TMP_DB}"
+    if [[ -n "${STAGE_DB}" ]]; then
+        sudo_sys rm -f "${STAGE_DB}" 2>/dev/null || true
+    fi
+    if [[ "${SERVICE_STOPPED}" -eq 1 && "${RESTORE_OK}" -ne 1 ]]; then
+        echo "PERINGATAN: Restore gagal setelah service dihentikan — mencoba memulihkan safety copy..." >&2
+        if [[ -n "${SAFETY_DB}" ]] && run_as_app test -f "${SAFETY_DB}"; then
+            sudo_sys systemctl stop dnsbp-terminal 2>/dev/null || true
+            local rev_stage="${APP_DIR}/data/.radar.db.revert.$$"
+            if run_as_app cp -a "${SAFETY_DB}" "${rev_stage}" && run_as_app mv -f "${rev_stage}" "${DB_PATH}"; then
+                run_as_app rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
+                if run_as_app test -f "${SAFETY_DB}-wal"; then
+                    run_as_app cp -a "${SAFETY_DB}-wal" "${DB_PATH}-wal" || true
+                fi
+                if run_as_app test -f "${SAFETY_DB}-shm"; then
+                    run_as_app cp -a "${SAFETY_DB}-shm" "${DB_PATH}-shm" || true
+                fi
+                echo "Safety copy ${SAFETY_DB} dipulihkan kembali ke ${DB_PATH}." >&2
+            else
+                run_as_app rm -f "${rev_stage}" 2>/dev/null || true
+                echo "ERROR: Gagal memulihkan safety copy ${SAFETY_DB}!" >&2
+            fi
+        fi
+        sudo_sys systemctl start dnsbp-terminal 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
 
 if [[ "${READ_VIA_APP}" -eq 1 ]]; then
     run_as_app gzip -t "${BACKUP_GZ}"
@@ -60,16 +93,28 @@ else
     gzip -dc "${BACKUP_GZ}" > "${TMP_DB}"
 fi
 
+if [[ ! -s "${TMP_DB}" ]]; then
+    echo "ERROR: File backup kosong (0 byte) — restore dibatalkan." >&2
+    exit 1
+fi
+
 QC="$(sqlite3 "${TMP_DB}" "PRAGMA quick_check;")"
 if [[ "${QC}" != "ok" ]]; then
     echo "ERROR: Backup DB rusak (PRAGMA quick_check=${QC})" >&2
     exit 1
 fi
 
+TBL_CNT="$(sqlite3 "${TMP_DB}" "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('audits','paper_trades','settings');")"
+if [[ "${TBL_CNT}" != "3" ]]; then
+    echo "ERROR: Skema backup DB tidak lengkap (tabel inti=${TBL_CNT}/3) — restore dibatalkan." >&2
+    exit 1
+fi
+
 echo "[1/3] Menghentikan dnsbp-terminal..."
 sudo_sys systemctl stop dnsbp-terminal
+SERVICE_STOPPED=1
 
-echo "[2/3] Menyimpan safety copy (termasuk frame WAL) & mengganti ${DB_PATH} (owner=${RUN_USER})..."
+echo "[2/3] Menyimpan safety copy (termasuk frame WAL) & mengganti ${DB_PATH} (owner=${RUN_USER}:${RUN_GROUP})..."
 run_as_app mkdir -p "${APP_DIR}/data"
 if run_as_app test -f "${DB_PATH}"; then
     SAFETY_DB="${DB_PATH}.pre_restore_$(date -u +%Y%m%d_%H%M%S)"
@@ -89,16 +134,20 @@ if run_as_app test -f "${DB_PATH}"; then
         run_as_app chmod 640 "${SAFETY_DB}"
     fi
 fi
+# Stage into same directory and swap atomically BEFORE deleting -wal/-shm sidecars
+STAGE_DB="${APP_DIR}/data/.radar.db.restore_stage.$$"
+sudo_sys install -o "${RUN_USER}" -g "${RUN_GROUP}" -m 640 "${TMP_DB}" "${STAGE_DB}"
+sudo_sys mv -f "${STAGE_DB}" "${DB_PATH}"
+STAGE_DB=""
 run_as_app rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
-sudo_sys install -o "${RUN_USER}" -g "${RUN_USER}" -m 640 "${TMP_DB}" "${DB_PATH}"
 sudo_sys chmod 750 "${APP_DIR}/data"
 
 echo "[3/3] Menyalakan kembali dnsbp-terminal & verifikasi /healthz (maks 15 detik)..."
 sudo_sys systemctl start dnsbp-terminal
 for _ in $(seq 1 15); do
-    if systemctl is-active --quiet dnsbp-terminal && curl -fsS http://127.0.0.1:8787/healthz >/dev/null 2>&1; then
-        curl -fsS http://127.0.0.1:8787/healthz
-        echo ""
+    if systemctl is-active --quiet dnsbp-terminal && HBODY="$(curl -fsS --connect-timeout 3 --max-time 5 http://127.0.0.1:8787/healthz 2>/dev/null)"; then
+        RESTORE_OK=1
+        echo "${HBODY}"
         echo "RESTORE DB SUKSES!"
         exit 0
     fi
