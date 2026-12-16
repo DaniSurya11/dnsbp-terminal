@@ -21,7 +21,6 @@ from alerts import format_scout_message, send_alerts
 from auditor import (
     MODE_MIDCAP,
     analyze_kline_15m,
-    analyze_top15_holders,
     build_trade_plan,
     classify_entry_timing,
     detect_cex_name,
@@ -32,12 +31,13 @@ from auditor import (
     quick_screen_candidate,
 )
 from db import DEFAULT_SETTINGS, MASK_SENTINEL, RadarDB
-from gmgn_client import GmgnClient, RateLimiter, is_valid_sol_address, parse_rate_limit_wait
+from gmgn_client import GmgnClient, RateLimiter, parse_rate_limit_wait
 from live_prices import LivePriceFeed
 from narrative import _is_public_host, evaluate_narrative, parse_ct_watchlist
+from net_utils import APP_VERSION, is_valid_sol_address, resolve_public_ips
 from radar_engine import RadarEngine
 from server import RadarHandler, RadarHTTPServer
-from solana_rpc import SolanaRpcPreChecker, parse_mint_account_info
+from solana_rpc import SolanaRpcPreChecker, parse_largest_accounts, parse_mint_account_info
 
 
 def _make_candles_15m(trend: str = "up", base: float = 0.0010, n: int = 48) -> list[dict[str, float]]:
@@ -244,10 +244,10 @@ def test_auditor_v4_midcap_guards() -> None:
     assert res_f["verdict"] == "WATCHLIST"
     assert res_f["hold_tag"] == "BENSIN TIPIS", f"Expected BENSIN TIPIS, got {res_f['hold_tag']}"
 
-    # 10. Alert formatter V4.0 check
+    # 10. Alert formatter single-source APP_VERSION check
     msg = format_scout_message(res_ok)
-    assert "DNSBP V4.0 [MID-CAP SWING]" in msg and "MEXC" in msg and "Support" in msg
-    print("[TEST 2] Auditor V4.0 Pure Mid-Cap Forensics, 15m S/R, Sell-Flow & CEX PASSED")
+    assert f"DNSBP V{APP_VERSION} [MID-CAP SWING]" in msg and "MEXC" in msg and "Support" in msg
+    print("[TEST 2] Auditor Pure Mid-Cap Forensics, 15m S/R, Sell-Flow & CEX PASSED")
 
 
 def test_anti_duplicate_lifecycle_and_legacy_purge() -> None:
@@ -418,7 +418,7 @@ def test_rebound_watcher_ssrf_and_rpc() -> None:
 
     # H1 Regression: Negative cache prevents GeckoTerminal cache-penetration loops!
     lpf = LivePriceFeed()
-    lpf._ohlcv_cache["P222222222222222222222222222222222222222222:15m"] = (time.monotonic(), 50.0, [])
+    lpf._ohlcv_cache["P222222222222222222222222222222222222222222:15m:64"] = (time.monotonic(), 50.0, [])
     assert lpf.fetch_ohlcv_15m("P222222222222222222222222222222222222222222") == []
     assert len(lpf._gt_calls) == 0
 
@@ -458,7 +458,7 @@ def test_e2e_auto_audit_and_http_auth() -> None:
         # 3. Good coin passes -> Auto Paper Trade opens -> vanishes from snapshot()["signals"]!
         engine._run_auto_audit(info_good["address"], "trending:6h:midcap", cfg)
         snap = engine.snapshot()
-        assert snap["version"] == "4.3"
+        assert snap["version"] == APP_VERSION
         assert snap["trading_mode"] == MODE_MIDCAP
         assert len(snap["signals"]) == 0  # Already entered Paper -> MUST NOT linger in Entry Siap!
         assert len(snap["paper_trades"]) == 1
@@ -477,7 +477,7 @@ def test_e2e_auto_audit_and_http_auth() -> None:
                 assert r.status == 200 and hz.get("ok") is True and hz.get("status") == "ok"
             try:
                 urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=3)
-                assert False, "Expected 401 without auth"
+                raise AssertionError("Expected 401 without auth")
             except urllib.error.HTTPError as e:
                 assert e.code == 401
 
@@ -485,7 +485,7 @@ def test_e2e_auto_audit_and_http_auth() -> None:
             req_h = urllib.request.Request(f"http://127.0.0.1:{port}/api/health", headers={"Authorization": auth_hdr})
             with urllib.request.urlopen(req_h, timeout=3) as r:
                 hd = json.loads(r.read().decode("utf-8"))
-                assert hd["ok"] and hd["version"] == "4.3"
+                assert hd["ok"] and hd["version"] == APP_VERSION
 
             for fpath, expected_ct in (("/favicon.svg", "image/svg+xml"), ("/favicon.ico", "image/x-icon")):
                 req_fav = urllib.request.Request(f"http://127.0.0.1:{port}{fpath}", headers={"Authorization": auth_hdr})
@@ -520,7 +520,7 @@ def test_e2e_auto_audit_and_http_auth() -> None:
                     method="POST",
                 )
                 urllib.request.urlopen(req_csrf, timeout=3)
-                assert False, "Expected 403 for text/plain CSRF POST"
+                raise AssertionError("Expected 403 for text/plain CSRF POST")
             except urllib.error.HTTPError as e:
                 assert e.code == 403
 
@@ -532,7 +532,7 @@ def test_e2e_auto_audit_and_http_auth() -> None:
                     method="POST",
                 )
                 urllib.request.urlopen(req_evil, timeout=3)
-                assert False, "Expected 403 for cross-origin POST"
+                raise AssertionError("Expected 403 for cross-origin POST")
             except urllib.error.HTTPError as e:
                 assert e.code == 403
 
@@ -545,7 +545,7 @@ def test_e2e_auto_audit_and_http_auth() -> None:
                     method="POST",
                 )
                 urllib.request.urlopen(req_bad_ca, timeout=3)
-                assert False, "Expected 400 for invalid CA"
+                raise AssertionError("Expected 400 for invalid CA")
             except urllib.error.HTTPError as e:
                 assert e.code == 400
 
@@ -1031,9 +1031,9 @@ def test_v42_exit_retention_and_analytics() -> None:
         pt_cf = db_cash.open_paper_trade(a_cf, cfg_cash, live_price=0.0010, live_mc=1_000_000.0, live_liq=110_000.0)
         assert pt_cf is not None and pt_cf["initial_usd"] == 39.64
 
-        # Reg #11: TP1 hit lifts sl_price in SQLite to >= entry_p * 0.96
+        # Reg #11: TP1 hit lifts sl_price in SQLite to V4.3 Net BEP (+3%, >= 1.03x)
         u_tp1_sl = db_cash.update_paper_trade_price(pt_cf["id"], pt_cf["tp1_price"] * 1.01, 1_500_000.0, settings=cfg_cash)
-        assert u_tp1_sl["tp1_hit"] == 1 and u_tp1_sl["sl_price"] >= pt_cf["entry_price"] * 0.96 - 1e-9
+        assert u_tp1_sl["tp1_hit"] == 1 and u_tp1_sl["sl_price"] >= pt_cf["entry_price"] * 1.029 - 1e-9
 
     print("[TEST 8] V4.2 Exit Intelligence, 2-Tick SL, Equal-Risk, Smart Retention, Reversal 15m, CT Pin, Analytics & 12 Audit Regressions PASSED")
 
@@ -1067,8 +1067,10 @@ def test_v42_full_audit_20_regressions() -> None:
     a_tax = evaluate_deep_audit(_sample_midcap_info(), sec_tax, _sample_holders(), cfg)
     assert not any("tax 0%" in p for p in a_tax["detail"]["positives"])
 
+    a_with_hold = evaluate_deep_audit(_sample_midcap_info(), _sample_sec(), _sample_holders(), cfg)
     a_no_hold = evaluate_deep_audit(_sample_midcap_info(), _sample_sec(), None, cfg)
-    assert not any("transfer-in tersembunyi" in p for p in a_no_hold["detail"]["positives"])
+    assert a_no_hold["safety_score"] < a_with_hold["safety_score"], "Missing holders must NOT receive +8 clean-transfer-in bonus!"
+    assert not any("transfer-in bersih" in p.lower() for p in a_no_hold["detail"]["positives"])
 
     good_bars = _parse_candles([
         {"time": now_i - 900, "open": 0.0, "high": 1.0, "low": 0.5, "close": 0.8, "volume": 100},
@@ -1129,7 +1131,7 @@ def test_v42_full_audit_20_regressions() -> None:
 
         # Preserve cached OHLCV when GeckoTerminal transiently returns None (5xx/timeout)
         pool_x = "PXX111111111111111111111111111111111111111"
-        pf._ohlcv_cache[f"{pool_x}:15m"] = (time.monotonic() - 999.0, 45.0, [{"ts": float(now_i - 900), "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.05, "volume": 500.0}])
+        pf._ohlcv_cache[f"{pool_x}:15m:64"] = (time.monotonic() - 999.0, 45.0, [{"ts": float(now_i - 900), "open": 1.0, "high": 1.1, "low": 0.9, "close": 1.05, "volume": 500.0}])
         live_prices._get_json_status = lambda url, timeout=7: (None, 502)
         kept_bars = pf.fetch_ohlcv_15m(pool_x, limit=64)
         assert len(kept_bars) == 1 and kept_bars[0]["close"] == 1.05
@@ -1556,7 +1558,6 @@ def test_v43_exit_slippage_equity_and_timeline() -> None:
 
         # ---- VPS Live Production Audit Regressions (HEAD /healthz, XFF Auth Isolation, PENGUIN/ETCHY/CLAUDIA) ----
         import http.client
-        import server as srv
         import threading as _th
 
         # VPS #1 & #8: HEAD /healthz returns 200 (UptimeRobot!), request_queue_size >= 64
@@ -1800,7 +1801,6 @@ def test_v43_exit_slippage_equity_and_timeline() -> None:
 def test_soak_24h_12_bug_regressions() -> None:
     """Suite 11: Regression tests for all 12 engine bugs uncovered during the 24-hour VPS live soak."""
     import narrative as _narr
-    import radar_engine as _re
     from radar_engine import _dexs_fresh
 
     cfg = dict(DEFAULT_SETTINGS)
@@ -2248,6 +2248,365 @@ def test_soak_24h_12_bug_regressions() -> None:
     print("[TEST 11] 24h VPS Soak 12-Bug + 11 Adversarial Audit + 20h Live Soak + 7 Re-Audit Regressions PASSED")
 
 
+def test_v433_full_matt_pocock_bug_fixes() -> None:
+    """Suite 12: Direct regression verification for every HIGH/MEDIUM/Domain/VPS/HTTP bug fixed in V4.3.3."""
+    import live_prices
+    import narrative as _narr
+    import net_utils
+    import socket as _sock
+    import subprocess as _subp
+    import types
+
+    cfg = dict(DEFAULT_SETTINGS)
+    now_i = int(time.time())
+
+    # 1. B-H1: Stale liquidity MUST be dropped when DexScreener omits liquidity.usd (never refresh stale LP with new dexs_ts!)
+    pf = LivePriceFeed()
+    ca_lp = "LPD1111111111111111111111111111111111111111"
+    orig_st = live_prices._get_json_status
+    try:
+        live_prices._get_json_status = lambda url, timeout=6: (
+            [{"baseToken": {"address": ca_lp}, "priceUsd": "0.001", "liquidity": {"usd": 50000}, "marketCap": 1000000}]
+            if "dexscreener.com" in url else ({}, 200),
+            200,
+        )
+        r1 = pf.fetch_batch([ca_lp], force_dexs=True)
+        assert r1[ca_lp]["liquidity"] == 50000.0
+        # Next DexScreener tick omits liquidity & marketCap (e.g. drained/removed pool)
+        live_prices._get_json_status = lambda url, timeout=6: (
+            [{"baseToken": {"address": ca_lp}, "priceUsd": "0.0005"}]
+            if "dexscreener.com" in url else ({}, 200),
+            200,
+        )
+        r2 = pf.fetch_batch([ca_lp], force_dexs=True)
+        assert "liquidity" not in r2[ca_lp], f"Stale LP leaked with fresh dexs_ts: {r2[ca_lp]}"
+        assert "dexs_mc" not in r2[ca_lp] and "mc" not in r2[ca_lp]
+
+        # Also test Jupiter v3 parsing + SOL_MINT + GeckoTerminal raw ohlcv_list parsing + fetch_dexs_quick 429 breaker (B-M7)
+        ca_jup = "JUP1111111111111111111111111111111111111111"
+        live_prices._get_json_status = lambda url, timeout=6: (
+            {live_prices.SOL_MINT: {"usdPrice": "185.42"}, ca_jup: {"usdPrice": "0.0123", "priceChange24h": "14.5"}}
+            if "jup.ag" in url else (
+                {"data": {"attributes": {"ohlcv_list": [[now_i - 1800, 0.01, 0.013, 0.009, 0.012, 5000.0], [now_i - 900, 0.012, 0.015, 0.011, 0.014, 7000.0]]}}}
+                if "geckoterminal.com" in url else (None, 429)
+            ),
+            200 if ("jup.ag" in url or "geckoterminal.com" in url) else 429,
+        )
+        rj = pf.fetch_batch([ca_jup], force_dexs=False)
+        assert abs(pf.sol_usd - 185.42) < 1e-6 and abs(rj[ca_jup]["price"] - 0.0123) < 1e-9
+        pool_gt = "PGT1111111111111111111111111111111111111111"
+        bars_gt = pf.fetch_ohlcv_15m(pool_gt, limit=18)
+        assert len(bars_gt) == 2 and bars_gt[0]["ts"] < bars_gt[1]["ts"]
+        # fetch_dexs_quick triggers 429 breaker -> subsequent call does zero network calls!
+        calls_429 = {"n": 0}
+        def _count_429(url, timeout=6):
+            calls_429["n"] += 1
+            return (None, 429)
+        live_prices._get_json_status = _count_429
+        pf._dexs_cooldown_until = 0.0
+        assert pf.fetch_dexs_quick(ca_jup) is None and calls_429["n"] == 1
+        assert pf.fetch_dexs_quick(ca_jup) is None and calls_429["n"] == 1, "fetch_dexs_quick bypassed 429 cooldown!"
+    finally:
+        live_prices._get_json_status = orig_st
+
+    # 2. B-H3: Stage-2 evaluate_sniper_trigger MUST refuse DOWNTREND 12h!
+    a_dt = evaluate_deep_audit(_sample_midcap_info(addr="DTN1111111111111111111111111111111111111111", sym="DTN"), _sample_sec(), _sample_holders(), cfg)
+    act_dt, note_dt = evaluate_sniper_trigger(
+        a_dt, 0.00105, 1_050_000.0, 90_000.0, 4.0, 12, 3, 5000.0,
+        [{"ts": now_i - 600, "open": 0.0010, "high": 0.00106, "low": 0.00099, "close": 0.00105, "volume": 5000.0},
+         {"ts": now_i - 300, "open": 0.00101, "high": 0.00107, "low": 0.00100, "close": 0.00106, "volume": 6000.0}],
+        cfg,
+        kline_15m={"support_12h": 0.00090, "resistance_12h": 0.00180, "trend_12h": "DOWNTREND"},
+    )
+    assert act_dt == "WAIT" and "DOWNTREND" in note_dt, f"Sniper triggered into 12h DOWNTREND: {act_dt} ({note_dt})"
+
+    # 3. B-H7: resolve_public_ips sorts IPv4 BEFORE IPv6 and rejects mixed public+private DNS
+    orig_gai = _sock.getaddrinfo
+    try:
+        _sock.getaddrinfo = lambda h, p, proto=0: [
+            (_sock.AF_INET6, _sock.SOCK_STREAM, 6, "", ("2606:4700:4700::1111", 0, 0, 0)),
+            (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("1.1.1.1", 0)),
+        ]
+        ips = resolve_public_ips("dualstack.example")
+        assert ips == ["1.1.1.1", "2606:4700:4700::1111"], f"Expected IPv4-first ordering, got {ips}"
+        _sock.getaddrinfo = lambda h, p, proto=0: [
+            (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("1.1.1.1", 0)),
+            (_sock.AF_INET, _sock.SOCK_STREAM, 6, "", ("127.0.0.1", 0)),
+        ]
+        assert resolve_public_ips("rebind.example") == [], "Mixed public+loopback DNS must fail closed!"
+    finally:
+        _sock.getaddrinfo = orig_gai
+
+    # 4. B-M6: Malformed Solana RPC supply/uiAmountString never raises ValueError + cache checked before DNS!
+    assert parse_mint_account_info({"result": {"value": {"data": {"parsed": {"type": "mint", "info": {"decimals": 6, "supply": "BAD_NUM"}}}}}})["ok"] is False
+    la = parse_largest_accounts({"result": {"value": ["not_a_dict", {"uiAmountString": "NaN"}, {"uiAmountString": "250"}]}}, 1000.0)
+    assert la["ok"] is True and abs(la["top1_pct"] - 25.0) < 0.01
+
+    # 5. B-M10: verify_website caches ValueError & uses short TTL (300s) for transient errors
+    orig_p = _narr._pinned_http_request
+    try:
+        _narr._WEB_CACHE.clear()
+        calls_v = {"n": 0}
+        def _raise_val(*a, **kw):
+            calls_v["n"] += 1
+            raise ValueError("Too many redirects")
+        _narr._pinned_http_request = _raise_val
+        assert _narr.verify_website("https://loop-test.example")["status"] == "NONE"
+        assert _narr.verify_website("https://loop-test.example")["status"] == "NONE"
+        assert calls_v["n"] == 1, "ValueError must be negative-cached!"
+        def _raise_to(*a, **kw):
+            raise TimeoutError("transient")
+        _narr._pinned_http_request = _raise_to
+        r_to = _narr.verify_website("https://timeout-test.example")
+        assert r_to["status"] == "DEAD" and _narr._WEB_CACHE["https://timeout-test.example"][1] == _narr._WEB_CACHE_TTL_SHORT
+    finally:
+        _narr._pinned_http_request = orig_p
+        _narr._WEB_CACHE.clear()
+
+    # 6. DB / Paper Trading fixes: B-H4 (IEEE-754 float), B-M1 (LP-Drain before TP), B-M8 (Dynamic-SL cap),
+    #    DM-1 (72h cleanup preserves paper audits), DM-2 (archive refuses ENTERED), DM-4 (manual close live_price),
+    #    DM-5 (single-tick multi-TP single gas), CLOSED_BEP 12h Anti-Revenge, real >=6.0s SL confirm via clock seam,
+    #    & backend cross-field settings validation + bool("false")
+    with tempfile.TemporaryDirectory() as tmp:
+        fake_clk = {"ts": float(now_i), "mono": 1000.0}
+        db = RadarDB(os.path.join(tmp, "v433.db"), clock_fn=lambda: fake_clk["ts"], mono_fn=lambda: fake_clk["mono"])
+
+        # Settings: bool("false") -> False & cross-field post_tp1_bep_pct / post_tp1_trailing_mult enforced
+        s_upd = db.update_settings({"auto_paper_trade": "false", "tp1_mult": 1.10, "tp2_mult": 1.50, "post_tp1_bep_pct": 15.0, "post_tp1_trailing_mult": 1.90})
+        assert s_upd["auto_paper_trade"] is False, 'bool("false") coerced to True!'
+        assert s_upd["post_tp1_bep_pct"] < 10.0, f"Cross-field BEP not clamped: {s_upd['post_tp1_bep_pct']}"
+        assert 1.10 < s_upd["post_tp1_trailing_mult"] < 1.50
+
+        # B-H4: IEEE-754 cash-capped Equal-Risk trade (avail=41.37, gas=0.35 -> size=41.02 -> needed=41.370000000000005)
+        cfg_f = dict(cfg, paper_starting_budget=41.37, scout_size_usd=35.0, gas_fee_usd=0.35, equal_risk_sizing=True, dynamic_support_sl=True, min_sl_pct=15.0, max_sl_pct=24.0)
+        ca_f = "FLT1111111111111111111111111111111111111111"
+        a_f = evaluate_deep_audit(
+            _sample_midcap_info(addr=ca_f, sym="FLT", price=0.0010, mc=1_000_000.0),
+            _sample_sec(), _sample_holders(), cfg_f,
+            kline_15m_data=[{"ts": float(now_i - i * 900), "open": 0.00095, "high": 0.0012, "low": 0.00089, "close": 0.0010, "volume": 9000.0} for i in range(48, 0, -1)],
+        )
+        db.upsert_audit(a_f)
+        pt_f = db.open_paper_trade(a_f, cfg_f, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
+        assert pt_f is not None and pt_f["initial_usd"] == 41.02, f"IEEE-754 trap rejected valid trade: {db.last_paper_error}"
+
+        # DM-2: Archiving an ENTERED token MUST be refused!
+        assert db.set_archived(ca_f, True) is False and db.get_audit(ca_f)["archived"] == 0
+
+        # Real >= 6.0s SL confirmation via injected mono_fn (no time.sleep!)
+        sl_p = pt_f["sl_price"] * 0.99
+        u_sl1 = db.update_paper_trade_price(pt_f["id"], sl_p, 850_000.0, settings=cfg_f, sl_min_confirm_sec=6.0)
+        assert u_sl1["status"] == "OPEN"
+        fake_clk["mono"] += 3.0  # only 3s elapsed -> still OPEN
+        u_sl2 = db.update_paper_trade_price(pt_f["id"], sl_p, 850_000.0, settings=cfg_f, sl_min_confirm_sec=6.0)
+        assert u_sl2["status"] == "OPEN"
+        fake_clk["mono"] += 4.0  # 7s total >= 6.0s -> MUST CLOSE as CLOSED_SL!
+        u_sl3 = db.update_paper_trade_price(pt_f["id"], sl_p, 850_000.0, settings=cfg_f, sl_min_confirm_sec=6.0)
+        assert u_sl3["status"] == "CLOSED_SL"
+
+        # DM-1: cleanup_old_records() after > 72h MUST preserve audit for ca_f (referenced by paper_trades) while deleting orphan EXPIRED!
+        ca_orp = "ORP1111111111111111111111111111111111111111"
+        a_orp = evaluate_deep_audit(_sample_midcap_info(addr=ca_orp, sym="ORP"), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(a_orp)
+        db.expire_audit(ca_orp, "Old expired")
+        fake_clk["ts"] += 90 * 3600  # +90h > 72h
+        cln = db.cleanup_old_records()
+        assert cln["deleted_expired"] == 1
+        assert db.get_audit(ca_orp) is None and db.get_audit(ca_f) is not None, "cleanup_old_records deleted closed Paper Trade audit!"
+
+        # B-M1: LP-Drain ($0 LP rug) runs BEFORE TP1/TP2/TP3 even if price quotes 3.5x!
+        cfg_big = dict(cfg, paper_starting_budget=500.0, gas_fee_usd=0.35)
+        ca_rug = "RUG1111111111111111111111111111111111111111"
+        a_rug = evaluate_deep_audit(_sample_midcap_info(addr=ca_rug, sym="RUG"), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_rug)
+        pt_rug = db.open_paper_trade(a_rug, cfg_big, live_price=0.001, live_mc=1_000_000.0, live_liq=100_000.0)
+        u_rug = db.update_paper_trade_price(pt_rug["id"], 0.0035, 3_500_000.0, settings=cfg_big, live_liq=0.0)
+        assert u_rug["status"] == "CLOSED_LP_DRAIN" and u_rug["tp1_hit"] == 0, f"Booked fake TP on $0 LP rug: {u_rug['status']}"
+
+        # DM-5: Single-tick TP1+TP2+TP3 cascade charges gas ONCE (entry gas + 1 exit gas = 2 * gas_fee)
+        ca_moon = "MNN1111111111111111111111111111111111111111"
+        a_moon = evaluate_deep_audit(_sample_midcap_info(addr=ca_moon, sym="MNN"), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_moon)
+        pt_moon = db.open_paper_trade(a_moon, cfg_big, live_price=0.001, live_mc=1_000_000.0, live_liq=100_000.0)
+        u_moon = db.update_paper_trade_price(pt_moon["id"], pt_moon["tp3_price"] * 1.05, 4_000_000.0, settings=cfg_big, live_liq=100_000.0)
+        assert u_moon["status"] == "CLOSED_TP3" and abs(u_moon["fee_usd"] - 0.70) < 1e-6, f"Triple-charged gas: {u_moon['fee_usd']}"
+
+        # Live VPS Fix: Profitable CLOSED_BEP (#18 Punch / #19 TWO) MUST trigger 12h Anti-Revenge Cooldown!
+        ca_bep = "BEP1111111111111111111111111111111111111111"
+        a_bep = evaluate_deep_audit(_sample_midcap_info(addr=ca_bep, sym="PUNCH"), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_bep)
+        pt_bep = db.open_paper_trade(a_bep, cfg_big, live_price=0.001, live_mc=1_000_000.0, live_liq=120_000.0)
+        db.update_paper_trade_price(pt_bep["id"], pt_bep["tp1_price"] * 1.02, 1_500_000.0, settings=cfg_big, live_liq=120_000.0)
+        u_bep = db.update_paper_trade_price(pt_bep["id"], pt_bep["entry_price"] * 1.02, 1_020_000.0, settings=cfg_big, live_liq=120_000.0)
+        assert u_bep["status"] == "CLOSED_BEP" and db._trade_net_pnl(u_bep) > 0
+        assert db.in_revenge_cooldown(ca_bep, 12.0)[0] is True, "Positive-PnL CLOSED_BEP failed to trigger 12h Anti-Revenge!"
+
+        # DM-4: close_paper_trade_manual executes at fresh live_price (not stale DB current_price!)
+        ca_mc = "MCL1111111111111111111111111111111111111111"
+        a_mc = evaluate_deep_audit(_sample_midcap_info(addr=ca_mc, sym="MCL"), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_mc)
+        pt_mc = db.open_paper_trade(a_mc, cfg_big, live_price=0.001, live_mc=1_000_000.0, live_liq=120_000.0)
+        cl_mc = db.close_paper_trade_manual(pt_mc["id"], settings=cfg_big, live_liq=120_000.0, live_price=0.0015, live_mc=1_500_000.0)
+        assert cl_mc["status"] == "CLOSED_MANUAL" and abs(cl_mc["current_price"] - 0.0015) < 1e-9 and db._trade_net_pnl(cl_mc) > 10.0
+
+        # 7. B-H5 (Confluence wakeup preservation + boost) & B-M9 (Force trigger open_paper=True even when auto_paper_trade=False)
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        ca_q1 = "QQ11111111111111111111111111111111111111111"
+        eng._enqueue_candidate(ca_q1, "watchlist:velocity_spike", None, cfg_big, base_prio=70.0)
+        eng._enqueue_candidate(ca_q1, "trending:6h:midcap", None, cfg_big, base_prio=130.0)
+        popped_a, popped_tag = eng._pop_highest_priority()
+        assert popped_a == ca_q1 and "velocity_spike" in popped_tag and "(+1x)" in popped_tag, f"Wakeup tag lost: {popped_tag}"
+
+        ca_q2 = "QQ21111111111111111111111111111111111111111"
+        eng._enqueue_candidate(ca_q2, "trending:6h:midcap", None, cfg_big, base_prio=130.0)
+        p_before = eng._queued_prio[ca_q2]
+        eng._enqueue_candidate(ca_q2, "dexs:midcap", None, cfg_big, base_prio=28.0)
+        assert eng._queued_prio[ca_q2] >= p_before + 31.9, "Confluence +32 boost lost on lower-prio second source!"
+
+        # B-M9: force_trigger_sniper(open_paper=True) opens Paper Trade even when auto_paper_trade=False
+        db.update_settings({"auto_paper_trade": False, "paper_starting_budget": 500.0})
+        ca_ft = "FTR1111111111111111111111111111111111111111"
+        a_ft = evaluate_deep_audit(_sample_midcap_info(addr=ca_ft, sym="FTR"), _sample_sec(), _sample_holders(), cfg_big)
+        a_ft["verdict"] = "SCOUT_PASS"; a_ft["entry_stage"] = "ARMED"
+        db.upsert_audit(a_ft)
+        eng.price_feed.prices[ca_ft] = {"price": 0.001, "mc": 1_000_000.0, "liquidity": 120_000.0, "dexs_ts": now_i, "ts": now_i}
+        ft_res = eng.force_trigger_sniper(ca_ft, open_paper=True)
+        assert ft_res["ok"] and ft_res["paper_trade"] is not None, f"Force trigger blocked by auto_paper_trade=False: {ft_res}"
+
+        # 8. B-H2 (Auth lockout eviction immunity) & B-M4 (multi-header XFF) & B-M3 (/api/paper/open blocks Dicoret EXPIRED)
+        #    & HTTP POST happy paths + malformed JSON 400 + /api/diagnostics + /healthz
+        httpd = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, engine=eng, db=db, auth_user="admin", auth_pass="secret123")
+        port = httpd.server_address[1]
+        t_srv = threading.Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            auth_ok = "Basic " + base64.b64encode(b"admin:secret123").decode()
+            auth_bad = "Basic " + base64.b64encode(b"admin:wrong").decode()
+
+            # B-H2: Seed locked-out attacker + 205 single-fail IPs -> attacker MUST remain locked out (429)!
+            now_m = time.monotonic()
+            with httpd._auth_lock:
+                httpd._auth_fails["198.51.100.99"] = (0, now_m + 30.0, now_m)
+                for i in range(205):
+                    httpd._auth_fails[f"203.0.113.{i % 250}:{i}"] = (1, 0.0, now_m - 10.0)
+            req_trig = urllib.request.Request(f"http://127.0.0.1:{port}/api/health", headers={"Authorization": auth_bad, "X-Forwarded-For": "198.51.100.1"})
+            try:
+                urllib.request.urlopen(req_trig, timeout=5)
+            except urllib.error.HTTPError as e:
+                assert e.code == 401
+            assert "198.51.100.99" in httpd._auth_fails, "Actively locked-out attacker IP was evicted!"
+
+            # GET /api/diagnostics & /healthz
+            req_diag = urllib.request.Request(f"http://127.0.0.1:{port}/api/diagnostics", headers={"Authorization": auth_ok})
+            with urllib.request.urlopen(req_diag, timeout=5) as resp:
+                diag = json.loads(resp.read().decode())
+                assert diag["ok"] is True and diag["version"] == APP_VERSION and "caches" in diag and "db" in diag
+
+            # Malformed JSON -> HTTP 400 (not silent 200 ok!)
+            req_bad_j = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/settings",
+                data=b"{bad json",
+                headers={"Authorization": auth_ok, "Content-Type": "application/json", "X-DNSBP-Req": "1"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_bad_j, timeout=5)
+                raise AssertionError("Malformed JSON should have returned 400")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+
+            # B-M3: /api/paper/open blocks EXPIRED token whose expired_reason starts with "Dicoret"
+            ca_kil = "KIL1111111111111111111111111111111111111111"
+            a_kil = evaluate_deep_audit(_sample_midcap_info(addr=ca_kil, sym="KIL"), _sample_sec(), _sample_holders(), cfg_big)
+            db.upsert_audit(a_kil)
+            db.expire_audit(ca_kil, "Dicoret saat Re-Audit: Bundler 45%")
+            req_open_k = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/paper/open",
+                data=json.dumps({"address": ca_kil}).encode(),
+                headers={"Authorization": auth_ok, "Content-Type": "application/json", "X-DNSBP-Req": "1"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_open_k, timeout=5)
+                raise AssertionError("POST /api/paper/open allowed Dicoret EXPIRED token!")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+
+            # Re-Audit Fix #5: restore_audit on a kill-switched token MUST set fail_closed=True so 1-click Pulihkan cannot bypass B-M3!
+            restored_kil = db.restore_audit(ca_kil)
+            assert restored_kil is not None and restored_kil["verdict"] == "WATCHLIST"
+            assert bool((restored_kil.get("detail") or {}).get("fail_closed")) is True
+            assert (restored_kil.get("detail") or {}).get("hold_tag") == "WAJIB RE-AUDIT"
+            try:
+                urllib.request.urlopen(req_open_k, timeout=5)
+                raise AssertionError("POST /api/paper/open allowed restored kill-switched token without Re-Audit!")
+            except urllib.error.HTTPError as e:
+                assert e.code == 400
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+
+        # Re-Audit Fix #6: update_settings preserves adaptive-TP post_tp1_trailing_mult (e.g. 1.35x when adaptive_tp_by_mc=True)
+        cfg_adp = db.update_settings({"adaptive_tp_by_mc": True, "tp1_mult": 1.4, "tp2_mult": 2.0, "post_tp1_trailing_mult": 1.35})
+        assert abs(cfg_adp["post_tp1_trailing_mult"] - 1.35) < 1e-6, f"Clobbered adaptive trailing mult: {cfg_adp['post_tp1_trailing_mult']}"
+        cfg_fix = db.update_settings({"adaptive_tp_by_mc": False, "tp1_mult": 1.4, "tp2_mult": 2.0, "post_tp1_trailing_mult": 1.35})
+        assert cfg_fix["post_tp1_trailing_mult"] > 1.4, f"Fixed-TP trailing mult should be clamped above tp1: {cfg_fix['post_tp1_trailing_mult']}"
+
+        # Re-Audit Fix #1 (CRITICAL): B-M2 CEX Catch-22 breaker in _run_auto_audit MUST NOT crash with TypeError!
+        ca_cex = "CEX1111111111111111111111111111111111111111"
+        k15_cex = _make_candles_15m("up", base=0.0022, n=48)
+        info_cex = _sample_midcap_info(
+            addr=ca_cex, sym="CEXM", mc=2_500_000.0, price=k15_cex[-1]["close"],
+            liq=300_000.0, vol_1h=95_000.0, vol_5m=9_500.0, holders=1800, sm=6, kol=0, vis=18,
+        )
+        c_cex = GmgnClient(max_calls_per_min=10, priority_extra=4)
+        c_cex.token_info = lambda a, **kw: info_cex if a == ca_cex else None
+        c_cex.token_security = lambda a, **kw: _sample_sec()
+        c_cex.token_holders = lambda a, **kw: _sample_holders(with_cex=True)
+        eng_cex = RadarEngine(db=db, client=c_cex)
+        eng_cex._build_narrative = lambda info, cfg: {"category": "Utility", "web_status": "LIVE_PRODUCT", "score_delta": 6, "ct_confluence": False}
+        eng_cex.price_feed.fetch_ohlcv_15m = lambda pool, limit=64: k15_cex
+        eng_cex.price_feed.fetch_dexs_quick = lambda a: {
+            "price": k15_cex[-1]["close"], "mc": 2_500_000.0, "liquidity": 300_000.0, "vol_1h": 95_000.0, "vol_6h": 280_000.0, "dexs_ts": time.time()
+        }
+        eng_cex._run_auto_audit(ca_cex, "test_bm2", cfg_big)
+        saved_cex = db.get_audit(ca_cex)
+        assert saved_cex is not None and not bool((saved_cex.get("detail") or {}).get("deferred_security")), (
+            f"B-M2 CEX Catch-22 breaker failed to promote established CEX mid-cap: {saved_cex}"
+        )
+
+        # Re-Audit Fix #11: net_utils.pinned_http_request rejects explicit :0 port
+        try:
+            net_utils.pinned_http_request("https://example.com:0/", resolve_ips_fn=lambda h: ["93.184.216.34"])
+            raise AssertionError("Explicit :0 port should have been rejected!")
+        except ValueError as ve:
+            assert "port" in str(ve).lower()
+
+        # Re-Audit Fix #9: gmgn_client prefers largest valid JSON array over tiny stray `{}` log prefix
+        gc_parse = GmgnClient(max_calls_per_min=10, priority_extra=4)
+        orig_subp_run = _subp.run
+        try:
+            _subp.run = lambda *a, **kw: types.SimpleNamespace(
+                returncode=0,
+                stdout='[warn] {"meta":1}\n[{"address":"A1","symbol":"ONE"},{"address":"A2","symbol":"TWO"}]',
+                stderr="",
+            )
+            parsed_arr = gc_parse._exec_cli(["market", "hot"], "test_arr", priority=True, cache_ttl=0.0)
+            assert isinstance(parsed_arr, list) and len(parsed_arr) == 2 and parsed_arr[0]["symbol"] == "ONE"
+        finally:
+            _subp.run = orig_subp_run
+
+        # B-M4: Multi-header X-Forwarded-For reads ALL header occurrences via get_all
+        class _MultiHdr:
+            def get_all(self, k):
+                return ["10.0.0.1", "203.0.113.55"] if k == "X-Forwarded-For" else []
+            def get(self, k, d=None):
+                return "10.0.0.1" if k == "X-Forwarded-For" else d
+        dummy_h = types.SimpleNamespace(client_address=("127.0.0.1", 1234), headers=_MultiHdr())
+        assert RadarHandler._client_ip(dummy_h) == "203.0.113.55"
+
+    print("[TEST 12] V4.3.3 Full Matt Pocock Bug-Fix, Hardening, Clock Seam & HTTP Contract Suite PASSED")
+
+
 if __name__ == "__main__":
     test_circuit_breaker_and_limiter()
     test_auditor_v4_midcap_guards()
@@ -2260,4 +2619,5 @@ if __name__ == "__main__":
     test_v42_full_audit_20_regressions()
     test_v43_exit_slippage_equity_and_timeline()
     test_soak_24h_12_bug_regressions()
-    print("\nALL 11 V4.3 PURE MID-CAP TEST SUITES PASSED!")
+    test_v433_full_matt_pocock_bug_fixes()
+    print(f"\nALL 12 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")

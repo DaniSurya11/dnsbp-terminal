@@ -1,6 +1,10 @@
 # Tutorial Lengkap Berburu 10x Solana Pra-Trending (Dari Trenches \$15K–\$80K ke Trending)
 
-Panduan ini adalah pasangan lanjutan dari [sol_trading_playbook.md](file:///C:/Users/danis/.gemini/antigravity/brain/57353fa8-6ef1-4ef1-8500-52d07c0c01fe/sol_trading_playbook.md) (yang fokus pada target `+30%` s/d `1x` di mid-cap). Di sini kita membedah cara kerja khusus **berburu 10x sebelum sebuah koin masuk papan Trending** — lengkap dengan **praktek langsung live pasar Solana tanggal 12 Desember 2026 pukul 13:24–13:31 WIB**.
+> [!NOTE]
+> **Catatan Arsip / Playbook Manual Historis (Bukan Spesifikasi Engine V4.3+):**  
+> Dokumen ini adalah catatan edukasi manual pra-trending micro-cap (`$15K–$80K` MC). Engine otomatis **DNSBP Terminal V4.3.3** berfokus 100% pada **Pure Mid-Cap Swing (`$250K–$15M` MC)** — lihat [`GLOSSARY.md`](../GLOSSARY.md) dan [`docs/adr/`](adr/) untuk aturan teknis engine.
+
+Panduan ini adalah pasangan lanjutan dari [sol_trading_playbook.md](sol_trading_playbook.md) (yang fokus pada target `+30%` s/d `1x` di mid-cap). Di sini kita membedah cara kerja khusus **berburu 10x sebelum sebuah koin masuk papan Trending** — lengkap dengan **praktek langsung live pasar Solana tanggal 12 Desember 2026 pukul 13:24–13:31 WIB**.
 
 > [!WARNING]
 > **Realita Jujur Berburu 10x di Trenches (\$15K–\$80K MC):**

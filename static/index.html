@@ -4,10 +4,9 @@
 <meta charset="UTF-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
 <meta name="theme-color" content="#060510" />
-<title>dnsbp — V4.3 Pure Mid-Cap Solana Swing Terminal</title>
+<title>dnsbp — V4.3.3 Pure Mid-Cap Solana Swing Terminal</title>
 <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
 <link rel="alternate icon" type="image/x-icon" href="/favicon.ico" />
-<link rel="apple-touch-icon" href="/favicon.svg" />
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
 <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
@@ -483,11 +482,11 @@
 
   /* Right Inspector Pane */
   .inspector {
-    position: sticky; top: 68px;
+    position: sticky; top: 76px;
     display: flex; flex-direction: column; gap: 12px;
   }
   @media (min-width: 1081px) {
-    .inspector { max-height: calc(100vh - 80px); overflow-y: auto; padding-right: 2px; }
+    .inspector { max-height: calc(100vh - 88px); overflow-y: auto; padding-right: 2px; }
   }
   .fomo-card {
     background: var(--bg-secondary); border: 1px solid var(--border);
@@ -503,15 +502,15 @@
   .ca-copy:hover { color: var(--text); }
 
   .kpi-strip {
-    display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 12px;
+    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px;
   }
-  @media (max-width: 560px) { .kpi-strip { grid-template-columns: repeat(2, 1fr); } }
+  @media (max-width: 1240px) and (min-width: 1081px), (max-width: 560px) { .kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
   .kpi-tile {
     background: var(--bg-tertiary-solid); border: 1px solid var(--border);
-    border-radius: 10px; padding: 8px 9px;
+    border-radius: 10px; padding: 8px 9px; min-width: 0; overflow: hidden;
   }
   .kpi-tile .kl { font-size: 10.5px; color: var(--text-2); margin-bottom: 2px; }
-  .kpi-tile .kv { font-size: 13.5px; font-weight: 700; letter-spacing: -0.02em; }
+  .kpi-tile .kv { font-size: 13px; font-weight: 700; letter-spacing: -0.02em; overflow: hidden; text-overflow: ellipsis; }
 
   .price-row {
     display: flex; align-items: flex-end; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px;
@@ -532,21 +531,21 @@
     display: flex; flex-direction: column; width: 100%; height: 100%;
   }
   .candle-hud-bar {
-    flex-shrink: 0; height: 24px; padding: 0 7px;
-    display: flex; align-items: center; gap: 5px;
+    flex-shrink: 0; min-height: 24px; padding: 3px 7px;
+    display: flex; align-items: center; flex-wrap: wrap; gap: 2px 6px;
     background: rgba(11, 10, 22, 0.94);
     border-bottom: 1px solid rgba(203, 208, 235, 0.08);
     font-family: var(--font-mono); font-size: 9.8px; color: var(--text-2);
-    white-space: nowrap; overflow-x: auto; user-select: none;
+    line-height: 1.3; user-select: none;
   }
   .candle-hud-bar b { font-weight: 700; color: var(--text); }
   .chart-wrap-line {
     position: relative; width: 100%; height: 100%; display: grid;
-    grid-template-columns: 1fr 82px;
+    grid-template-columns: 1fr 92px;
   }
   .chart-wrap-candle {
     flex: 1; min-height: 0; position: relative; width: 100%; display: grid;
-    grid-template-columns: 1fr 82px;
+    grid-template-columns: 1fr 92px;
     grid-template-rows: 1fr 22px;
   }
   .chart-svg-area { position: relative; width: 100%; height: 100%; overflow: hidden; cursor: crosshair; }
@@ -950,7 +949,7 @@
     .mobile-cards-wrap { display: flex; flex-direction: column; }
     .prog-track { width: 100%; }
   }
-  @media (max-width: 680px) {
+  @media (max-width: 640px) {
     .nav-row { gap: 8px; min-width: 0; max-width: 100%; }
     .seg-tabs-main {
       display: flex; flex-wrap: nowrap; overflow-x: auto; -webkit-overflow-scrolling: touch;
@@ -1019,8 +1018,8 @@
   }
   @media (max-width: 520px) {
     .candle-hud-bar { flex-wrap: wrap; height: auto; min-height: 22px; padding: 3px 6px; gap: 2px 5px; line-height: 1.3; font-size: 9.5px; white-space: normal; }
-    .chart-wrap-candle, .chart-wrap-line { grid-template-columns: 1fr 72px; }
-    .y-tick, .y-live-pill, .ch-y-pill { font-size: 9px; }
+    .chart-wrap-candle, .chart-wrap-line { grid-template-columns: 1fr 80px; }
+    .y-tick, .y-live-pill, .ch-y-pill { font-size: 8.8px; }
     .big-price { font-size: 22px; }
     .chart-frame.h-candle { height: 256px; }
   }
@@ -1063,16 +1062,16 @@
       <div class="stat-chip" id="quotaChip" title="Kuota GMGN background (10/mnt) + 4 slot cadangan klik manual + Anti-Ban Circuit Breaker">
         <span id="quotaLabel">GMGN</span> <b id="quotaTxt" class="mono">0/10</b>
       </div>
-      <button id="soundBtn" class="btn-icon on" title="Notifikasi Suara" onclick="toggleSound()">
+      <button id="soundBtn" class="btn-icon on" title="Notifikasi Suara" aria-label="Notifikasi Suara" onclick="toggleSound()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 8A6 6 0 0 0 6 8c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M13.73 21a2 2 0 0 1-3.46 0"/></svg>
       </button>
-      <button class="btn-icon" title="Scan Sekarang" onclick="scanNow()">
+      <button class="btn-icon" title="Scan Sekarang" aria-label="Scan Sekarang" onclick="scanNow()">
         <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12a9 9 0 1 1-9-9c2.52 0 4.93 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></svg>
       </button>
-      <button id="pauseBtn" class="btn-icon" title="Jeda / Lanjutkan Radar" onclick="togglePause()">
+      <button id="pauseBtn" class="btn-icon" title="Jeda / Lanjutkan Radar" aria-label="Jeda atau Lanjutkan Radar" onclick="togglePause()">
         <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>
       </button>
-      <button id="settingsBtn" class="btn-ghost" title="Pengaturan" onclick="openSettings()">
+      <button id="settingsBtn" class="btn-ghost" title="Pengaturan" aria-label="Pengaturan" onclick="openSettings()">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 0 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 0 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 0 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 0 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"/></svg>
         <span class="settings-lbl">Pengaturan</span>
       </button>
@@ -1117,7 +1116,7 @@
 
       <div class="toolbar">
         <span id="rpcStatBadge" class="pill-tag pill-indigo" style="display:none;" title="Solana RPC Pre-Check Aktif (0 kuota GMGN)">RPC 0</span>
-        <span id="win2xBadge" class="pill-tag pill-green" style="display:none;" title="Token pada mode ini yang mencapai >= 2x dari harga sinyal">2x+: 0</span>
+        <span id="win2xBadge" class="pill-tag pill-green" style="display:none;" title="Token Mid-Cap yang mencapai >= 2x dari harga sinyal">2x+: 0</span>
         <span class="stat-chip" style="height:34px;font-size:11.5px;cursor:pointer;" onclick="switchTab('logs')" title="Token yang otomatis disaring oleh kill-switch di sesi ini (dibuang langsung, 0 sampah DB — cek rincian di Log)">
           Disaring <b id="cntFiltered" class="mono">0</b>
         </span>
@@ -1148,19 +1147,19 @@
 <div class="modal-bg" id="settingsModal" role="dialog" aria-modal="true" aria-labelledby="settingsTitle" onclick="if(event.target===this) closeModal('settingsModal')">
   <div class="modal-box">
     <div class="modal-head">
-      <h2 id="settingsTitle">Pengaturan V4.3 — Pure Mid-Cap Swing, Exit Intelligence & Paper Trade</h2>
+      <h2 id="settingsTitle">Pengaturan V4.3.3 — Pure Mid-Cap Swing, Exit Intelligence & Paper Trade</h2>
       <button class="btn-ghost" onclick="closeModal('settingsModal')">Tutup</button>
     </div>
     <div class="form-grid" id="settingsForm"></div>
     <div style="display:flex;gap:10px;margin-top:16px;flex-wrap:wrap;">
-      <button class="btn-pill" onclick="saveSettings()">Simpan Pengaturan</button>
-      <button class="btn-soft-green" onclick="testWebhook()">Kirim Tes Telegram / Discord</button>
+      <button class="btn-pill" id="saveSettingsBtn" onclick="saveSettings()">Simpan Pengaturan</button>
+      <button class="btn-soft-green" id="testWebhookBtn" onclick="testWebhook()">Kirim Tes Telegram / Discord</button>
     </div>
     <div id="settingsMsg" style="margin-top:10px;font-size:12.5px;color:var(--text-2);"></div>
   </div>
 </div>
 
-<div class="modal-bg" id="chartModal" role="dialog" aria-modal="true" aria-labelledby="chartModalTitle" onclick="if(event.target===this) closeChartModal()">
+<div class="modal-bg" id="chartModal" role="dialog" aria-modal="true" aria-label="Chart Layar Penuh" onclick="if(event.target===this) closeChartModal()">
   <div class="chart-modal-box" id="chartModalBox"></div>
 </div>
 
@@ -1176,11 +1175,14 @@ let INSPECT_SUBTAB = 'plan';
 let CHART_MODE = 'candle'; // 'candle' (Native OHLCV + Vol) | 'line' (Garis) | 'tv' (GeckoTerminal TV)
 let CHART_TF = '15m';
 let CHART_MODAL_OPEN = false;
+let MODAL_CA = null;
 let CHART_HOVER_CTX = {};
 let MODAL_TV_KEY = '';
+let LAST_MODAL_TRIGGER = null;
 let CALC_USD_OVERRIDE = null;
 let KLINE_CACHE = {};
 const KLINE_INFLIGHT = new Set();
+const ACTION_INFLIGHT = new Set();
 let SOUND_ON = true;
 let SOUND_SYNCED = false;
 let AUDIO_CTX = null;
@@ -1201,6 +1203,8 @@ let POLL_WAITERS = [];
 let CLOSED_PNL_BASELINE = 0;
 let SSE_SRC = null;
 let SSE_RETRY_TM = null;
+let SSE_RETRY_MS = 2000;
+let INIT_LOAD_FAILED = false;
 const EXPANDED_PAPER_IDS = new Set();
 let EQ_CURVE_POINTS = [];
 let EQ_CURVE_META = null;
@@ -1213,6 +1217,12 @@ function postJson(url, body = {}) {
   });
 }
 
+async function safeJson(resp) {
+  const data = await resp.json().catch(() => null);
+  if (data && typeof data === 'object') return data;
+  return { ok: false, error: `HTTP ${resp.status} — respons server tidak valid` };
+}
+
 const ICON_PAUSE = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="6" y="4" width="4" height="16"/><rect x="14" y="4" width="4" height="16"/></svg>';
 const ICON_PLAY = '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor"><polygon points="6 4 20 12 6 20 6 4"/></svg>';
 
@@ -1220,10 +1230,12 @@ const ICON_PLAY = '<svg width="15" height="15" viewBox="0 0 24 24" fill="current
 function fmtUsd(n) {
   n = Number(n || 0);
   if (!Number.isFinite(n)) return '$0';
-  if (n >= 1e9) return '$' + (n/1e9).toFixed(2) + 'B';
-  if (n >= 1e6) return '$' + (n/1e6).toFixed(2) + 'M';
-  if (n >= 1e3) return '$' + (n/1e3).toFixed(1) + 'K';
-  return '$' + n.toFixed(0);
+  const sign = n < 0 ? '-' : '';
+  const a = Math.abs(n);
+  if (a >= 1e9) return sign + '$' + (a/1e9).toFixed(2) + 'B';
+  if (a >= 1e6) return sign + '$' + (a/1e6).toFixed(2) + 'M';
+  if (a >= 1e3) return sign + '$' + (a/1e3).toFixed(1) + 'K';
+  return sign + '$' + a.toFixed(0);
 }
 function fmtSignedUsd(n) {
   n = Number(n || 0);
@@ -1238,10 +1250,17 @@ function fmtRatio(r) {
 function fmtPrice(p) {
   p = Number(p || 0);
   if (!Number.isFinite(p) || p === 0) return '$0';
-  if (p < 0.00001) return '$' + p.toFixed(8);
-  if (p < 0.001) return '$' + p.toFixed(7);
-  if (p < 0.1) return '$' + p.toFixed(5);
-  return '$' + p.toFixed(4);
+  const sign = p < 0 ? '-' : '';
+  const a = Math.abs(p);
+  if (a < 1e-7) {
+    const exp = Math.floor(Math.log10(a));
+    const dec = Math.min(12, Math.max(8, Math.abs(exp) + 3));
+    return sign + '$' + a.toFixed(dec);
+  }
+  if (a < 0.00001) return sign + '$' + a.toFixed(8);
+  if (a < 0.001) return sign + '$' + a.toFixed(7);
+  if (a < 0.1) return sign + '$' + a.toFixed(5);
+  return sign + '$' + a.toFixed(4);
 }
 function fmtPct(v) {
   v = Number(v || 0);
@@ -1328,8 +1347,8 @@ function imgFallback(img) {
 function avatarHtml(logo, sym, large=false) {
   const cls = large ? 'avatar lg' : 'avatar';
   const init = esc((sym || '?').replace(/[^A-Za-z0-9]/g, '').slice(0, 2).toUpperCase() || '?');
-  if (logo && /^https?:\/\//i.test(logo)) {
-    return `<div class="${cls}"><img src="${esc(logo)}" alt="${init}" data-fallback="${init}" style="width:100%;height:100%;object-fit:cover;" onerror="imgFallback(this)" /></div>`;
+  if (logo && /^https:\/\//i.test(logo)) {
+    return `<div class="${cls}"><img src="${esc(logo)}" alt="${init}" referrerpolicy="no-referrer" data-fallback="${init}" style="width:100%;height:100%;object-fit:cover;" onerror="imgFallback(this)" /></div>`;
   }
   return `<div class="${cls}">${init}</div>`;
 }
@@ -1649,9 +1668,9 @@ function renderNativeCandleChart(ohlcv, livePrice, levels = [], opts = {}) {
   const chartId = opts.chartId || 'side';
   const tf = opts.tf || CHART_TF;
   const isNarrow = typeof window !== 'undefined' && window.innerWidth <= 520;
-  const maxBars = opts.maxBars || (chartId === 'modal' ? (isNarrow ? 42 : 72) : (isNarrow ? 30 : 48));
-  const W = opts.W || (chartId === 'modal' ? 1040 : 380);
-  const H = opts.H || (chartId === 'modal' ? 520 : 220);
+  const maxBars = opts.maxBars || (chartId === 'modal' ? (isNarrow ? 36 : 72) : (isNarrow ? 30 : 48));
+  const W = opts.W || (chartId === 'modal' ? (isNarrow ? 420 : 1040) : 380);
+  const H = opts.H || (chartId === 'modal' ? (isNarrow ? 460 : 520) : 220);
 
   if (!ohlcv || ohlcv.length < 2) {
     CHART_HOVER_CTX[chartId] = null;
@@ -1784,7 +1803,7 @@ function renderNativeCandleChart(ohlcv, livePrice, levels = [], opts = {}) {
     <div class="chart-candle-shell">
       <div class="candle-hud-bar no-scrollbar" id="chHud_${chartId}">${fmtHudBar(lastBar, tf)}</div>
       <div class="chart-wrap-candle">
-        <div class="chart-svg-area" onmousemove="onCandleMove(event,'${chartId}')" onmouseleave="onCandleLeave('${chartId}')">
+        <div class="chart-svg-area" style="touch-action:pan-y;" onpointerdown="onCandleMove(event,'${chartId}')" onpointermove="onCandleMove(event,'${chartId}')" onpointerleave="onCandleLeave('${chartId}')" onpointercancel="onCandleLeave('${chartId}')">
           <svg viewBox="0 0 ${W} ${H}" width="100%" height="100%" preserveAspectRatio="none" style="display:block;">
             ${gridSvg}
             ${levelSvg}
@@ -1809,7 +1828,8 @@ function renderFomoLineChart(points, livePrice, levels = [], opts = {}) {
   if (!points || points.length < 2) {
     return `<div class="chart-empty">Memuat histori harga ${CHART_TF} live…</div>`;
   }
-  const vals = points.map(p => Number(p[1])).filter(v => v > 0);
+  const cleanPts = points.filter(p => Array.isArray(p) && Number(p[1]) > 0).map(p => [Number(p[0] || 0), Number(p[1])]);
+  const vals = cleanPts.map(p => p[1]);
   if (vals.length < 2) return `<div class="chart-empty">Data grafik belum cukup</div>`;
 
   const W = opts.W || 400, H = opts.H || 215, padT = 16, padB = 16;
@@ -1825,7 +1845,12 @@ function renderFomoLineChart(points, livePrice, levels = [], opts = {}) {
   }
   const range = (maxV - minV) || (minV * 0.05) || 1e-9;
   const yOf = v => padT + plotH - ((v - minV) / range) * plotH;
-  const xOf = i => 6 + (i / (vals.length - 1)) * (W - 12);
+  const t0 = cleanPts[0][0], t1 = cleanPts[cleanPts.length - 1][0];
+  const useTimeAxis = t0 > 0 && t1 > t0;
+  const tSpan = useTimeAxis ? (t1 - t0) : 1;
+  const xOf = i => useTimeAxis
+    ? (6 + ((cleanPts[i][0] - t0) / tSpan) * (W - 12))
+    : (6 + (i / (vals.length - 1)) * (W - 12));
 
   const isUp = vals[vals.length - 1] >= vals[0];
   const strokeCol = isUp ? '#21c95e' : '#ff622e';
@@ -1899,23 +1924,24 @@ function renderChartMarkup(a, chartId = 'side') {
     CHART_HOVER_CTX[chartId] = null;
     const res = CHART_TF === '5m' ? '5m' : '15m';
     return pool
-      ? `<iframe src="https://www.geckoterminal.com/solana/pools/${encodeURIComponent(pool)}?embed=1&info=0&swaps=0&grayscale=0&light_chart=0&chart_type=price&resolution=${res}" loading="lazy"></iframe>`
+      ? `<iframe src="https://www.geckoterminal.com/solana/pools/${encodeURIComponent(pool)}?embed=1&info=0&swaps=0&grayscale=0&light_chart=0&chart_type=price&resolution=${res}" loading="lazy" referrerpolicy="no-referrer" sandbox="allow-scripts allow-same-origin"></iframe>`
       : `<div class="chart-empty">Pool address belum tersedia — klik Re-Audit atau Buka di GMGN.</div>`;
   }
+  const isNarrowM = typeof window !== 'undefined' && window.innerWidth <= 520;
   if (CHART_MODE === 'line') {
     LAST_CHART_SIG[chartId] = `${a.address}|line|${CHART_TF}|${liveP}|${cd.pts.length}|${lvlSig}`;
     return renderFomoLineChart(cd.pts, liveP, cd.levels, {
       chartId,
-      W: chartId === 'modal' ? 1040 : 400,
-      H: chartId === 'modal' ? 520 : 215,
+      W: chartId === 'modal' ? (isNarrowM ? 420 : 1040) : 400,
+      H: chartId === 'modal' ? (isNarrowM ? 460 : 520) : 215,
     });
   }
   LAST_CHART_SIG[chartId] = `${a.address}|candle|${CHART_TF}|${liveP}|${cd.ohlcv.length}|${lvlSig}`;
   return renderNativeCandleChart(cd.ohlcv, liveP, cd.levels, {
     chartId,
     tf: CHART_TF,
-    W: chartId === 'modal' ? 1040 : 380,
-    H: chartId === 'modal' ? 520 : 220,
+    W: chartId === 'modal' ? (isNarrowM ? 420 : 1040) : 380,
+    H: chartId === 'modal' ? (isNarrowM ? 460 : 520) : 220,
     fallbackPts: cd.pts,
   });
 }
@@ -2010,6 +2036,7 @@ function switchTab(t) {
   if (t === 'rejected') t = 'logs';
   ACTIVE_TAB = t;
   MANUAL_INSPECT_MODE = false;
+  MANUAL_AUDIT = null;
   CALC_USD_OVERRIDE = null;
   CHART_HOVER_CTX.side = null;
   LAST_LEFT_KEY = '';
@@ -2063,7 +2090,7 @@ function renderTokenTable(list, mode) {
     const band = `${fmtUsd(s.mc_min || 250000)}–${fmtUsd(s.mc_max || 15000000)}`;
     const msgMap = {
       signals: `Belum ada sinyal Mid-Cap (${band}) yang lolos 5 lapis & belum masuk Paper saat ini.`,
-      armed: 'Antrean Siap Bidik kosong. Koin Mid-Cap yang lolos 5 lapis saat masih pullback akan dipantau otomatis tiap 18 detik menunggu candle 5m hijau.',
+      armed: 'Antrean Siap Bidik kosong. Koin Mid-Cap yang lolos 5 lapis saat masih pullback akan dipantau otomatis tiap 22 detik menunggu candle 5m hijau.',
       watchlist: 'Watchlist kosong. Koin Mid-Cap aman yang sedang menunggu volume/arus beli/bensin akan muncul di sini dan dipantau otomatis tiap 30 detik.',
       history: 'Riwayat kosong. Token kedaluwarsa, Batal Bidik, posisi Paper selesai, atau yang kamu arsipkan (×) akan muncul di sini.',
     };
@@ -2486,7 +2513,7 @@ function renderPaperView() {
         <div class="muted num" style="font-size:10.5px;margin-top:2px;">Modal ${fmtUsd(sum.starting_budget)}</div>
       </div>
       <div class="pkpi">
-        <div class="kl">Net PnL (Net Fee)</div>
+        <div class="kl">Total Net PnL</div>
         <div class="kv num ${pnlCls}" id="pkPnl">${fmtSignedUsd(sum.net_pnl_usd)}</div>
         <div class="muted num" id="pkPnlPct" style="font-size:10.5px;margin-top:2px;">${sum.net_pnl_pct>=0?'+':''}${Number(sum.net_pnl_pct||0).toFixed(1)}%</div>
       </div>
@@ -2514,7 +2541,7 @@ function renderPaperView() {
     if (allTrades.length > 0 && rawQ && !isSolCa(rawQ)) {
       html += `<div class="panel-table"><div class="empty-box"><b>Tidak Ditemukan</b><span>Tidak ada posisi Paper Trade yang cocok dengan "${esc(rawQ)}".</span></div></div>`;
     } else {
-      html += `<div class="panel-table"><div class="empty-box"><b>Belum Ada Posisi Paper Trade V4.3</b><span>Posisi Mid-Cap simulasi $${s.scout_size_usd} otomatis terbuka saat sinyal lolos ke <b>Entry Siap</b> (dan langsung keluar dari daftar Entry Siap), atau klik tombol <b>Simulasi Paper</b> di panel kanan.</span></div></div>`;
+      html += `<div class="panel-table"><div class="empty-box"><b>Belum Ada Posisi Paper Trade V4.3.3</b><span>Posisi Mid-Cap simulasi $${s.scout_size_usd} otomatis terbuka saat sinyal lolos ke <b>Entry Siap</b> (dan langsung keluar dari daftar Entry Siap), atau klik tombol <b>Simulasi Paper</b> di panel kanan.</span></div></div>`;
     }
   } else {
     const trParts = [];
@@ -2627,12 +2654,20 @@ function renderPaperView() {
       </div>`;
   }
 
+  const fmtAnaPnl = r => {
+    const base = `<span class="${r.net_pnl_usd>=0?'up':'dn'}" style="font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</span>`;
+    if (r.open > 0 && Number.isFinite(Number(r.unrealized_pnl_usd))) {
+      const up = Number(r.unrealized_pnl_usd);
+      return `${base}<div class="muted" style="font-size:10px;font-weight:500;">open ${fmtSignedUsd(up)}</div>`;
+    }
+    return base;
+  };
   const srcRows = (ana.by_source || []).map(r => `
     <tr>
       <td style="padding:6px 8px;font-weight:600;">${esc(r.source)}</td>
       <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L${r.open ? ` · ${r.open} open` : ''})</td>
       <td class="r num" style="padding:6px 8px;">${r.win_rate_pct}%</td>
-      <td class="r num ${r.net_pnl_usd>=0?'up':'dn'}" style="padding:6px 8px;font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</td>
+      <td class="r num" style="padding:6px 8px;">${fmtAnaPnl(r)}</td>
       <td class="r num up" style="padding:6px 8px;">${r.best_mult}x</td>
     </tr>`).join('');
   const scoreRows = (ana.by_score || []).map(r => `
@@ -2640,14 +2675,14 @@ function renderPaperView() {
       <td style="padding:6px 8px;font-weight:700;">Skor ${esc(r.tier)}</td>
       <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L${r.open ? ` · ${r.open} open` : ''})</td>
       <td class="r num" style="padding:6px 8px;">${r.win_rate_pct}%</td>
-      <td class="r num ${r.net_pnl_usd>=0?'up':'dn'}" style="padding:6px 8px;font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</td>
+      <td class="r num" style="padding:6px 8px;">${fmtAnaPnl(r)}</td>
     </tr>`).join('');
   const mcTierRows = (ana.by_mc_tier || []).map(r => `
     <tr>
       <td style="padding:6px 8px;font-weight:700;">${esc(r.tier)}</td>
       <td class="r num" style="padding:6px 8px;">${r.total} (${r.wins}W/${r.losses}L${r.open ? ` · ${r.open} open` : ''})</td>
       <td class="r num" style="padding:6px 8px;">${r.win_rate_pct}%</td>
-      <td class="r num ${r.net_pnl_usd>=0?'up':'dn'}" style="padding:6px 8px;font-weight:700;">${fmtSignedUsd(r.net_pnl_usd)}</td>
+      <td class="r num" style="padding:6px 8px;">${fmtAnaPnl(r)}</td>
       <td class="r num up" style="padding:6px 8px;">${r.best_mult}x</td>
     </tr>`).join('');
   const exitRows = (ana.exit_breakdown || []).map(r => `
@@ -2660,27 +2695,27 @@ function renderPaperView() {
   html += `
     <div class="analytics-grid">
       <div class="ana-card">
-        <h3><span>Analitik Sumber Sinyal</span><span class="muted" style="font-size:11px;font-weight:500;">Win-Rate & Net PnL</span></h3>
+        <h3><span>Analitik Sumber Sinyal</span><span class="muted" style="font-size:11px;font-weight:500;">Win-Rate & Realized PnL</span></h3>
         <div class="table-scroll">
-        ${srcRows ? `<table><thead><tr><th style="padding:5px 8px;">Sumber</th><th class="r" style="padding:5px 8px;">Trade</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">PnL</th><th class="r" style="padding:5px 8px;">Peak</th></tr></thead><tbody>${srcRows}</tbody></table>` : '<div class="muted" style="font-size:12px;">Menunggu data posisi Paper Trade…</div>'}
+        ${srcRows ? `<table><thead><tr><th style="padding:5px 8px;">Sumber</th><th class="r" style="padding:5px 8px;">Trade</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">Realized PnL</th><th class="r" style="padding:5px 8px;">Peak</th></tr></thead><tbody>${srcRows}</tbody></table>` : '<div class="muted" style="font-size:12px;">Menunggu data posisi Paper Trade…</div>'}
         </div>
       </div>
       <div class="ana-card">
-        <h3><span>Performa per Skor Audit</span><span class="muted" style="font-size:11px;font-weight:500;">Kalibrasi V4.3</span></h3>
+        <h3><span>Performa per Skor Audit</span><span class="muted" style="font-size:11px;font-weight:500;">Kalibrasi V4.3.3</span></h3>
         <div class="table-scroll">
-        <table><thead><tr><th style="padding:5px 8px;">Tier</th><th class="r" style="padding:5px 8px;">Jml</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">PnL</th></tr></thead><tbody>${scoreRows}</tbody></table>
+        <table><thead><tr><th style="padding:5px 8px;">Tier</th><th class="r" style="padding:5px 8px;">Jml</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">Realized PnL</th></tr></thead><tbody>${scoreRows}</tbody></table>
         </div>
       </div>
       <div class="ana-card">
         <h3><span>Performa per Tier MC</span><span class="muted" style="font-size:11px;font-weight:500;">Kalibrasi Ukuran Mid-Cap</span></h3>
         <div class="table-scroll">
-        <table><thead><tr><th style="padding:5px 8px;">Tier MC</th><th class="r" style="padding:5px 8px;">Trade</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">PnL</th><th class="r" style="padding:5px 8px;">Peak</th></tr></thead><tbody>${mcTierRows}</tbody></table>
+        <table><thead><tr><th style="padding:5px 8px;">Tier MC</th><th class="r" style="padding:5px 8px;">Trade</th><th class="r" style="padding:5px 8px;">WR</th><th class="r" style="padding:5px 8px;">Realized PnL</th><th class="r" style="padding:5px 8px;">Peak</th></tr></thead><tbody>${mcTierRows}</tbody></table>
         </div>
       </div>
       <div class="ana-card">
         <h3><span>Breakdown Alasan Close</span><span class="muted" style="font-size:11px;font-weight:500;">Evaluasi Exit</span></h3>
         <div class="table-scroll">
-        ${exitRows ? `<table><thead><tr><th style="padding:5px 8px;">Alasan Close</th><th class="r" style="padding:5px 8px;">Jml</th><th class="r" style="padding:5px 8px;">Net PnL</th></tr></thead><tbody>${exitRows}</tbody></table>` : '<div class="muted" style="font-size:12px;">Belum ada posisi tertutup…</div>'}
+        ${exitRows ? `<table><thead><tr><th style="padding:5px 8px;">Alasan Close</th><th class="r" style="padding:5px 8px;">Jml</th><th class="r" style="padding:5px 8px;">Realized PnL</th></tr></thead><tbody>${exitRows}</tbody></table>` : '<div class="muted" style="font-size:12px;">Belum ada posisi tertutup…</div>'}
         </div>
       </div>
     </div>
@@ -2692,11 +2727,12 @@ function renderPaperView() {
 function renderLogsView() {
   const logs = STATE.logs || [];
   const cs = STATE.cli_stats || {};
+  const pf = STATE.price_feed || {};
   return `
     <div class="log-panel">
       <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px;flex-wrap:wrap;gap:6px;">
-        <span style="font-weight:700;">Aktivitas Radar Real-Time V4.3 (Mid-Cap)</span>
-        <span class="muted mono" style="font-size:11.5px;">Scan #${STATE.scan_count} · Queue ${STATE.queue_len || 0} · GMGN ${cs.total_calls || 0} (cache ${cs.cache_hits || 0}, err ${cs.failed_calls || 0}) · Ticks ${STATE.price_feed.total_ticks}</span>
+        <span style="font-weight:700;">Aktivitas Radar Real-Time V4.3.3 (Mid-Cap)</span>
+        <span id="logHeaderStats" class="muted mono" style="font-size:11.5px;">Scan #${STATE.scan_count || 0} · Queue ${STATE.queue_len || 0} · GMGN ${cs.total_calls || 0} (cache ${cs.cache_hits || 0}, err ${cs.failed_calls || 0}) · Ticks ${pf.total_ticks || 0}</span>
       </div>
       <div class="log-feed" id="logFeedBox">
         ${logs.map(l => `<div class="log-item log-${esc(l.level)}">[${fmtTime(l.ts)}] ${esc(l.msg)}</div>`).join('')}
@@ -2708,7 +2744,8 @@ function computeLeftKey() {
   if (!STATE) return '';
   let extra = '';
   if (ACTIVE_TAB === 'logs') {
-    extra = `|${STATE.scan_count || 0}|${STATE.queue_len || 0}|${STATE.price_feed ? STATE.price_feed.total_ticks : 0}|${(STATE.logs || []).length}`;
+    const firstTs = (STATE.logs && STATE.logs[0]) ? STATE.logs[0].ts : 0;
+    extra = `|${STATE.scan_count || 0}|${STATE.queue_len || 0}|${(STATE.logs || []).length}|${firstTs}`;
   } else if (ACTIVE_TAB === 'armed') {
     extra = '|' + (STATE.armed || []).map(a => `${a.address}:${(a.detail && a.detail.sniper_note) || ''}`).join(',');
   } else if (ACTIVE_TAB === 'paper') {
@@ -2716,7 +2753,7 @@ function computeLeftKey() {
     const openSig = (STATE.paper_trades || []).filter(t => t.status === 'OPEN').map(t =>
       `${t.id}:${(t.events_log || []).length}:${Number(t.sl_price || 0).toPrecision(5)}:${Number(t.trailing_stop_price || 0).toPrecision(5)}:${t.tp1_hit || 0}:${t.tp2_hit || 0}:${t.soft_bep_hit || 0}`
     ).join(',');
-    extra = `|ev:${[...EXPANDED_PAPER_IDS].sort((a, b) => a - b).join(',')}|eq:${Number(ps.current_equity || 0).toFixed(2)}|dd:${ps.max_drawdown_pct || 0}|bm:${ps.best_mult || 1}|o:${openSig}`;
+    extra = `|ev:${[...EXPANDED_PAPER_IDS].sort((a, b) => a - b).join(',')}|cl:${ps.closed_count || 0}|op:${ps.open_count || 0}|o:${openSig}`;
   }
   return `${STATE.state_rev}|${ACTIVE_TAB}|${SELECTED_CA || ''}|${document.getElementById('sortBy')?.value || ''}|${(document.getElementById('globalSearch')?.value || '').trim()}${extra}`;
 }
@@ -2749,7 +2786,7 @@ async function ensureKline(addr, tf = CHART_TF) {
     KLINE_INFLIGHT.add(key);
     try {
       const r = await fetch('/api/kline?address=' + encodeURIComponent(addr) + '&tf=' + encodeURIComponent(normTf), { cache: 'no-store' });
-      const d = await r.json();
+      const d = r.ok ? await safeJson(r) : { ok: false };
       if (d.ok) {
         const hasNewOhlcv = !!(d.ohlcv && d.ohlcv.length > 0);
         const hasNewPts = !!(d.points && d.points.length > 0);
@@ -2931,7 +2968,9 @@ function getChartData(a) {
 function openChartModal() {
   const a = findAudit(SELECTED_CA);
   if (!a) { showToast('Pilih token terlebih dahulu.'); return; }
+  LAST_MODAL_TRIGGER = document.activeElement;
   CHART_MODAL_OPEN = true;
+  MODAL_CA = a.address;
   MODAL_TV_KEY = '';
   CHART_HOVER_CTX.side = null;
   CHART_HOVER_CTX.modal = null;
@@ -2943,18 +2982,23 @@ function openChartModal() {
 
 function closeChartModal() {
   CHART_MODAL_OPEN = false;
+  MODAL_CA = null;
   MODAL_TV_KEY = '';
   CHART_HOVER_CTX.modal = null;
   const bg = document.getElementById('chartModal');
   if (bg) bg.style.display = 'none';
   const box = document.getElementById('chartModalBox');
   if (box) box.innerHTML = '';
+  if (LAST_MODAL_TRIGGER && typeof LAST_MODAL_TRIGGER.focus === 'function') {
+    try { LAST_MODAL_TRIGGER.focus(); } catch (e) {}
+  }
+  LAST_MODAL_TRIGGER = null;
 }
 
 function renderChartModal(forceCanvas = false) {
   if (!CHART_MODAL_OPEN) return;
   const box = document.getElementById('chartModalBox');
-  const a = findAudit(SELECTED_CA);
+  const a = findAudit(MODAL_CA || SELECTED_CA);
   if (!box || !a) { closeChartModal(); return; }
 
   const d = a.detail || {};
@@ -3127,7 +3171,7 @@ function patchInspectorLive(a, flashDir = 0, rebuildChart = true) {
       if (cf) cf.innerHTML = renderChartMarkup(a, 'side');
     }
   }
-  if (CHART_MODAL_OPEN) patchChartModalLive(a, flashDir, rebuildChart);
+  if (CHART_MODAL_OPEN && (!MODAL_CA || MODAL_CA === a.address)) patchChartModalLive(a, flashDir, rebuildChart);
   // Live-patch Quick Position Calculator (SOL/Token/Risk/TP) without stealing .calc-input focus!
   const calcSolLbl = document.getElementById('calcSolLbl');
   const calcSolVal = document.getElementById('calcSolVal');
@@ -3186,11 +3230,12 @@ function renderInspector(forceMount = false) {
   }
 
   if (!a) {
+    if (CHART_MODAL_OPEN) closeChartModal();
     MOUNTED_TOP_KEY = '';
     MOUNTED_SUB_KEY = '';
-    const tabNames = { signals: 'Entry Siap', armed: 'Siap Bidik', watchlist: 'Watchlist', rejected: 'Dicoret', history: 'Riwayat', paper: 'Paper Trade', logs: 'Log' };
+    const tabNames = { signals: 'Entry Siap', armed: 'Siap Bidik', watchlist: 'Watchlist', history: 'Riwayat', paper: 'Paper Trade', logs: 'Log' };
     const lbl = tabNames[ACTIVE_TAB] || ACTIVE_TAB;
-    pane.innerHTML = `<div class="fomo-card"><div class="empty-box"><b>Tab ${esc(lbl)} Kosong</b><span>Belum ada token aktif di tab ini pada mode sekarang. Pilih tab lain, atau tempel CA Solana di kotak atas untuk Mode Inspeksi Manual.</span></div></div>`;
+    pane.innerHTML = `<div class="fomo-card"><div class="empty-box"><b>Tab ${esc(lbl)} Kosong</b><span>Belum ada token aktif di tab ini. Pilih tab lain, atau tempel CA Solana di kotak atas untuk Mode Inspeksi Manual.</span></div></div>`;
     return;
   }
 
@@ -3317,9 +3362,19 @@ function renderInspector(forceMount = false) {
         </a>
 
         <div class="social-row">
-          ${a.in_paper
-            ? `<button class="social-btn" style="color:var(--green);border-color:rgba(33,201,94,0.4);" onclick="switchTab('paper')">Aktif di Paper →</button>`
-            : (a.verdict !== 'REJECTED' ? `<button class="social-btn" style="color:var(--green);border-color:rgba(33,201,94,0.3);" data-ca="${esc(a.address)}" onclick="openPaper(this.dataset.ca)">Simulasi Paper $${scoutUsd}</button>` : '')}
+          ${(() => {
+            const expLow = String(a.expired_reason || '').trim().toLowerCase();
+            const holdUp = String(a.hold_tag || d.hold_tag || '').trim().toUpperCase();
+            const canPaper = a.verdict !== 'REJECTED'
+              && a.source_tag !== 'free_fallback'
+              && !d.deferred_security
+              && !d.fail_closed
+              && holdUp !== 'DATA KURANG'
+              && !(a.verdict === 'EXPIRED' && (expLow.startsWith('dicoret') || expLow.startsWith('batal bidik: lp')));
+            if (a.in_paper) return `<button class="social-btn" style="color:var(--green);border-color:rgba(33,201,94,0.4);" onclick="switchTab('paper')">Aktif di Paper →</button>`;
+            if (canPaper) return `<button class="social-btn" style="color:var(--green);border-color:rgba(33,201,94,0.3);" data-ca="${esc(a.address)}" onclick="openPaper(this.dataset.ca)">Simulasi Paper $${scoutUsd}</button>`;
+            return `<button class="social-btn" style="opacity:0.55;cursor:not-allowed;" disabled title="Token ini belum lolos audit penuh atau dicoret — klik Re-Audit dulu">Paper Tidak Tersedia</button>`;
+          })()}
           ${xLink ? `<a class="social-btn" href="${esc(xLink)}" target="_blank" rel="noopener noreferrer">X Twitter</a>` : ''}
         </div>
 
@@ -3330,7 +3385,7 @@ function renderInspector(forceMount = false) {
           <a class="ql-btn" href="${esc(xSearch)}" target="_blank" rel="noopener noreferrer" title="Cari sebutan CA ini di X/Twitter">Cari di X</a>
         </div>
       </div>`;
-    if (CHART_MODAL_OPEN) renderChartModal(false);
+    if (CHART_MODAL_OPEN && (!MODAL_CA || MODAL_CA === a.address)) renderChartModal(false);
   } else {
     patchInspectorLive(a, 0);
   }
@@ -3364,7 +3419,7 @@ function renderInspector(forceMount = false) {
     if (a.verdict === 'SCOUT_PASS' && a.entry_stage === 'ARMED') {
       sniperHtml = `
         <div class="sniper-banner armed">
-          <div><b>SIAP BIDIK</b><div id="inspSniperNote" style="font-size:11.5px;margin-top:2px;">${esc(d.sniper_note || 'Memantau pantulan candle 5m gratis tiap 18 dtk…')}</div></div>
+          <div><b>SIAP BIDIK</b><div id="inspSniperNote" style="font-size:11.5px;margin-top:2px;">${esc(d.sniper_note || 'Memantau pantulan candle 5m gratis tiap 22 dtk…')}</div></div>
           <button class="btn-soft-green" style="height:28px;padding:0 10px;font-size:11.5px;flex-shrink:0;" data-ca="${esc(a.address)}" onclick="forceTriggerSniper(this.dataset.ca)">Picu Entry</button>
         </div>`;
     } else if (a.verdict === 'SCOUT_PASS' && a.entry_stage === 'ENTRY_TRIGGERED') {
@@ -3444,7 +3499,7 @@ function renderInspector(forceMount = false) {
         ${timingRow}
         ${effSlP && a.verdict !== 'REJECTED' ? `
           <div class="ladder">
-            <div class="lad-item"><div class="ll">${openPt ? 'Entry Paper Aktif ($' + Number(openPt.initial_usd || 0).toFixed(0) + ')' : ('Zona Entry (' + (plan.sl_source === 'SUPPORT_6H' ? 'Support 6j' : 'Support 12j') + ')')}</div><div class="lv mono">${openPt ? fmtPrice(openPt.entry_price) + ' (' + fmtUsd(openPt.entry_mc) + ')' : fmtPrice(plan.entry_low) + ' – ' + fmtPrice(plan.entry_high)}</div></div>
+            <div class="lad-item"><div class="ll">${openPt ? 'Entry Paper Aktif ($' + Number(openPt.initial_usd || 0).toFixed(0) + ')' : ('Zona Entry (' + (plan.sl_source === 'SUPPORT_6H' ? 'Support 6j' : (plan.sl_source === 'SUPPORT_12H' ? 'Support 12j' : 'SL Tetap')) + ')')}</div><div class="lv mono">${openPt ? fmtPrice(openPt.entry_price) + ' (' + fmtUsd(openPt.entry_mc) + ')' : fmtPrice(plan.entry_low) + ' – ' + fmtPrice(plan.entry_high)}</div></div>
             <div class="lad-item"><div class="ll ${slAboveEntry ? 'up' : 'dn'}">${slAboveEntry ? `SL BEP Bersih (+${slBepGainPct}% · ${slTagTxt})` : `Cut Loss Wajib (-${slPct}% · ${slTagTxt})`}</div><div class="lv mono ${slAboveEntry ? 'up' : 'dn'}">&lt; ${fmtPrice(effSlP)} (${fmtUsd(effSlMc)})</div></div>
             <div class="lad-item"><div class="ll up">TP1 · ${tp1Fmt}x · Jual 50% + BEP${tpTagTxt}</div><div class="lv mono up">${fmtPrice(effTp1P)} (${fmtUsd(effTp1Mc)})</div></div>
             <div class="lad-item"><div class="ll up">TP2 · ${tp2Fmt}x · Jual 25% + Trailing</div><div class="lv mono up">${fmtPrice(effTp2P)} (${fmtUsd(effTp2Mc)})</div></div>
@@ -3523,7 +3578,7 @@ function updateQuotaChip(rl) {
   if ((rl.cooldown_sec || 0) > 0) {
     chip.classList.add('cooldown');
     lbl.textContent = 'GMGN Cooldown';
-    txt.textContent = `${rl.cooldown_sec}d`;
+    txt.textContent = `${rl.cooldown_sec}dtk`;
   } else {
     chip.classList.remove('cooldown');
     lbl.textContent = 'GMGN';
@@ -3663,14 +3718,14 @@ function applyDeltaPacket(pkt) {
     }
   };
   const manualList = Object.values(STATE.manual_audits || {});
-  if (MANUAL_AUDIT && MANUAL_AUDIT.address) manualList.push(MANUAL_AUDIT);
+  if (MANUAL_INSPECT_MODE && MANUAL_AUDIT && MANUAL_AUDIT.address) manualList.push(MANUAL_AUDIT);
   addPool(STATE.signals);
   addPool(STATE.armed);
   addPool(STATE.watchlist);
   if (MANUAL_INSPECT_MODE) addPool(manualList, true);
   addPool(manualList.filter(a => a && a.verdict === 'REJECTED'), true);
   addPool(STATE.history);
-  addPool(manualList, true);
+  addPool(manualList, false);
   addPool(Object.values(STATE.paper_audits || {}));
   let paperTouched = false;
   let selPatched = false;
@@ -3690,7 +3745,6 @@ function applyDeltaPacket(pkt) {
       if (u.c5 !== null && u.c5 !== undefined) a.live_chg_5m = u.c5;
       if (u.c1 !== null && u.c1 !== undefined) a.live_chg_1h = u.c1;
       if (u.c6 !== null && u.c6 !== undefined) a.live_chg_6h = u.c6;
-      if (u.side) { a.last_trade_side = u.side; a.last_trade_sol = u.sol || 0; }
       const baseP = a.signal_price || a.price || 0;
       if (baseP > 0) a.live_delta_pct = Math.round(((u.p / baseP) - 1) * 1000) / 10;
       if (Array.isArray(a.spark)) {
@@ -3824,19 +3878,20 @@ function applyDeltaPacket(pkt) {
     const liveDdUsd = Math.max(0, livePeak - eq);
     const liveDdPct = livePeak > 0 ? Math.min(100, (liveDdUsd / livePeak) * 100) : 0;
     const effMaxDdPct = Math.max(Number(STATE.paper_summary.max_drawdown_pct || 0), liveDdPct);
+    const effDdRnd = Number(effMaxDdPct.toFixed(1));
     const effMaxDdUsd = Math.max(Number(STATE.paper_summary.max_drawdown_usd || 0), liveDdUsd);
     const ddLim = Number((STATE.paper_summary.live_readiness || {}).max_dd_limit || 25);
-    const ddCls = effMaxDdPct > ddLim ? 'dn' : (effMaxDdPct > 15 ? 'warn' : 'up');
+    const ddCls = effDdRnd > ddLim ? 'dn' : (effDdRnd > 15 ? 'warn' : 'up');
 
     const elEqDd = document.getElementById('eqFootDd');
-    if (elEqDd) elEqDd.innerHTML = `Max DD <b class="${ddCls}">-${effMaxDdPct.toFixed(1)}%</b> (-$${effMaxDdUsd.toFixed(2)})`;
+    if (elEqDd) elEqDd.innerHTML = `Max DD <b class="${ddCls}">-${effDdRnd.toFixed(1)}%</b> (-$${effMaxDdUsd.toFixed(2)})`;
     const elRdDd = document.getElementById('rdMaxDd');
     const elRdSub = document.getElementById('rdMaxDdSub');
     const elRdChk = document.getElementById('rdDdChk');
-    if (elRdDd) { elRdDd.textContent = `-${effMaxDdPct.toFixed(1)}%`; elRdDd.className = `rv num ${ddCls}`; }
+    if (elRdDd) { elRdDd.textContent = `-${effDdRnd.toFixed(1)}%`; elRdDd.className = `rv num ${ddCls}`; }
     if (elRdSub) elRdSub.textContent = `Puncak turun -$${effMaxDdUsd.toFixed(2)}`;
     if (elRdChk) {
-      const ok = Number(effMaxDdPct.toFixed(1)) <= ddLim;
+      const ok = effDdRnd <= ddLim;
       elRdChk.className = `r-chk ${ok ? 'ok' : 'bad'}`;
       elRdChk.textContent = `${ok ? '✓' : '✕'} DD ≤ ${ddLim}%`;
     }
@@ -3855,37 +3910,63 @@ function applyDeltaPacket(pkt) {
       }
     }
   }
+  if (ACTIVE_TAB === 'logs') {
+    const lh = document.getElementById('logHeaderStats');
+    const cs = STATE.cli_stats || {};
+    if (lh) lh.textContent = `Scan #${STATE.scan_count || 0} · Queue ${STATE.queue_len || 0} · GMGN ${cs.total_calls || 0} (cache ${cs.cache_hits || 0}, err ${cs.failed_calls || 0}) · Ticks ${pf.total_ticks || (STATE.price_feed || {}).total_ticks || 0}`;
+  }
 }
 
-function startSSE() {
-  if (SSE_SRC) { try { SSE_SRC.close(); } catch (e) {} }
+function stopSSE() {
   clearTimeout(SSE_RETRY_TM);
+  SSE_RETRY_TM = null;
+  if (SSE_SRC) { try { SSE_SRC.close(); } catch (e) {} SSE_SRC = null; }
+}
+function startSSE() {
+  stopSSE();
+  if (document.hidden) return;
   try {
-    SSE_SRC = new EventSource('/api/stream');
-    SSE_SRC.onopen = () => {
+    const src = new EventSource('/api/stream');
+    SSE_SRC = src;
+    src.onopen = () => {
+      if (SSE_SRC !== src) return;
+      SSE_RETRY_MS = 2000;
       const dot = document.getElementById('sseDot');
-      if (dot) dot.style.background = 'var(--green)';
+      if (dot && STATE) dot.style.background = 'var(--green)';
     };
-    SSE_SRC.addEventListener('delta', ev => {
+    src.addEventListener('delta', ev => {
+      if (SSE_SRC !== src) return;
       try { applyDeltaPacket(JSON.parse(ev.data)); } catch (e) {}
     });
-    SSE_SRC.onerror = () => {
-      const dot = document.getElementById('sseDot');
-      if (dot) dot.style.background = 'var(--yellow)';
-      try { SSE_SRC.close(); } catch (e) {}
+    src.onerror = () => {
+      try { src.close(); } catch (e) {}
+      if (SSE_SRC !== src) return;
       SSE_SRC = null;
+      const dot = document.getElementById('sseDot');
+      if (dot) dot.style.background = STATE ? 'var(--yellow)' : 'var(--red)';
+      if (document.hidden) return;
+      const jitter = Math.floor(Math.random() * 600);
+      const waitMs = SSE_RETRY_MS + jitter;
+      SSE_RETRY_MS = Math.min(30000, SSE_RETRY_MS * 2);
       clearTimeout(SSE_RETRY_TM);
-      SSE_RETRY_TM = setTimeout(startSSE, 3000);
+      SSE_RETRY_TM = setTimeout(startSSE, waitMs);
     };
   } catch (e) {}
 }
-window.addEventListener('beforeunload', () => {
-  clearTimeout(SSE_RETRY_TM);
-  if (SSE_SRC) { try { SSE_SRC.close(); } catch (e) {} SSE_SRC = null; }
+document.addEventListener('visibilitychange', () => {
+  if (document.hidden) {
+    stopSSE();
+  } else {
+    SSE_RETRY_MS = 2000;
+    pollState(true);
+    startSSE();
+  }
 });
+window.addEventListener('beforeunload', stopSSE);
 
 // ---- API Actions ----
 async function pollState(force = false) {
+  if (!force && document.hidden) return;
   if (POLLING) {
     if (force) {
       POLL_PENDING = true;
@@ -3903,9 +3984,26 @@ async function pollState(force = false) {
         const r = await fetch('/api/state' + qs, { cache: 'no-store' });
         if (r.ok) {
           STATE = await r.json();
+          INIT_LOAD_FAILED = false;
+          const dot = document.getElementById('sseDot');
+          if (dot && SSE_SRC) dot.style.background = 'var(--green)';
           renderAll();
+        } else if (!STATE) {
+          INIT_LOAD_FAILED = true;
+          const dot = document.getElementById('sseDot');
+          const ft = document.getElementById('feedTxt');
+          if (dot) dot.style.background = 'var(--red)';
+          if (ft) ft.textContent = `Err HTTP ${r.status}`;
         }
-      } catch (e) {}
+      } catch (e) {
+        if (!STATE) {
+          INIT_LOAD_FAILED = true;
+          const dot = document.getElementById('sseDot');
+          const ft = document.getElementById('feedTxt');
+          if (dot) dot.style.background = 'var(--red)';
+          if (ft) ft.textContent = 'Offline';
+        }
+      }
       batchWaiters.forEach(fn => fn());
     } while (POLL_PENDING);
     POLLING = false;
@@ -3919,16 +4017,32 @@ function inspectTrendingChip(ca) {
   runManualAudit(ca, true);
 }
 
+function cacheAuditKlineIfValid(ca, auditObj) {
+  const k15 = auditObj && auditObj.detail && auditObj.detail.kline_15m;
+  if (!k15) return;
+  const hasOhlcv = Array.isArray(k15.ohlcv) && k15.ohlcv.length > 0;
+  const hasPts = Array.isArray(k15.points) && k15.points.length > 0;
+  if (!hasOhlcv && !hasPts) return;
+  putKlineCache(`${ca}:15m`, {
+    points: k15.points || [], ohlcv: k15.ohlcv || [], summary: k15.summary || '',
+    support_12h: Number(k15.support_12h || 0), resistance_12h: Number(k15.resistance_12h || 0),
+    trend_12h: k15.trend_12h || '', change_12h_pct: Number(k15.change_12h_pct || 0), ts: Date.now(),
+  });
+}
+
 async function runManualAudit(forcedCa, isExternal = true) {
   const ca = (forcedCa || document.getElementById('globalSearch').value || '').trim();
   if (!ca) return;
+  const lockKey = 'audit:' + ca;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   const reqId = ++AUDIT_REQ_SEQ;
   showToast('Membedah on-chain ' + shortCa(ca) + '…');
   try {
     const r = await postJson('/api/audit', { address: ca });
-    const d = await r.json();
+    const d = await safeJson(r);
     if (reqId !== AUDIT_REQ_SEQ) return;
-    if (!d.ok) { showToast('Gagal: ' + (d.error || 'Error')); return; }
+    if (!r.ok || !d.ok) { showToast('Gagal: ' + (d.error || 'Error')); return; }
     MANUAL_AUDIT = d.audit;
     SELECTED_CA = d.audit.address;
     MANUAL_INSPECT_MODE = !!isExternal;
@@ -3936,14 +4050,7 @@ async function runManualAudit(forcedCa, isExternal = true) {
     CHART_HOVER_CTX.side = null;
     if (d.audit.verdict === 'REJECTED') INSPECT_SUBTAB = 'forensics';
     notifyFocus(SELECTED_CA);
-    if (d.audit.detail && d.audit.detail.kline_15m) {
-      const k15 = d.audit.detail.kline_15m;
-      putKlineCache(`${SELECTED_CA}:15m`, {
-        points: k15.points || [], ohlcv: k15.ohlcv || [], summary: k15.summary || '',
-        support_12h: Number(k15.support_12h || 0), resistance_12h: Number(k15.resistance_12h || 0),
-        trend_12h: k15.trend_12h || '', change_12h_pct: Number(k15.change_12h_pct || 0), ts: Date.now(),
-      });
-    }
+    cacheAuditKlineIfValid(SELECTED_CA, d.audit);
     if (d.fallback) {
       showToast(`Preview Gratis (GMGN Cooldown): ${d.audit.symbol} — data harga & LP live`);
     } else {
@@ -3954,16 +4061,20 @@ async function runManualAudit(forcedCa, isExternal = true) {
     if (reqId !== AUDIT_REQ_SEQ) return;
     renderInspector(true);
   } catch (e) { showToast('Gagal menghubungi server'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function reAuditToken(addr) {
+  const lockKey = 'reaudit:' + addr;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   const reqId = ++AUDIT_REQ_SEQ;
   showToast('Re-Audit on-chain ' + shortCa(addr) + '…');
   try {
     const r = await postJson('/api/re-audit', { address: addr });
-    const d = await r.json();
+    const d = await safeJson(r);
     if (reqId !== AUDIT_REQ_SEQ) return;
-    if (d.ok) {
+    if (r.ok && d.ok) {
       const targetCa = d.audit.address;
       MANUAL_AUDIT = d.audit;
       SELECTED_CA = targetCa;
@@ -3987,14 +4098,7 @@ async function reAuditToken(addr) {
       }
       // Hold MANUAL_INSPECT_MODE=true across pollState so renderAll() cannot clobber SELECTED_CA when filtered/absent
       MANUAL_INSPECT_MODE = true;
-      if (d.audit.detail && d.audit.detail.kline_15m) {
-        const k15 = d.audit.detail.kline_15m;
-        putKlineCache(`${addr}:15m`, {
-          points: k15.points || [], ohlcv: k15.ohlcv || [], summary: k15.summary || '',
-          support_12h: Number(k15.support_12h || 0), resistance_12h: Number(k15.resistance_12h || 0),
-          trend_12h: k15.trend_12h || '', change_12h_pct: Number(k15.change_12h_pct || 0), ts: Date.now(),
-        });
-      }
+      cacheAuditKlineIfValid(targetCa, d.audit);
       showToast(d.fallback
         ? `Preview Gratis (GMGN Cooldown): ${d.audit.symbol}`
         : `Re-Audit selesai: ${d.audit.symbol} (Skor ${d.audit.score}, Aman ${d.audit.safety_score}/Bensin ${d.audit.fuel_score})`);
@@ -4012,17 +4116,22 @@ async function reAuditToken(addr) {
         } else {
           MANUAL_INSPECT_MODE = false;
         }
+        if (!MANUAL_INSPECT_MODE) MANUAL_AUDIT = null;
       }
       renderLeft();
       renderInspector(true);
     } else showToast(d.error || 'Gagal Re-Audit');
   } catch (e) { showToast('Gagal menghubungi server'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function archiveToken(addr) {
+  const lockKey = 'arch:' + addr;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   try {
     const r = await postJson('/api/archive', { address: addr });
-    const d = await r.json().catch(() => ({}));
+    const d = await safeJson(r);
     if (!r.ok || d.ok === false) { showToast(d.error || 'Gagal memindahkan token'); return; }
     if (SELECTED_CA === addr) {
       if (CHART_MODAL_OPEN) closeChartModal();
@@ -4032,13 +4141,17 @@ async function archiveToken(addr) {
     showToast('Dipindahkan ke Riwayat.');
     await pollState(true);
   } catch (e) { showToast('Gagal memindahkan token'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function restoreToken(addr) {
+  const lockKey = 'rest:' + addr;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   try {
     const r = await postJson('/api/restore', { address: addr });
-    const d = await r.json();
-    if (d.ok) {
+    const d = await safeJson(r);
+    if (r.ok && d.ok) {
       if (MANUAL_AUDIT && MANUAL_AUDIT.address === addr) MANUAL_AUDIT = null;
       SELECTED_CA = addr;
       ACTIVE_TAB = 'watchlist';
@@ -4052,13 +4165,17 @@ async function restoreToken(addr) {
       renderInspector(true);
     } else showToast(d.error || 'Gagal memulihkan token');
   } catch (e) { showToast('Gagal memulihkan token'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function forceTriggerSniper(addr) {
+  const lockKey = 'trig:' + addr;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   try {
     const r = await postJson('/api/sniper/force-trigger', { address: addr, open_paper: true });
-    const d = await r.json();
-    if (d.ok) {
+    const d = await safeJson(r);
+    if (r.ok && d.ok) {
       if (MANUAL_AUDIT && MANUAL_AUDIT.address === addr) MANUAL_AUDIT = null;
       SELECTED_CA = addr;
       ACTIVE_TAB = d.paper_trade ? 'paper' : 'signals';
@@ -4075,34 +4192,45 @@ async function forceTriggerSniper(addr) {
       renderInspector(true);
     } else showToast(d.error || 'Gagal memicu entry');
   } catch (e) { showToast('Gagal memicu entry'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function scanNow() {
+  if (ACTION_INFLIGHT.has('scan')) return;
+  ACTION_INFLIGHT.add('scan');
   try {
     const r = await postJson('/api/scan-now', {});
-    const d = await r.json().catch(() => ({}));
+    const d = await safeJson(r);
     if (!r.ok || d.ok === false) { showToast(d.error || 'Gagal memicu scan'); return; }
-    showToast(d.triggered ? 'Scan radar V4.3 Mid-Cap dipicu' : 'Tunggu 15 detik sebelum scan manual lagi');
+    showToast(d.triggered ? 'Scan radar V4.3.3 Mid-Cap dipicu' : 'Tunggu 15 detik sebelum scan manual lagi');
   } catch (e) { showToast('Gagal memicu scan'); }
+  finally { ACTION_INFLIGHT.delete('scan'); }
 }
 
 async function togglePause() {
+  if (ACTION_INFLIGHT.has('pause')) return;
+  ACTION_INFLIGHT.add('pause');
   try {
     const r = await postJson('/api/pause', {});
     if (!r.ok) { showToast('Gagal mengubah status jeda radar'); return; }
     await pollState(true);
   } catch (e) { showToast('Gagal menghubungi server'); }
+  finally { ACTION_INFLIGHT.delete('pause'); }
 }
 
 async function openPaper(addr) {
+  const lockKey = 'openp:' + addr;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   try {
     const r = await postJson('/api/paper/open', { address: addr });
-    const d = await r.json();
-    if (d.ok) {
+    const d = await safeJson(r);
+    if (r.ok && d.ok) {
       showToast(`Paper Trade dibuka: ${d.trade.symbol} ($${d.trade.initial_usd}) — pindah ke tab Paper`);
       ACTIVE_TAB = 'paper';
       SELECTED_CA = addr;
       MANUAL_INSPECT_MODE = false;
+      MANUAL_AUDIT = null;
       CALC_USD_OVERRIDE = null;
       document.querySelectorAll('.seg-tab').forEach(el => el.classList.toggle('active', el.dataset.tab === 'paper'));
       document.getElementById('sortWrap').style.display = 'none';
@@ -4111,25 +4239,32 @@ async function openPaper(addr) {
       renderInspector(true);
     } else showToast(d.error || 'Gagal buka Paper Trade');
   } catch (e) { showToast('Gagal buka Paper Trade'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function closePaper(id) {
+  const lockKey = 'closep:' + id;
+  if (ACTION_INFLIGHT.has(lockKey)) return;
+  ACTION_INFLIGHT.add(lockKey);
   try {
     const r = await postJson('/api/paper/close', { id });
-    const d = await r.json();
-    if (d.ok) {
+    const d = await safeJson(r);
+    if (r.ok && d.ok) {
       showToast(`Posisi ${d.trade ? d.trade.symbol : ''} ditutup manual -> pindah ke Riwayat.`);
       MOUNTED_TOP_KEY = ''; MOUNTED_SUB_KEY = ''; LAST_LEFT_KEY = '';
       await pollState(true);
     } else showToast(d.error || 'Gagal menutup posisi');
   } catch (e) { showToast('Gagal menutup posisi'); }
+  finally { ACTION_INFLIGHT.delete(lockKey); }
 }
 
 async function resetPaper() {
+  if (ACTION_INFLIGHT.has('resetp')) return;
   if (!confirm('Reset semua histori Paper Trading?')) return;
+  ACTION_INFLIGHT.add('resetp');
   try {
     const r = await postJson('/api/paper/reset', {});
-    const d = await r.json().catch(() => ({}));
+    const d = await safeJson(r);
     if (!r.ok || d.ok === false) { showToast(d.error || 'Gagal mereset simulasi'); return; }
     EXPANDED_PAPER_IDS.clear();
     EQ_CURVE_POINTS = [];
@@ -4138,6 +4273,7 @@ async function resetPaper() {
     showToast('Simulasi Paper Trade berhasil direset.');
     await pollState(true);
   } catch (e) { showToast('Gagal mereset simulasi'); }
+  finally { ACTION_INFLIGHT.delete('resetp'); }
 }
 
 function closeModal(id) { document.getElementById(id).style.display = 'none'; }
@@ -4190,7 +4326,7 @@ function renderSettingsForm(s) {
     return `
     <div class="field ${full?'full':''}">
       <label for="set_${k}">${esc(lbl)}${(isSec && s[k + '_set']) ? ` <span class="up mono" style="font-size:10.5px;">[${esc(s[k + '_hint'] || 'Tersimpan')}]</span>` : ''}</label>
-      <input id="set_${k}" type="${type}" autocomplete="off" step="any" value="${esc(s[k] ?? '')}" ${hint ? `placeholder="${esc(hint)}"` : ''} />
+      <input id="set_${k}" type="${type}" autocomplete="${isSec ? 'new-password' : 'off'}" ${isSec ? 'data-lpignore="true"' : ''} step="any" value="${esc(s[k] ?? '')}" ${hint ? `placeholder="${esc(hint)}"` : ''} />
     </div>`;
   }).join('');
   const ctHtml = `
@@ -4204,6 +4340,7 @@ function renderSettingsForm(s) {
     <label class="check-row"><input id="set_equal_risk_sizing" type="checkbox" ${s.equal_risk_sizing !== false ? 'checked' : ''} /> Equal-Risk Sizing: sesuaikan ukuran posisi otomatis dengan lebar SL (0.75x–1.35x modal dasar)</label>
     <label class="check-row"><input id="set_sniper_wait_trigger" type="checkbox" ${s.sniper_wait_trigger ? 'checked' : ''} /> 2-Tahap Rebound: tahan sinyal merah/pullback/jauh dari Support di Siap Bidik sampai pantulan 5m hijau</label>
     <label class="check-row"><input id="set_dynamic_slippage" type="checkbox" ${s.dynamic_slippage !== false ? 'checked' : ''} /> Slippage Dinamis Realistis: tambah estimasi price impact LP tipis & panic exit (SL / LP-Drain)</label>
+    <label class="check-row"><input id="set_skip_falling_knife_paper" type="checkbox" ${s.skip_falling_knife_paper !== false ? 'checked' : ''} /> Skip Pisau Jatuh: cegah auto-entry Paper Trade saat timing status masih PISAU JATUH</label>
     <label class="check-row"><input id="set_auto_paper_trade" type="checkbox" ${s.auto_paper_trade ? 'checked' : ''} /> Buka Paper Trade otomatis saat sinyal masuk Entry Siap</label>`;
   document.getElementById('settingsForm').innerHTML = inputsHtml + ctHtml + checksHtml;
 }
@@ -4214,6 +4351,9 @@ function openSettings() {
   document.getElementById('settingsModal').style.display = 'flex';
 }
 async function saveSettings() {
+  if (ACTION_INFLIGHT.has('settings')) return;
+  const msgEl = document.getElementById('settingsMsg');
+  const setErr = txt => { msgEl.style.color = 'var(--red)'; msgEl.textContent = txt; };
   const keys = [
     'mc_min','mc_max','min_liquidity','max_bundler_pct','max_top10_pct','max_bot_pct','max_dev_hold_pct',
     'min_vol_1h','adaptive_min_vol_1h','min_vol_5m','min_watchlist_vol_1h','velocity_spike_mult',
@@ -4233,7 +4373,7 @@ async function saveSettings() {
       const raw = el.value.trim();
       const num = Number(raw);
       if (raw === '' || !Number.isFinite(num)) {
-        document.getElementById('settingsMsg').textContent = `Nilai angka tidak valid untuk ${k}.`;
+        setErr(`Nilai angka tidak valid untuk ${k}.`);
         return;
       }
       payload[k] = num;
@@ -4241,8 +4381,6 @@ async function saveSettings() {
       payload[k] = el.value.trim();
     }
   }
-  const msgEl = document.getElementById('settingsMsg');
-  const setErr = txt => { msgEl.style.color = 'var(--red)'; msgEl.textContent = txt; };
   const bounds = [
     ['mc_min', 50000, 50000000, 'MC Minimum harus di antara $50.000 sampai $50M.'],
     ['mc_max', 100000, 500000000, 'MC Maksimum harus di antara $100.000 sampai $500M.'],
@@ -4303,7 +4441,7 @@ async function saveSettings() {
   }
   const adapTp = !!document.getElementById('set_adaptive_tp_by_mc')?.checked;
   if (payload.post_tp1_bep_pct !== undefined && payload.tp1_mult !== undefined) {
-    const maxBepAllowed = (payload.tp1_mult - 1) * 100;
+    const maxBepAllowed = Math.round((payload.tp1_mult - 1) * 10000) / 100;
     if (payload.post_tp1_bep_pct >= maxBepAllowed) {
       setErr(`BEP Bersih pasca TP1 (+${payload.post_tp1_bep_pct}%) harus lebih kecil dari target TP1 (+${maxBepAllowed.toFixed(0)}%).`);
       return;
@@ -4322,13 +4460,16 @@ async function saveSettings() {
   payload.equal_risk_sizing = !!document.getElementById('set_equal_risk_sizing')?.checked;
   payload.sniper_wait_trigger = !!document.getElementById('set_sniper_wait_trigger')?.checked;
   payload.dynamic_slippage = !!document.getElementById('set_dynamic_slippage')?.checked;
+  payload.skip_falling_knife_paper = !!document.getElementById('set_skip_falling_knife_paper')?.checked;
   payload.auto_paper_trade = !!document.getElementById('set_auto_paper_trade')?.checked;
+  ACTION_INFLIGHT.add('settings');
   try {
     const r = await postJson('/api/settings', payload);
-    const d = await r.json();
-    msgEl.style.color = d.ok ? 'var(--green)' : 'var(--red)';
-    msgEl.textContent = d.ok ? 'Pengaturan V4.3 berhasil disimpan ke server.' : (d.error || 'Gagal menyimpan pengaturan.');
-    if (d.ok) {
+    const d = await safeJson(r);
+    const ok = r.ok && d.ok;
+    msgEl.style.color = ok ? 'var(--green)' : 'var(--red)';
+    msgEl.textContent = ok ? 'Pengaturan V4.3.3 berhasil disimpan ke server.' : (d.error || 'Gagal menyimpan pengaturan.');
+    if (ok) {
       if (d.settings) {
         if (STATE) STATE.settings = d.settings;
         renderSettingsForm(d.settings);
@@ -4336,22 +4477,33 @@ async function saveSettings() {
       CALC_USD_OVERRIDE = null;
       LAST_MARQUEE_SIG = null;
       MOUNTED_TOP_KEY = ''; MOUNTED_SUB_KEY = ''; LAST_LEFT_KEY = '';
-      showToast('Pengaturan V4.3 tersimpan!');
+      showToast('Pengaturan V4.3.3 tersimpan!');
       await pollState(true);
     }
-  } catch (e) { msgEl.textContent = 'Gagal menghubungi server.'; }
+  } catch (e) { setErr('Gagal menghubungi server.'); }
+  finally { ACTION_INFLIGHT.delete('settings'); }
 }
 async function testWebhook() {
+  if (ACTION_INFLIGHT.has('webhook')) return;
+  const msgEl = document.getElementById('settingsMsg');
   const payload = {
     telegram_bot_token: document.getElementById('set_telegram_bot_token').value.trim(),
     telegram_chat_id: document.getElementById('set_telegram_chat_id').value.trim(),
     discord_webhook_url: document.getElementById('set_discord_webhook_url').value.trim(),
   };
+  ACTION_INFLIGHT.add('webhook');
   try {
     const r = await postJson('/api/test-webhook', payload);
-    const d = await r.json();
-    document.getElementById('settingsMsg').textContent = d.ok ? 'Tes webhook terkirim: ' + JSON.stringify(d.results) : 'Gagal: ' + (d.error || 'Error');
-  } catch (e) { document.getElementById('settingsMsg').textContent = 'Gagal mengirim tes webhook.'; }
+    const d = await safeJson(r);
+    const ok = r.ok && d.ok;
+    msgEl.style.color = ok ? 'var(--green)' : 'var(--red)';
+    msgEl.textContent = ok ? 'Tes webhook terkirim: ' + JSON.stringify(d.results) : 'Gagal: ' + (d.error || 'Error');
+  } catch (e) {
+    msgEl.style.color = 'var(--red)';
+    msgEl.textContent = 'Gagal mengirim tes webhook.';
+  } finally {
+    ACTION_INFLIGHT.delete('webhook');
+  }
 }
 
 // ---- Framer Motion Scroll Physics (100% Native Zero-Hijack Scroll + Spring Progress Bar + whileInView Reveal) ----

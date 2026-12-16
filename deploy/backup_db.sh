@@ -1,16 +1,37 @@
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 
-DB_PATH="/opt/dnsbp-terminal/data/radar.db"
-BACKUP_DIR="/opt/dnsbp-backups"
+DB_PATH="${DNSBP_DB_PATH:-/opt/dnsbp-terminal/data/radar.db}"
+BACKUP_DIR="${DNSBP_BACKUP_DIR:-/opt/dnsbp-backups}"
 STAMP="$(date -u +%Y%m%d_%H%M%S)"
 OUT_DB="${BACKUP_DIR}/radar_${STAMP}.db"
+OUT_GZ="${OUT_DB}.gz"
+
+cleanup() {
+    rm -f "${OUT_DB}"
+}
+trap cleanup EXIT
+
+if [[ ! -f "${DB_PATH}" ]]; then
+    echo "[$(date -u +%FT%TZ)] ERROR: DB tidak ditemukan di ${DB_PATH}" >&2
+    exit 1
+fi
 
 mkdir -p "${BACKUP_DIR}"
-if [[ -f "${DB_PATH}" ]]; then
-    sqlite3 "${DB_PATH}" ".timeout 5000" ".backup '${OUT_DB}'"
-    gzip -f "${OUT_DB}"
-    # Keep 14 days of daily backups
-    find "${BACKUP_DIR}" -type f -name "radar_*.db.gz" -mtime +14 -delete
-    echo "[$(date -u +%FT%TZ)] Backup OK: ${OUT_DB}.gz"
+chmod 700 "${BACKUP_DIR}"
+
+sqlite3 "${DB_PATH}" ".timeout 15000" ".backup '${OUT_DB}'"
+QC="$(sqlite3 "${OUT_DB}" "PRAGMA quick_check;")"
+if [[ "${QC}" != "ok" ]]; then
+    echo "[$(date -u +%FT%TZ)] ERROR: PRAGMA quick_check gagal (${QC})" >&2
+    exit 1
 fi
+
+gzip -f "${OUT_DB}"
+chmod 600 "${OUT_GZ}"
+gzip -t "${OUT_GZ}"
+
+# Prune old backups ONLY after new backup passes integrity & gzip verification
+find "${BACKUP_DIR}" -maxdepth 1 -type f -name "radar_*.db.gz" -mtime +14 -delete
+echo "[$(date -u +%FT%TZ)] Backup OK (verified): ${OUT_GZ}"

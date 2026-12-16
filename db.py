@@ -1,16 +1,16 @@
-"""SQLite WAL persistence for DNSBP Terminal V4.3 — Pure Mid-Cap Solana Swing & Paper Trading."""
+"""SQLite WAL persistence for DNSBP Terminal V4.3.3 — Pure Mid-Cap Solana Swing & Paper Trading."""
 
 from contextlib import contextmanager
 import json
 import math
 import os
-import re
 import sqlite3
 import threading
 import time
-from typing import Any, Iterator, Optional
+from typing import Any, Callable, Iterator, Optional
 
 from auditor import MODE_MIDCAP, build_trade_plan, compute_position_size_usd
+from net_utils import normalize_helius_url
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "mc_min": 250000,
@@ -242,16 +242,29 @@ def _source_bucket(raw: str) -> str:
 
 
 class RadarDB:
-    def __init__(self, db_path: str):
+    def __init__(
+        self,
+        db_path: str,
+        clock_fn: Optional[Callable[[], float]] = None,
+        mono_fn: Optional[Callable[[], float]] = None,
+    ):
         self.db_path = db_path
         self._lock = threading.Lock()
         self._tls = threading.local()
+        self._clock_fn: Callable[[], float] = clock_fn or time.time
+        self._mono_fn: Callable[[], float] = mono_fn or time.monotonic
         self._sl_strikes: dict[int, tuple[int, float]] = {}
         self._post_tp1_strikes: dict[int, tuple[int, float]] = {}
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
         self._init_schema()
+
+    def _now_ts(self) -> int:
+        return int(self._clock_fn())
+
+    def _now_mono(self) -> float:
+        return float(self._mono_fn())
 
     @property
     def last_paper_error(self) -> str:
@@ -369,6 +382,7 @@ class RadarDB:
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_paper_status ON paper_trades(status, entry_ts DESC);
+                CREATE INDEX IF NOT EXISTS idx_paper_addr_status ON paper_trades(address, status, close_ts DESC);
                 """
             )
 
@@ -410,6 +424,9 @@ class RadarDB:
                     conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {col_name} {col_def}")
 
             conn.execute("CREATE INDEX IF NOT EXISTS idx_audits_verdict ON audits(verdict, archived, updated_ts DESC)")
+            conn.execute(
+                "CREATE UNIQUE INDEX IF NOT EXISTS idx_paper_one_open_per_addr ON paper_trades(address) WHERE status = 'OPEN'"
+            )
 
             # V4.0 Pure Mid-Cap + Zero-Junk DB Policy: purge ALL legacy trenches_10x and REJECTED rows!
             conn.execute("DELETE FROM audits WHERE verdict = 'REJECTED' OR mode = 'trenches_10x'")
@@ -506,7 +523,16 @@ class RadarDB:
                 continue
             default_v = DEFAULT_SETTINGS[k]
             if isinstance(default_v, bool):
-                clean[k] = bool(v)
+                if isinstance(v, str):
+                    lv = v.strip().lower()
+                    if lv in ("false", "0", "no", "off", ""):
+                        clean[k] = False
+                    elif lv in ("true", "1", "yes", "on"):
+                        clean[k] = True
+                    else:
+                        continue
+                else:
+                    clean[k] = bool(v)
             elif isinstance(default_v, (int, float)):
                 if isinstance(v, bool):
                     continue
@@ -523,8 +549,8 @@ class RadarDB:
                 sv = str(v).strip()
                 if k in SECRET_KEYS and (sv == MASK_SENTINEL or sv.startswith("••••••••")):
                     continue  # Preserve existing stored secret when masked placeholder submitted!
-                if k == "solana_rpc_url" and re.match(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", sv):
-                    sv = f"https://mainnet.helius-rpc.com/?api-key={sv}"
+                if k == "solana_rpc_url":
+                    sv = normalize_helius_url(sv)
                 clean[k] = sv[:2000]
 
         # Atomic read-validate-write under self._lock (eliminates concurrent POST /api/settings TOCTOU!)
@@ -561,6 +587,19 @@ class RadarDB:
                 clean["min_sl_pct"] = round(s_max, 4)
                 clean["max_sl_pct"] = round(s_min, 4)
 
+            # Enforce cross-field post-TP1 BEP & Trailing bounds (matching frontend adaptive-TP rules!)
+            tp1_gain_pct = round((t1 - 1.0) * 100.0, 4)
+            bep_p = float(clean.get("post_tp1_bep_pct", cur.get("post_tp1_bep_pct", 3.0)))
+            if bep_p >= tp1_gain_pct:
+                clean["post_tp1_bep_pct"] = round(max(-10.0, tp1_gain_pct - 1.0), 4)
+            eff_adap_tp = bool(clean.get("adaptive_tp_by_mc", cur.get("adaptive_tp_by_mc", True)))
+            min_trl = 1.05 if eff_adap_tp else t1
+            pt1_trl = float(clean.get("post_tp1_trailing_mult", cur.get("post_tp1_trailing_mult", 1.55)))
+            if pt1_trl > 0.0:
+                if pt1_trl <= min_trl or pt1_trl >= t2:
+                    mid_trl = round(min_trl + (t2 - min_trl) * 0.4, 4)
+                    clean["post_tp1_trailing_mult"] = mid_trl if (min_trl < mid_trl < t2) else 0.0
+
             for k, v in clean.items():
                 conn.execute(
                     "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -576,6 +615,24 @@ class RadarDB:
             row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
         return self._row_to_audit(row) if row else None
 
+    def get_audits_by_addresses(self, addresses: list[str]) -> dict[str, dict[str, Any]]:
+        uniq = list(dict.fromkeys(a for a in addresses if a))
+        if not uniq:
+            return {}
+        out: dict[str, dict[str, Any]] = {}
+        with self._lock, self._conn() as conn:
+            for i in range(0, len(uniq), 200):
+                chunk = uniq[i:i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM audits WHERE address IN ({placeholders})",
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    a = self._row_to_audit(r)
+                    out[a["address"]] = a
+        return out
+
     def is_active_scout_pass(self, address: str) -> bool:
         with self._lock, self._conn() as conn:
             row = conn.execute(
@@ -584,8 +641,14 @@ class RadarDB:
             ).fetchone()
         return row is not None
 
-    def upsert_audit(self, audit: dict[str, Any], preserve_signal_on_reaudit: bool = False, preserve_updated_ts: bool = False) -> bool:
-        now = int(time.time())
+    def upsert_audit(
+        self,
+        audit: dict[str, Any],
+        preserve_signal_on_reaudit: bool = False,
+        preserve_updated_ts: bool = False,
+        only_if_open_paper: bool = False,
+    ) -> bool:
+        now = self._now_ts()
         addr = audit["address"]
         with self._lock, self._conn() as conn:
             prev = conn.execute(
@@ -599,24 +662,35 @@ class RadarDB:
             has_open_paper = conn.execute(
                 "SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (addr,)
             ).fetchone() is not None
+            if only_if_open_paper and not has_open_paper:
+                return False
             first_seen = prev["first_seen_ts"] if prev else now
 
             verdict = audit["verdict"]
-            entry_stage = audit.get("entry_stage") or ("ENTRY_TRIGGERED" if verdict == "SCOUT_PASS" else "NONE")
+            raw_stage = audit.get("entry_stage")
+            entry_stage = (
+                "ENTRY_TRIGGERED"
+                if (verdict == "SCOUT_PASS" and (not raw_stage or raw_stage == "NONE"))
+                else (raw_stage or "NONE")
+            )
             expired_reason = ""
 
             # CRITICAL ANTI-DUPLICATE GUARD: If token already has an OPEN Paper Trade,
-            # NEVER let a re-scan put it back into Entry Siap, Siap Bidik, or Watchlist!
-            if has_open_paper and verdict != "REJECTED":
+            # NEVER let a re-scan (or REJECTED write) replace ENTERED in SQLite!
+            if has_open_paper:
                 verdict = "ENTERED"
                 entry_stage = "NONE"
                 audit["verdict"] = "ENTERED"
                 audit["entry_stage"] = "NONE"
                 expired_reason = "Sedang aktif di Paper Trade"
+            elif verdict == "REJECTED":
+                return False
             elif prev and prev["verdict"] == "SCOUT_PASS" and verdict == "SCOUT_PASS":
                 if (prev["entry_stage"] or "") == "ENTRY_TRIGGERED":
                     entry_stage = "ENTRY_TRIGGERED"
                     audit["entry_stage"] = "ENTRY_TRIGGERED"
+                    if isinstance(audit.get("detail"), dict):
+                        audit["detail"]["overextended_guard"] = False
 
             upgraded_to_triggered = (
                 verdict == "SCOUT_PASS"
@@ -731,7 +805,7 @@ class RadarDB:
             audit["entry_stage"] = entry_stage
             audit["armed_ts"] = armed_ts
             audit["triggered_ts"] = triggered_ts
-        return is_new_pass
+        return True if only_if_open_paper else is_new_pass
 
     def update_peak_mult(self, address: str, live_price: float) -> None:
         if live_price <= 0:
@@ -762,7 +836,7 @@ class RadarDB:
         settings: Optional[dict[str, Any]] = None,
         kline_15m: Optional[dict[str, Any]] = None,
     ) -> Optional[dict[str, Any]]:
-        now = int(time.time())
+        now = self._now_ts()
         cfg = settings if settings is not None else self.get_settings()
         with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
@@ -847,7 +921,7 @@ class RadarDB:
         expected_updated_ts: Optional[int] = None,
     ) -> Optional[dict[str, Any]]:
         """Move Batal Bidik, dead Watchlist, or expired Entry Siap into Riwayat (atomic CAS guards prevent async race clobbers!)."""
-        now = int(time.time())
+        now = self._now_ts()
         with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
             if not row:
@@ -872,7 +946,7 @@ class RadarDB:
             conn.execute(
                 """
                 UPDATE audits SET
-                    verdict='EXPIRED', entry_stage='NONE', armed_ts=0, triggered_ts=0,
+                    verdict='EXPIRED', entry_stage='NONE', archived=0, armed_ts=0, triggered_ts=0,
                     expired_reason=?, reasons_json=?, detail_json=?, updated_ts=?
                 WHERE address=?
                 """,
@@ -886,7 +960,7 @@ class RadarDB:
 
     def restore_audit(self, address: str) -> Optional[dict[str, Any]]:
         """Restore a token from Riwayat back to Watchlist with clean hold_tag & fresh non-misleading reason."""
-        now = int(time.time())
+        now = self._now_ts()
         with self._lock, self._conn() as conn:
             row = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
             if not row:
@@ -894,9 +968,16 @@ class RadarDB:
             if conn.execute("SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (address,)).fetchone():
                 return self._row_to_audit(row)
             detail = json.loads(row["detail_json"] or "{}")
-            detail["hold_tag"] = "PANTAU"
+            prev_exp_low = str(row["expired_reason"] or "").strip().lower()
+            was_kill_switched = prev_exp_low.startswith("dicoret") or prev_exp_low.startswith("batal bidik: lp")
+            if was_kill_switched:
+                detail["fail_closed"] = True
+                detail["hold_tag"] = "WAJIB RE-AUDIT"
+                clean_reasons = ["Dipulihkan dari Riwayat pasca-kill-switch — WAJIB Re-Audit sebelum Paper Trade"]
+            else:
+                detail["hold_tag"] = "PANTAU"
+                clean_reasons = ["Dipulihkan manual dari Riwayat — klik Re-Audit untuk evaluasi terbaru"]
             detail["sniper_note"] = ""
-            clean_reasons = ["Dipulihkan manual dari Riwayat — klik Re-Audit untuk evaluasi terbaru"]
             conn.execute(
                 """
                 UPDATE audits SET
@@ -909,17 +990,18 @@ class RadarDB:
             updated = conn.execute("SELECT * FROM audits WHERE address = ?", (address,)).fetchone()
         return self._row_to_audit(updated) if updated else None
 
-    def clear_rejected(self) -> int:
-        with self._lock, self._conn() as conn:
-            return conn.execute("DELETE FROM audits WHERE verdict='REJECTED'").rowcount
-
     def cleanup_old_records(self) -> dict[str, int]:
-        """24/7 SQLite maintenance: purge any REJECTED/legacy rows & prune EXPIRED or archived rows > 72h."""
-        now = int(time.time())
+        """24/7 SQLite maintenance: purge REJECTED/legacy rows & prune EXPIRED/archived > 72h (preserving all Paper Trade forensic audits!)."""
+        now = self._now_ts()
         with self._lock, self._conn() as conn:
             c1 = conn.execute("DELETE FROM audits WHERE verdict='REJECTED' OR mode='trenches_10x'").rowcount
             c2 = conn.execute(
-                "DELETE FROM audits WHERE (verdict='EXPIRED' OR (archived=1 AND verdict!='ENTERED')) AND updated_ts < ?",
+                """
+                DELETE FROM audits
+                WHERE (verdict='EXPIRED' OR (archived=1 AND verdict!='ENTERED'))
+                  AND updated_ts < ?
+                  AND address NOT IN (SELECT DISTINCT address FROM paper_trades)
+                """,
                 (now - 72 * 3600,),
             ).rowcount
         return {"deleted_rejected": c1, "deleted_expired": c2}
@@ -940,13 +1022,20 @@ class RadarDB:
                 (json.dumps(detail, ensure_ascii=False), address),
             )
 
-    def set_archived(self, address: str, archived: bool = True) -> None:
-        now = int(time.time())
+    def set_archived(self, address: str, archived: bool = True) -> bool:
+        now = self._now_ts()
         with self._lock, self._conn() as conn:
-            conn.execute(
-                "UPDATE audits SET archived = ?, updated_ts = ? WHERE address = ?",
-                (1 if archived else 0, now, address),
-            )
+            if archived:
+                cur = conn.execute(
+                    "UPDATE audits SET archived = 1, updated_ts = ? WHERE address = ? AND verdict != 'ENTERED'",
+                    (now, address),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE audits SET archived = 0, updated_ts = ? WHERE address = ?",
+                    (now, address),
+                )
+            return cur.rowcount > 0
 
     def list_audits(
         self,
@@ -966,7 +1055,7 @@ class RadarDB:
                 params.append(entry_stage)
             if max_age_sec is not None and max_age_sec > 0:
                 clauses.append("updated_ts >= ?")
-                params.append(int(time.time()) - int(max_age_sec))
+                params.append(self._now_ts() - int(max_age_sec))
             params.append(limit)
             sql = f"SELECT * FROM audits WHERE {' AND '.join(clauses)} ORDER BY updated_ts DESC LIMIT ?"
             rows = conn.execute(sql, tuple(params)).fetchall()
@@ -1037,7 +1126,7 @@ class RadarDB:
         conn.execute(
             """
             UPDATE audits SET
-                verdict='EXPIRED', entry_stage='NONE', armed_ts=0, triggered_ts=0,
+                verdict='EXPIRED', entry_stage='NONE', archived=0, armed_ts=0, triggered_ts=0,
                 expired_reason=?, reasons_json=?, detail_json=?, updated_ts=?
             WHERE address=?
             """,
@@ -1052,7 +1141,7 @@ class RadarDB:
 
     def has_recent_closed_paper(self, address: str, within_sec: int = 7200) -> bool:
         """Return True if any Paper Trade for this address closed within within_sec seconds."""
-        cutoff = int(time.time()) - max(60, int(within_sec))
+        cutoff = self._now_ts() - max(60, int(within_sec))
         with self._lock, self._conn() as conn:
             row = conn.execute(
                 "SELECT id FROM paper_trades WHERE address = ? AND status != 'OPEN' AND close_ts >= ?",
@@ -1063,15 +1152,15 @@ class RadarDB:
     def _check_revenge_cooldown_tx(
         self, conn: sqlite3.Connection, address: str, now: int, rev_hours: float
     ) -> tuple[bool, str]:
-        """Single source of truth for Anti-Revenge Cooldown: blocks ONLY losing exits (rev_hours) & LP-Drain (max 24h), NEVER winners!"""
+        """Single source of truth for Anti-Revenge Cooldown: blocks SL, ALL BEP failed-rally exits, losing Time-Stops (rev_hours) & LP-Drain (max 24h); NEVER blocks TP3/Trailing/winning Moonbag!"""
         eff_rev = max(0.0, float(rev_hours))
         lp_drain_hours = max(24.0, eff_rev)
         revenge = conn.execute(
             """
             SELECT
                 MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
-                MAX(CASE WHEN status = 'CLOSED_SL'
-                           OR (status IN ('CLOSED_TIMESTOP', 'CLOSED_BEP') AND (realized_usd - initial_usd - fee_usd) < 0)
+                MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_BEP')
+                           OR (status = 'CLOSED_TIMESTOP' AND (realized_usd - initial_usd - fee_usd) < 0)
                          THEN close_ts END) AS last_sl_ts
             FROM paper_trades
             WHERE address = ? AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP')
@@ -1084,13 +1173,51 @@ class RadarDB:
             if last_lpd and ((now - int(last_lpd)) / 3600.0) < lp_drain_hours:
                 return True, f"Anti-Revenge Cooldown {lp_drain_hours:.0f}j: koin ini baru saja kena LP-Drain."
             if last_sl and eff_rev > 0 and ((now - int(last_sl)) / 3600.0) < eff_rev:
-                return True, f"Anti-Revenge Cooldown {eff_rev:.0f}j: koin ini baru saja kena SL/Time-Stop."
+                return True, f"Anti-Revenge Cooldown {eff_rev:.0f}j: koin ini baru saja kena SL/BEP/Time-Stop."
         return False, ""
 
     def in_revenge_cooldown(self, address: str, rev_hours: float = 12.0) -> tuple[bool, str]:
-        now = int(time.time())
+        now = self._now_ts()
         with self._lock, self._conn() as conn:
             return self._check_revenge_cooldown_tx(conn, address, now, rev_hours)
+
+    def get_revenge_cooldown_map(self, addresses: list[str], rev_hours: float = 12.0) -> dict[str, str]:
+        """Batch Anti-Revenge lookup in a single query per 200 addresses (eliminates N+1 lock churn in _lifecycle_tick)."""
+        uniq = list(dict.fromkeys(a for a in addresses if a))
+        if not uniq:
+            return {}
+        now = self._now_ts()
+        eff_rev = max(0.0, float(rev_hours))
+        lp_drain_hours = max(24.0, eff_rev)
+        blocked: dict[str, str] = {}
+        with self._lock, self._conn() as conn:
+            for i in range(0, len(uniq), 200):
+                chunk = uniq[i:i + 200]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT
+                        address,
+                        MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
+                        MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_BEP')
+                                   OR (status = 'CLOSED_TIMESTOP' AND (realized_usd - initial_usd - fee_usd) < 0)
+                                 THEN close_ts END) AS last_sl_ts
+                    FROM paper_trades
+                    WHERE address IN ({placeholders})
+                      AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP')
+                    GROUP BY address
+                    """,
+                    tuple(chunk),
+                ).fetchall()
+                for r in rows:
+                    addr = r["address"]
+                    last_lpd = r["last_lp_drain"]
+                    last_sl = r["last_sl_ts"]
+                    if last_lpd and ((now - int(last_lpd)) / 3600.0) < lp_drain_hours:
+                        blocked[addr] = f"Anti-Revenge Cooldown {lp_drain_hours:.0f}j: koin ini baru saja kena LP-Drain."
+                    elif last_sl and eff_rev > 0 and ((now - int(last_sl)) / 3600.0) < eff_rev:
+                        blocked[addr] = f"Anti-Revenge Cooldown {eff_rev:.0f}j: koin ini baru saja kena SL/BEP/Time-Stop."
+        return blocked
 
     def open_paper_trade(
         self,
@@ -1131,7 +1258,7 @@ class RadarDB:
             self.last_paper_error = "Skip auto-entry: timing status masih PISAU JATUH."
             return None
 
-        now = int(time.time())
+        now = self._now_ts()
         base_size = float(settings.get("scout_size_usd", 35.0))
         max_open = int(settings.get("max_open_paper", 4))
         sl_pct_num = float(settings.get("sl_pct", 20.0))
@@ -1166,8 +1293,9 @@ class RadarDB:
                     plan_obj = detail.get("plan") or {}
                     plan_sl = float(plan_obj.get("sl_price") or 0.0)
                     plan_src = str(plan_obj.get("sl_source") or "")
+                    eff_min_s = min(min_s, sl_pct_num)
                     lo_cap = ep * (1.0 - max_s / 100.0)
-                    hi_cap = ep * (1.0 - min_s / 100.0)
+                    hi_cap = ep * (1.0 - eff_min_s / 100.0)
                     if plan_src in ("SUPPORT_12H", "SUPPORT_6H", "MAX_SL_CAP") and plan_sl > 0 and lo_cap <= plan_sl <= hi_cap:
                         slp = plan_sl
             t1 = float(po.get("tp1_price") or (ep * float(settings.get("tp1_mult", 1.4))))
@@ -1211,10 +1339,10 @@ class RadarDB:
 
             avail_cash = self._compute_available_cash(conn, start_budget)
             # If Equal-Risk scaled size above base_size, gracefully floor-cap to available cash when base_size is affordable
-            if size > base_size and avail_cash >= (base_size + gas_fee) and avail_cash < (size + gas_fee):
-                size = math.floor((avail_cash - gas_fee) * 100.0) / 100.0
-            needed = size + gas_fee
-            if avail_cash < needed:
+            if size > base_size and avail_cash + 1e-6 >= (base_size + gas_fee) and avail_cash + 1e-6 < (size + gas_fee):
+                size = round(math.floor(max(0.0, (avail_cash - gas_fee) * 100.0 + 1e-9)) / 100.0, 2)
+            needed = round(size + gas_fee, 4)
+            if avail_cash + 1e-6 < needed:
                 self.last_paper_error = f"Kas simulasi tidak cukup (${avail_cash:.2f} < ${needed:.2f})."
                 return None
 
@@ -1316,7 +1444,7 @@ class RadarDB:
     ) -> Optional[dict[str, Any]]:
         if not math.isfinite(price) or price <= 0:
             return None
-        now = int(time.time())
+        now = self._now_ts()
         cfg = settings or {}
         base_slip_pct = max(0.0, float(cfg.get("slippage_pct", 1.5)))
         dyn_slip = bool(cfg.get("dynamic_slippage", True))
@@ -1380,11 +1508,29 @@ class RadarDB:
             raw_bep_mult = 1.0 + (post_tp1_bep_pct / 100.0)
             bep_floor_mult = min(raw_bep_mult, max(0.96, tp1_ratio * 0.95)) if tp1_ratio > 1.02 else raw_bep_mult
 
-            if not tp1_hit and price >= t["tp1_price"] and rem > 0:
+            # CRITICAL (B-M1): Check Emergency LP-Drain BEFORE booking any TP1/TP2/TP3 profits!
+            # Prevents fake TP profits if a token rugs to $0 LP while Jupiter quotes a stale/thin-pool high price.
+            if status == "OPEN" and rem > 0 and entry_liq > 0 and live_liq is not None and live_liq <= entry_liq * (1.0 - lp_drain_pct):
+                drop_p = max(0.0, (1.0 - float(live_liq) / entry_liq) * 100.0)
+                sm_lpd, slip_lpd = _sell_mult(rem, is_panic=True, is_lp_drain=True)
+                realized += init_usd * rem * sm_lpd
+                fee_usd += gas_fee
+                rem = 0.0
+                status = "CLOSED_LP_DRAIN"
+                close_ts = now
+                close_reason = f"Emergency Exit: LP bocor -{drop_p:.0f}% (${entry_liq:,.0f} -> ${float(live_liq):,.0f}, slip {slip_lpd*100:.1f}%)"
+                events.append(close_reason)
+                _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+
+            # Single-tick multi-TP cascade shares one gas fee instead of triple-charging gas on one price jump (DM-5)
+            tp_fee_charged = False
+            if status == "OPEN" and not tp1_hit and price >= t["tp1_price"] and rem > 0:
                 sell_frac = min(0.50, rem)
                 sm_tp1, slip_tp1 = _sell_mult(sell_frac)
                 realized += init_usd * sell_frac * sm_tp1
-                fee_usd += gas_fee
+                if not tp_fee_charged:
+                    fee_usd += gas_fee
+                    tp_fee_charged = True
                 rem = max(0.0, rem - sell_frac)
                 tp1_hit = 1
                 soft_bep_hit = 1
@@ -1403,7 +1549,8 @@ class RadarDB:
                 if eff_soft_bep_pct >= tp1_gain_pct:
                     eff_soft_bep_pct = round(max(6.0, tp1_gain_pct * 0.65), 1)
             if (
-                not tp1_hit
+                status == "OPEN"
+                and not tp1_hit
                 and not soft_bep_hit
                 and eff_soft_bep_pct > 0.0
                 and entry_p > 0
@@ -1418,11 +1565,13 @@ class RadarDB:
                     events.append(ev_sb)
                     _append_trade_event(events_log, now, "SOFT_BEP", price, mult, ev_sb)
 
-            if not tp2_hit and price >= t["tp2_price"] and rem > 0:
+            if status == "OPEN" and not tp2_hit and price >= t["tp2_price"] and rem > 0:
                 sell_frac = min(0.25, rem)
                 sm_tp2, slip_tp2 = _sell_mult(sell_frac)
                 realized += init_usd * sell_frac * sm_tp2
-                fee_usd += gas_fee
+                if not tp_fee_charged:
+                    fee_usd += gas_fee
+                    tp_fee_charged = True
                 rem = max(0.0, rem - sell_frac)
                 tp2_hit = 1
                 trailing_p = max(trailing_p, sl_price, price * (1.0 - trail_pct))
@@ -1430,10 +1579,12 @@ class RadarDB:
                 events.append(ev_tp2)
                 _append_trade_event(events_log, now, "TP2", price, mult, ev_tp2)
 
-            if not tp3_hit and price >= t["tp3_price"] and rem > 0:
+            if status == "OPEN" and not tp3_hit and price >= t["tp3_price"] and rem > 0:
                 sm_tp3, _ = _sell_mult(rem)
                 realized += init_usd * rem * sm_tp3
-                fee_usd += gas_fee
+                if not tp_fee_charged:
+                    fee_usd += gas_fee
+                    tp_fee_charged = True
                 rem = 0.0
                 tp3_hit = 1
                 status = "CLOSED_TP3"
@@ -1460,22 +1611,11 @@ class RadarDB:
                         _append_trade_event(events_log, now, "POST_TP1_TRL", price, mult, ev_pt1)
 
             if status == "OPEN" and rem > 0:
-                if entry_liq > 0 and live_liq is not None and live_liq <= entry_liq * (1.0 - lp_drain_pct):
-                    drop_p = max(0.0, (1.0 - live_liq / entry_liq) * 100.0)
-                    sm_lpd, slip_lpd = _sell_mult(rem, is_panic=True, is_lp_drain=True)
-                    realized += init_usd * rem * sm_lpd
-                    fee_usd += gas_fee
-                    rem = 0.0
-                    status = "CLOSED_LP_DRAIN"
-                    close_ts = now
-                    close_reason = f"Emergency Exit: LP bocor -{drop_p:.0f}% (${entry_liq:,.0f} -> ${live_liq:,.0f}, slip {slip_lpd*100:.1f}%)"
-                    events.append(close_reason)
-                    _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
-                elif (tp1_hit or tp2_hit) and trailing_p > 0 and price <= trailing_p:
+                if (tp1_hit or tp2_hit) and trailing_p > 0 and price <= trailing_p:
                     # Live Anti-Wick confirmation for post-TP1 Trailing Stop when sl_min_confirm_sec > 0 (instant on extreme gap-down <= -8%!)
                     trl_confirmed = True
                     if float(sl_min_confirm_sec) > 0.0 and price > trailing_p * 0.92:
-                        now_m = time.monotonic()
+                        now_m = self._now_mono()
                         prev_ps, first_pm = self._post_tp1_strikes.get(trade_id, (0, now_m))
                         p_strikes = prev_ps + 1
                         self._post_tp1_strikes[trade_id] = (p_strikes, first_pm)
@@ -1497,7 +1637,7 @@ class RadarDB:
                         extreme_p = sl_price * 0.92
                     else:
                         extreme_p = max(sl_price * 0.92, entry_p - max(0.0, entry_p - sl_price) * 1.35)
-                    now_m = time.monotonic()
+                    now_m = self._now_mono()
                     prev_s, first_m = self._sl_strikes.get(trade_id, (0, now_m))
                     strikes = prev_s + 1
                     self._sl_strikes[trade_id] = (strikes, first_m)
@@ -1524,13 +1664,14 @@ class RadarDB:
                     bep_trig_p = sl_price if sl_price > 0 else entry_p * 0.96
                     bep_confirmed = True
                     if float(sl_min_confirm_sec) > 0.0 and price > bep_trig_p * 0.92:
-                        now_m = time.monotonic()
+                        now_m = self._now_mono()
                         prev_ps, first_pm = self._post_tp1_strikes.get(trade_id, (0, now_m))
                         p_strikes = prev_ps + 1
                         self._post_tp1_strikes[trade_id] = (p_strikes, first_pm)
                         bep_confirmed = (p_strikes >= 2) and ((now_m - first_pm) >= float(sl_min_confirm_sec))
                     if bep_confirmed:
-                        sm_bep, _ = _sell_mult(rem)
+                        is_bep_gap_down = price <= bep_trig_p * 0.92
+                        sm_bep, _ = _sell_mult(rem, is_panic=is_bep_gap_down)
                         realized += init_usd * rem * sm_bep
                         fee_usd += gas_fee
                         rem = 0.0
@@ -1641,8 +1782,10 @@ class RadarDB:
         trade_id: int,
         settings: Optional[dict[str, Any]] = None,
         live_liq: Optional[float] = None,
+        live_price: Optional[float] = None,
+        live_mc: Optional[float] = None,
     ) -> Optional[dict[str, Any]]:
-        now = int(time.time())
+        now = self._now_ts()
         cfg = settings or {}
         base_slip_pct = max(0.0, float(cfg.get("slippage_pct", 1.5)))
         dyn_slip = bool(cfg.get("dynamic_slippage", True))
@@ -1655,8 +1798,23 @@ class RadarDB:
                 return None
             t = dict(row)
             entry_p = float(t["entry_price"] or 0.0)
-            cur_p = float(t["current_price"] or 0.0)
+            cur_p = (
+                float(live_price)
+                if (live_price is not None and math.isfinite(float(live_price)) and float(live_price) > 0)
+                else float(t["current_price"] or 0.0)
+            )
+            cur_mc = (
+                float(live_mc)
+                if (live_mc is not None and math.isfinite(float(live_mc)) and float(live_mc) > 0)
+                else (
+                    float(t["entry_mc"]) * (cur_p / entry_p)
+                    if (entry_p > 0 and float(t.get("entry_mc") or 0) > 0)
+                    else float(t.get("current_mc") or 0.0)
+                )
+            )
             m_now = (cur_p / entry_p) if entry_p > 0 else 1.0
+            peak_p = max(float(t.get("peak_price") or 0.0), cur_p)
+            peak_m = max(float(t.get("peak_mult") or 1.0), m_now)
             entry_liq_m = float(t.get("entry_liq") or 0.0)
             eff_liq: Optional[float] = float(live_liq) if (live_liq is not None) else (entry_liq_m if entry_liq_m > 0.0 else None)
             s_usd = float(t["initial_usd"]) * float(t["remaining_frac"]) * m_now
@@ -1683,17 +1841,18 @@ class RadarDB:
             conn.execute(
                 """
                 UPDATE paper_trades SET
+                    current_price=?, current_mc=?, peak_price=?, peak_mult=?,
                     remaining_frac=0.0, realized_usd=?, fee_usd=?, status='CLOSED_MANUAL',
                     close_ts=?, close_reason='Ditutup manual', last_update_ts=?, events_json=?
                 WHERE id=?
                 """,
-                (realized, round(fee_usd, 4), now, now, json.dumps(events_log, ensure_ascii=False), trade_id),
+                (cur_p, cur_mc, peak_p, peak_m, realized, round(fee_usd, 4), now, now, json.dumps(events_log, ensure_ascii=False), trade_id),
             )
             self._mark_audit_closed_tx(conn, t["address"], "Ditutup manual", now)
             return _hydrate_paper_row(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
 
     def reset_paper_trades(self) -> None:
-        now = int(time.time())
+        now = self._now_ts()
         with self._lock, self._conn() as conn:
             self._sl_strikes.clear()
             self._post_tp1_strikes.clear()
@@ -1753,7 +1912,7 @@ class RadarDB:
                 closed_rows.append((ts_key, int(t.get("id") or 0), t, net_pnl))
 
         closed_rows.sort(key=lambda x: (x[0], x[1]))
-        first_ts = min((int(t.get("entry_ts") or 0) for t in trades if t.get("entry_ts")), default=int(time.time()))
+        first_ts = min((int(t.get("entry_ts") or 0) for t in trades if t.get("entry_ts")), default=self._now_ts())
         running_eq = start_budget
         peak_eq = start_budget
         max_dd_pct = 0.0
@@ -1802,7 +1961,7 @@ class RadarDB:
             equity_curve.append({
                 "idx": len(closed_rows) + 1,
                 "id": 0,
-                "ts": int(time.time()),
+                "ts": self._now_ts(),
                 "symbol": f"LIVE ({open_count})",
                 "status": "OPEN",
                 "equity": round(live_eq, 2),
@@ -2001,6 +2160,7 @@ class RadarDB:
                 "win_rate_pct": round((b["wins"] / cl) * 100.0, 1) if cl > 0 else 0.0,
                 "net_pnl_usd": round(b["net_pnl"], 2),
                 "unrealized_pnl_usd": round(b["unrealized_pnl"], 2),
+                "total_net_pnl_usd": round(b["net_pnl"] + b["unrealized_pnl"], 2),
                 "best_mult": round(b["best_mult"], 2),
             })
         src_list.sort(key=lambda x: (-x["net_pnl_usd"], -x["total"]))
@@ -2018,6 +2178,7 @@ class RadarDB:
                 "win_rate_pct": round((v["wins"] / cl) * 100.0, 1) if cl > 0 else 0.0,
                 "net_pnl_usd": round(v["net_pnl"], 2),
                 "unrealized_pnl_usd": round(v["unrealized_pnl"], 2),
+                "total_net_pnl_usd": round(v["net_pnl"] + v["unrealized_pnl"], 2),
             })
 
         mc_list = []
@@ -2033,6 +2194,7 @@ class RadarDB:
                 "win_rate_pct": round((v["wins"] / cl) * 100.0, 1) if cl > 0 else 0.0,
                 "net_pnl_usd": round(v["net_pnl"], 2),
                 "unrealized_pnl_usd": round(v["unrealized_pnl"], 2),
+                "total_net_pnl_usd": round(v["net_pnl"] + v["unrealized_pnl"], 2),
                 "best_mult": round(v["best_mult"], 2),
             })
 

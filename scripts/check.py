@@ -1,0 +1,192 @@
+#!/usr/bin/env python3
+"""Canonical zero-dependency guardrail & verification runner for DNSBP Terminal.
+
+Checks:
+1. Python syntax & zero non-stdlib runtime imports across production modules
+2. Zero cross-module private symbol imports across production modules
+3. Single-source APP_VERSION parity across backend, frontend & deploy templates
+4. Zero broken local file:/// links in Markdown docs
+5. Pinned gmgn-cli@x.y.z version in deploy/install_vps.sh
+6. Frontend JavaScript syntax check via `node --check`
+7. Frontend <-> Backend /api/* route parity
+8. Full automated test suite (`test_radar.py`)
+"""
+
+import ast
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+PROD_MODULES = [
+    "net_utils.py",
+    "alerts.py",
+    "auditor.py",
+    "db.py",
+    "gmgn_client.py",
+    "live_prices.py",
+    "narrative.py",
+    "radar_engine.py",
+    "server.py",
+    "solana_rpc.py",
+]
+LOCAL_MOD_NAMES = {os.path.splitext(f)[0] for f in PROD_MODULES}
+
+
+def fail(msg: str) -> None:
+    print(f"[CHECK FAIL] {msg}", file=sys.stderr)
+    sys.exit(1)
+
+
+def check_python_ast_and_imports() -> None:
+    stdlib = set(sys.stdlib_module_names)
+    for fname in PROD_MODULES:
+        fpath = os.path.join(ROOT, fname)
+        if not os.path.isfile(fpath):
+            fail(f"Missing production module: {fname}")
+        src = open(fpath, encoding="utf-8").read()
+        tree = ast.parse(src, filename=fname)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".")[0]
+                    if top not in stdlib and top not in LOCAL_MOD_NAMES:
+                        fail(f"{fname}:{node.lineno} imports non-stdlib module '{alias.name}'")
+            elif isinstance(node, ast.ImportFrom) and node.module:
+                top = node.module.split(".")[0]
+                if top not in stdlib and top not in LOCAL_MOD_NAMES:
+                    fail(f"{fname}:{node.lineno} imports from non-stdlib module '{node.module}'")
+                if top in LOCAL_MOD_NAMES:
+                    for alias in node.names:
+                        if alias.name.startswith("_"):
+                            fail(f"{fname}:{node.lineno} imports private symbol '{alias.name}' from '{node.module}'")
+    print(f"[CHECK 1/7] AST, stdlib-only & import hygiene OK ({len(PROD_MODULES)} modules)")
+
+
+def check_version_parity() -> str:
+    net_src = open(os.path.join(ROOT, "net_utils.py"), encoding="utf-8").read()
+    m = re.search(r'^APP_VERSION\s*=\s*"([^"]+)"', net_src, re.M)
+    if not m:
+        fail("APP_VERSION not found in net_utils.py")
+    ver = m.group(1)
+    targets = [
+        ("pyproject.toml", f'version = "{ver}"'),
+        ("static/index.html", f"V{ver}"),
+        ("deploy/dnsbp-terminal.service", f"V{ver}"),
+        ("deploy/install_vps.sh", f"V{ver}"),
+        ("start_24x7.ps1", f"V{ver}"),
+        ("start_radar.bat", f"V{ver}"),
+    ]
+    for rel, needle in targets:
+        txt = open(os.path.join(ROOT, rel), encoding="utf-8").read()
+        if needle not in txt:
+            fail(f"Version drift in {rel}: expected '{needle}'")
+    print(f"[CHECK 2/7] Single-source version parity OK (V{ver})")
+    return ver
+
+
+def check_docs_links() -> None:
+    md_files = ["README.md", "AGENTS.md", "GLOSSARY.md", "CODING_STANDARDS.md"]
+    for sub in ("docs", os.path.join("docs", "adr")):
+        dpath = os.path.join(ROOT, sub)
+        if os.path.isdir(dpath):
+            for fn in sorted(os.listdir(dpath)):
+                if fn.endswith(".md"):
+                    md_files.append(os.path.join(sub, fn))
+    for rel in md_files:
+        fpath = os.path.join(ROOT, rel)
+        if not os.path.isfile(fpath):
+            continue
+        txt = open(fpath, encoding="utf-8").read()
+        if "](file:///" in txt:
+            fail(f"Broken local machine file:/// link found in {rel}")
+    print(f"[CHECK 3/7] Docs link hygiene OK ({len(md_files)} markdown files)")
+
+
+def check_deploy_hygiene() -> None:
+    inst = open(os.path.join(ROOT, "deploy", "install_vps.sh"), encoding="utf-8").read()
+    if "gmgn-cli@" not in inst:
+        fail("deploy/install_vps.sh must pin gmgn-cli@<version>")
+    if "root /usr/local/bin/dnsbp-backup.sh" in inst:
+        fail("deploy/install_vps.sh must run dnsbp-backup.sh as ${RUN_USER}, never root")
+    svc = open(os.path.join(ROOT, "deploy", "dnsbp-terminal.service"), encoding="utf-8").read()
+    if "EnvironmentFile=-" in svc:
+        fail("deploy/dnsbp-terminal.service must not use fail-open EnvironmentFile=-")
+    if "--require-auth" not in svc:
+        fail("deploy/dnsbp-terminal.service must pass --require-auth")
+    caddy = open(os.path.join(ROOT, "deploy", "Caddyfile.template"), encoding="utf-8").read()
+    if 'Referrer-Policy "no-referrer"' not in caddy:
+        fail('deploy/Caddyfile.template must enforce Referrer-Policy "no-referrer"')
+    print("[CHECK 4/7] Deploy & VPS hardening checks OK")
+
+
+def check_frontend_js_and_routes() -> None:
+    html_src = open(os.path.join(ROOT, "static", "index.html"), encoding="utf-8").read()
+    m = re.search(r"<script>([\s\S]*?)</script>", html_src)
+    if not m:
+        fail("No <script> block found in static/index.html")
+    js = m.group(1)
+    node_bin = shutil.which("node")
+    if node_bin:
+        tf = tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, encoding="utf-8")
+        try:
+            tf.write(js)
+            tf.close()
+            res = subprocess.run([node_bin, "--check", tf.name], capture_output=True, text=True)
+            if res.returncode != 0:
+                fail(f"Frontend JS syntax error:\n{res.stderr}")
+        finally:
+            if os.path.exists(tf.name):
+                os.unlink(tf.name)
+    else:
+        print("[CHECK 5/7] Skipping node --check (node not found on PATH)")
+
+    srv_src = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
+    srv_routes = set(re.findall(r'parsed\.path\s*==\s*"(/api/[a-z0-9/_-]+)"', srv_src))
+    ui_routes = set(re.findall(r"['\"](/api/[a-z0-9/_-]+)['\"]", js))
+    missing = sorted(ui_routes - srv_routes)
+    if missing:
+        fail(f"Frontend calls /api/* routes missing in server.py: {missing}")
+    print(f"[CHECK 5/7] Frontend JS syntax & /api/* route parity OK ({len(ui_routes)} UI routes verified)")
+
+
+def check_shell_syntax() -> None:
+    bash_bin = shutil.which("bash")
+    sh_files = [
+        os.path.join("deploy", fn)
+        for fn in sorted(os.listdir(os.path.join(ROOT, "deploy")))
+        if fn.endswith(".sh")
+    ]
+    if bash_bin and os.name != "nt":
+        for rel in sh_files:
+            res = subprocess.run([bash_bin, "-n", os.path.join(ROOT, rel)], capture_output=True, text=True)
+            if res.returncode != 0:
+                fail(f"Bash syntax error in {rel}:\n{res.stderr}")
+        print(f"[CHECK 6/7] Shell syntax check OK ({len(sh_files)} scripts)")
+    else:
+        print(f"[CHECK 6/7] Shell syntax check deferred to Linux/CI ({len(sh_files)} scripts present)")
+
+
+def run_tests() -> None:
+    res = subprocess.run([sys.executable, os.path.join(ROOT, "test_radar.py")], cwd=ROOT)
+    if res.returncode != 0:
+        fail("test_radar.py failed")
+    print("[CHECK 7/7] Automated test suite PASSED")
+
+
+def main() -> None:
+    check_python_ast_and_imports()
+    check_version_parity()
+    check_docs_links()
+    check_deploy_hygiene()
+    check_frontend_js_and_routes()
+    check_shell_syntax()
+    run_tests()
+    print("\nALL DNSBP GUARDRAIL CHECKS PASSED!")
+
+
+if __name__ == "__main__":
+    main()

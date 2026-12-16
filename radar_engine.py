@@ -1,13 +1,15 @@
-"""DNSBP Terminal V4.2 — Pure Mid-Cap Solana Swing Radar Engine:
+"""DNSBP Terminal V4.3.3 — Pure Mid-Cap Solana Swing Radar Engine:
 - 100% Mid-Cap Swing ($250K-$15M): Trending 6h/24h + Hot-Searches 1h/6h/24h + Smart Money/KOL + DexScreener Mid-Cap + CT Alpha
 - Zero-Junk DB + Anti-Duplicate Entry Siap <-> Paper <-> Riwayat Lifecycle
-- V4.2 Brain, Timing & Exit Intelligence: Support/Resistance Guards + Dynamic Support SL + Adaptive TP by MC + Soft BEP + Smart Time-Stop + 2-Tick Anti-Wick SL + Equal-Risk Sizing + Smart Watchlist Retention + Free 15m Reversal Detector + CT Alpha Pin Immunity
+- V4.3.3 Brain, Timing & Exit Intelligence: Support/Resistance Guards + Dynamic Support SL + Adaptive TP by MC + Soft BEP + Smart Time-Stop + 2-Tick Anti-Wick SL + Equal-Risk Sizing + Smart Watchlist Retention + Free 15m Reversal Detector + CT Alpha Pin Immunity
 - 2.5s Free Real-Time Jupiter v3 + 6s DexScreener + GeckoTerminal 15m/5m
 - Compact RAM-only SSE Delta Snapshot (~3 KB) & 429 Circuit Breaker
 """
 
 from concurrent.futures import ThreadPoolExecutor
 import heapq
+import logging
+import os
 import threading
 import time
 from collections import deque
@@ -18,6 +20,7 @@ from auditor import (
     MODE_MIDCAP,
     analyze_kline_15m,
     analyze_kline_5m,
+    analyze_top15_holders,
     detect_velocity_spike,
     evaluate_deep_audit,
     evaluate_sniper_trigger,
@@ -29,10 +32,13 @@ from auditor import (
     quick_screen_candidate,
 )
 from db import RadarDB
-from gmgn_client import GmgnClient, is_valid_sol_address
-from live_prices import LivePriceFeed, _get_json
+from gmgn_client import GmgnClient
+from live_prices import LivePriceFeed
 from narrative import evaluate_narrative, parse_ct_watchlist
+from net_utils import APP_VERSION, is_valid_sol_address
 from solana_rpc import SolanaRpcPreChecker
+
+logger = logging.getLogger("dnsbp.engine")
 
 SKIP_BASE_TOKENS = {
     "So11111111111111111111111111111111111111112",
@@ -65,8 +71,8 @@ class RadarEngine:
         self.client = client
         self.price_feed = LivePriceFeed()
         self.rpc_checker = SolanaRpcPreChecker()
-        self._io_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="v40-io")
-        self._web_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="v40-web")
+        self._io_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="dnsbp-io")
+        self._web_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="dnsbp-web")
         self._stop_evt = threading.Event()
         self._wake_evt = threading.Event()
         self._thread: Optional[threading.Thread] = None
@@ -77,6 +83,10 @@ class RadarEngine:
         self._reversal_running = False
         self._lp_drain_strikes: dict[int, tuple[int, int]] = {}
         self._peak_cache: dict[str, float] = {}
+        self._peak_gen: dict[str, int] = {}
+        self._started_at: float = time.monotonic()
+        self._error_count: int = 0
+        self._thread_restarts: int = 0
 
         # Live runtime state
         self.running = False
@@ -111,6 +121,7 @@ class RadarEngine:
         self._audit_heap: list[tuple[float, int, str, str]] = []
         self._heap_seq: int = 0
         self._queued_prio: dict[str, float] = {}
+        self._queued_tag: dict[str, str] = {}
         self._candidate_sources: dict[str, set[str]] = {}
         self._audited_ts: dict[str, float] = {}
         self._watch_passive_until: dict[str, float] = {}
@@ -139,6 +150,7 @@ class RadarEngine:
     def clear_peak_cache(self, address: str) -> None:
         with self._state_lock:
             self._peak_cache.pop(address, None)
+            self._peak_gen[address] = self._peak_gen.get(address, 0) + 1
 
     def _get_watchlist_prioritized(
         self, settings: dict[str, Any], limit: int = 40, preloaded: Optional[list[dict[str, Any]]] = None
@@ -163,6 +175,19 @@ class RadarEngine:
         with self._state_lock:
             self.logs.appendleft(entry)
             self.state_rev += 1
+        lvl_s = (level or "info").lower()
+        if lvl_s in ("err", "error"):
+            logger.error("%s", msg)
+        elif lvl_s in ("warn", "warning"):
+            logger.warning("%s", msg)
+        else:
+            logger.info("[%s] %s", lvl_s, msg)
+
+    def bump_state_rev(self) -> None:
+        self._bump_state_rev()
+
+    def is_stopping(self) -> bool:
+        return self._stop_evt.is_set()
 
     def set_focus(self, address: str) -> None:
         ca = (address or "").strip()
@@ -233,26 +258,32 @@ class RadarEngine:
             self._mark_audited(addr, time.monotonic() + extra)
 
     def start(self) -> None:
-        if self._thread and self._thread.is_alive():
-            return
-        self._stop_evt.clear()
-        self.running = True
-        self._thread = threading.Thread(target=self._loop, name="radar-loop", daemon=True)
-        self._price_thread = threading.Thread(target=self._price_loop, name="live-price-loop", daemon=True)
-        self._thread.start()
-        self._price_thread.start()
+        with self._state_lock:
+            if self._thread and self._thread.is_alive():
+                return
+            self._stop_evt.clear()
+            self.running = True
+            self._started_at = time.monotonic()
+            now_m = self._started_at
+            self._radar_hb = now_m
+            self._price_hb = now_m
+            self._thread = threading.Thread(target=self._loop, name="radar-loop", daemon=True)
+            self._price_thread = threading.Thread(target=self._price_loop, name="live-price-loop", daemon=True)
+            self._thread.start()
+            self._price_thread.start()
         cfg = self.db.get_settings()
         self.log(
             "info",
-            f"DNSBP Terminal V4.3 aktif (Pure Mid-Cap ${cfg['mc_min']:,.0f}-${cfg['mc_max']:,.0f}) — Post-TP1 BEP/Trailing + Dynamic Slippage + Equity Analytics.",
+            f"DNSBP Terminal V{APP_VERSION} aktif (Pure Mid-Cap ${cfg['mc_min']:,.0f}-${cfg['mc_max']:,.0f}) — Post-TP1 BEP/Trailing + Dynamic Slippage + Equity Analytics.",
         )
 
     def stop(self) -> None:
-        self._stop_evt.set()
-        self._wake_evt.set()
+        with self._state_lock:
+            self._stop_evt.set()
+            self._wake_evt.set()
+            self.running = False
         self._io_pool.shutdown(wait=False)
         self._web_pool.shutdown(wait=False)
-        self.running = False
 
     def ensure_threads_alive(self) -> None:
         """Self-healing 24/7 watchdog (thread-safe): restart background loops if either died unexpectedly."""
@@ -263,10 +294,12 @@ class RadarEngine:
             if self._thread is not None and not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._loop, name="radar-loop", daemon=True)
                 self._thread.start()
+                self._thread_restarts += 1
                 restarted.append("radar-loop")
             if self._price_thread is not None and not self._price_thread.is_alive():
                 self._price_thread = threading.Thread(target=self._price_loop, name="live-price-loop", daemon=True)
                 self._price_thread.start()
+                self._thread_restarts += 1
                 restarted.append("live-price-loop")
         for name in restarted:
             self.log("warn", f"Watchdog 24/7: {name} otomatis dimulai ulang.")
@@ -281,7 +314,7 @@ class RadarEngine:
             self._last_hot_at = min(self._last_hot_at, now_m - 77.0)
             self._last_dexs_disc_at = min(self._last_dexs_disc_at, now_m - 92.0)
         self._wake_evt.set()
-        self.log("info", "Scan radar Mid-Cap V4.3 dipicu manual...")
+        self.log("info", f"Scan radar Mid-Cap V{APP_VERSION} dipicu manual...")
         return True
 
     def toggle_pause(self) -> bool:
@@ -498,19 +531,25 @@ class RadarEngine:
         # Zero-Junk DB: NEVER store REJECTED tokens into SQLite! Keep transient inspection in _manual_cache.
         audit["updated_ts"] = int(time.time())
         if audit["verdict"] == "REJECTED":
-            if existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "WATCHLIST"):
-                why_r = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch saat audit ulang"
-                self.db.expire_audit(addr, f"Dicoret saat {'Re-Audit' if is_reaudit else 'Audit Manual'}: {why_r}")
-            audit["signal_price"] = audit["price"]
-            audit["signal_mc"] = audit["mc"]
-            audit["peak_price"] = audit["price"]
-            audit["peak_mult"] = 1.0
-            with self._state_lock:
-                self._manual_cache[addr] = audit
-                if len(self._manual_cache) > 20:
-                    self._manual_cache.pop(next(iter(self._manual_cache)), None)
-        elif existing_db is not None or in_range:
-            # Persist BOTH manual_audit AND re_audit (including Re-Audit on free_fallback previews!) when in_range or already in DB
+            why_r = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch saat audit ulang"
+            audit.setdefault("detail", {})["reaudit_warning"] = why_r
+            if self.db.upsert_audit(audit, preserve_signal_on_reaudit=False, only_if_open_paper=True):
+                # DM-3: Atomically confirmed OPEN Paper Trade inside db._lock -> stays ENTERED with reaudit_warning
+                with self._state_lock:
+                    self._manual_cache.pop(addr, None)
+            else:
+                if existing_db is not None and existing_db.get("verdict") in ("SCOUT_PASS", "WATCHLIST"):
+                    self.db.expire_audit(addr, f"Dicoret saat {'Re-Audit' if is_reaudit else 'Audit Manual'}: {why_r}")
+                audit["signal_price"] = audit["price"]
+                audit["signal_mc"] = audit["mc"]
+                audit["peak_price"] = audit["price"]
+                audit["peak_mult"] = 1.0
+                with self._state_lock:
+                    self._manual_cache[addr] = audit
+                    if len(self._manual_cache) > 20:
+                        self._manual_cache.pop(next(iter(self._manual_cache)), None)
+        elif in_range or (existing_db is not None and existing_db.get("verdict") not in ("EXPIRED", "REJECTED")):
+            # Persist manual_audit/re_audit when in_range or updating an active DB row (never resurrect out-of-range EXPIRED!)
             preserve = existing_db is not None and existing_db.get("verdict") == "SCOUT_PASS"
             is_new_m = self.db.upsert_audit(audit, preserve_signal_on_reaudit=preserve)
             if is_new_m or existing_db is None or existing_db.get("verdict") != audit["verdict"]:
@@ -588,7 +627,7 @@ class RadarEngine:
         self.clear_peak_cache(addr)
         pt = None
         paper_err = ""
-        if open_paper and settings.get("auto_paper_trade", True):
+        if open_paper:
             pt = self.db.open_paper_trade(promoted, settings, live_price=live_p, live_mc=live_mc, live_liq=live_liq, is_auto=False)
             if not pt:
                 paper_err = self.db.last_paper_error
@@ -670,13 +709,18 @@ class RadarEngine:
         pts = list((kline_obj or {}).get("points") or [])
         ohlcv = [list(row) for row in ((kline_obj or {}).get("ohlcv") or [])]
         live_pts = self.price_feed.get_history(addr)
-        if live_pts:
+        now_ts_k = int(time.time())
+        if len(pts) >= 4:
+            # Keep 15m/5m candle time axis honest: append at most 1 live price tail point instead of 80 2.5s ticks!
+            if cur_p > 0 and now_ts_k > int(pts[-1][0]):
+                pts.append([now_ts_k, cur_p])
+        elif live_pts:
             last_k_ts = pts[-1][0] if pts else 0
             for ts, p in live_pts:
                 if ts > last_k_ts and p > 0:
                     pts.append([ts, p])
         elif cur_p > 0 and pts:
-            pts.append([int(time.time()), cur_p])
+            pts.append([now_ts_k, cur_p])
 
         if ohlcv and cur_p > 0:
             last_c = list(ohlcv[-1])
@@ -714,12 +758,97 @@ class RadarEngine:
             "dist_resistance_pct": ffloat((k15 or {}).get("dist_resistance_pct")),
         }
 
-    def archive_token(self, address: str) -> None:
-        self.db.set_archived(address.strip(), True)
+    def archive_token(self, address: str) -> bool:
+        addr_c = address.strip()
+        if not self.db.set_archived(addr_c, True):
+            return False
         self._bump_state_rev()
-        self.log("info", f"Token {address[:6]}… dipindahkan ke Riwayat.")
+        self.log("info", f"Token {addr_c[:6]}… dipindahkan ke Riwayat.")
+        return True
 
-    # ---- Dedicated 2.5s Free Real-Time Price + 18s Rebound Watcher + 30s Auto-Lifecycle Loop ----
+    def open_manual_paper_trade(self, address: str) -> tuple[bool, dict[str, Any]]:
+        """Public Paper Trade open seam for HTTP API (validates audit, fetches live LP/price, persists manual cache cleanly)."""
+        addr = (address or "").strip()
+        audit = self.get_any_audit(addr)
+        if not audit:
+            return False, {"ok": False, "error": "Audit token belum tersedia. Bedah CA dulu."}
+        det_p = audit.get("detail") or {}
+        exp_r = str(audit.get("expired_reason") or "").strip().lower()
+        is_killed_exp = audit.get("verdict") == "EXPIRED" and (
+            exp_r.startswith("dicoret") or exp_r.startswith("batal bidik: lp")
+        )
+        if (
+            audit.get("verdict") == "REJECTED"
+            or is_killed_exp
+            or audit.get("source_tag") == "free_fallback"
+            or bool(det_p.get("deferred_security"))
+            or bool(det_p.get("fail_closed"))
+            or str(audit.get("hold_tag") or det_p.get("hold_tag") or "").upper() == "DATA KURANG"
+        ):
+            return False, {
+                "ok": False,
+                "error": "Tidak bisa buka Paper Trade pada token Dicoret, Audit Lite, Data Kurang, atau Preview Gratis (klik Re-Audit dulu).",
+            }
+
+        settings = self.db.get_settings()
+        live = self.price_feed.get(addr) or {}
+        live_p = ffloat(live.get("price"))
+        sup = ffloat(audit.get("supply")) or (
+            ffloat(audit["mc"]) / ffloat(audit["price"]) if ffloat(audit.get("price")) > 0 else 0.0
+        )
+        live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else ffloat(live.get("mc") or audit.get("mc"))
+        live_liq: Optional[float] = float(live["liquidity"]) if (_dexs_fresh(live, 180) and "liquidity" in live) else None
+        if live_liq is None:
+            ds_q = self.price_feed.fetch_dexs_quick(addr)
+            if ds_q and ("liquidity" in ds_q):
+                live_liq = float(ds_q["liquidity"])
+        pt = self.db.open_paper_trade(
+            audit, settings, live_price=live_p, live_mc=live_mc, live_liq=live_liq, is_auto=False
+        )
+        if not pt:
+            return False, {"ok": False, "error": self.db.last_paper_error or "Gagal membuka Paper Trade."}
+        if self.db.get_audit(addr) is None:
+            self.db.upsert_audit(audit, preserve_signal_on_reaudit=False)
+            with self._state_lock:
+                self._manual_cache.pop(addr, None)
+        self.clear_peak_cache(addr)
+        self._bump_state_rev()
+        self.log("ok", f"Paper Trade Mid-Cap dibuka: {pt['symbol']} ${pt['initial_usd']:.0f} @ MC ${pt['entry_mc']:,.0f}")
+        return True, {"ok": True, "trade": pt}
+
+    def close_manual_paper_trade(self, trade_id: int) -> tuple[bool, dict[str, Any]]:
+        """Public Paper Trade manual-close seam passing BOTH live price & live liquidity."""
+        settings = self.db.get_settings()
+        open_pts = self.db.get_open_paper_trades()
+        target_pt = next((x for x in open_pts if int(x.get("id") or 0) == trade_id), None)
+        live_liq_cl: Optional[float] = None
+        live_p_cl: Optional[float] = None
+        live_mc_cl: Optional[float] = None
+        if target_pt:
+            addr_cl = target_pt["address"]
+            live_cl = self.price_feed.get(addr_cl) or {}
+            p_raw = ffloat(live_cl.get("price"))
+            if p_raw > 0:
+                live_p_cl = p_raw
+                with self._state_lock:
+                    sup_cl = self._supply_map.get(addr_cl, 0.0)
+                if sup_cl > 0:
+                    live_mc_cl = p_raw * sup_cl
+                elif ffloat(live_cl.get("mc")) > 0:
+                    live_mc_cl = ffloat(live_cl.get("mc"))
+            if _dexs_fresh(live_cl, 300) and "liquidity" in live_cl:
+                live_liq_cl = float(live_cl["liquidity"])
+        res = self.db.close_paper_trade_manual(
+            trade_id, settings=settings, live_liq=live_liq_cl, live_price=live_p_cl, live_mc=live_mc_cl
+        )
+        if not res:
+            return False, {"ok": False, "error": "Posisi tidak ditemukan atau sudah tutup."}
+        self.clear_lp_drain_strike(trade_id)
+        self._bump_state_rev()
+        self.log("info", f"Paper Trade {res['symbol']} ditutup manual -> pindah ke Riwayat.")
+        return True, {"ok": True, "trade": res}
+
+    # ---- Dedicated 2.5s Free Real-Time Price + 22s Rebound Watcher + 30s Auto-Lifecycle Loop ----
 
     def _price_loop(self) -> None:
         while not self._stop_evt.is_set():
@@ -728,6 +857,9 @@ class RadarEngine:
             try:
                 self._price_tick()
             except Exception as exc:
+                with self._state_lock:
+                    self._error_count += 1
+                logger.exception("Live price tick error")
                 self.log("warn", f"Live price tick warn: {exc}")
             elapsed = time.monotonic() - t0
             self._stop_evt.wait(timeout=max(0.8, 2.5 - elapsed))
@@ -777,6 +909,7 @@ class RadarEngine:
         with self._state_lock:
             self._supply_map.update(addr_supply)
             self._active_tracked = set(addrs)
+            pre_peak_gens = {a["address"]: self._peak_gen.get(a["address"], 0) for a in (armed + triggered + watch)}
 
         if not addrs:
             return
@@ -790,9 +923,15 @@ class RadarEngine:
             u = updates.get(addr_a)
             if u and u.get("price", 0) > 0:
                 lp_a = float(u["price"])
-                prev_pk = max(float(a.get("peak_price") or 0.0), self._peak_cache.get(addr_a, 0.0))
-                if lp_a > prev_pk:
-                    self._peak_cache[addr_a] = lp_a
+                should_write = False
+                with self._state_lock:
+                    # B-H6: Discard stale pre-fetch_batch peak comparison if clear_peak_cache ran concurrently!
+                    if self._peak_gen.get(addr_a, 0) == pre_peak_gens.get(addr_a, 0):
+                        prev_pk = max(float(a.get("peak_price") or 0.0), self._peak_cache.get(addr_a, 0.0))
+                        if lp_a > prev_pk:
+                            self._peak_cache[addr_a] = lp_a
+                            should_write = True
+                if should_write:
                     self.db.update_peak_mult(addr_a, lp_a)
 
         lp_drain_pct = max(10.0, ffloat(settings.get("lp_drain_exit_pct", 40.0))) / 100.0
@@ -935,6 +1074,7 @@ class RadarEngine:
         mc_min = ffloat(settings.get("mc_min", 250000))
         mc_max = ffloat(settings.get("mc_max", 15000000))
         rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
+        revenge_map = self.db.get_revenge_cooldown_map([a["address"] for a in dt_watch if a.get("address")], rev_hours)
         min_v5_req = min(min_vol_5m, max(750.0, min_vol_5m * 0.50)) if min_vol_5m > 0 else 0.0
         ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
         now_m = time.monotonic()
@@ -954,7 +1094,7 @@ class RadarEngine:
                 continue
             if addr in open_addrs or fint(a.get("holders")) < 800:
                 continue
-            if self.db.in_revenge_cooldown(addr, rev_hours)[0]:
+            if addr in revenge_map:
                 continue
             live = self.price_feed.get(addr) or {}
             ds_ok_rev = _dexs_fresh(live, 240)
@@ -1052,6 +1192,8 @@ class RadarEngine:
         now_m = time.monotonic()
         ct_set = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
         rev_hours = max(0.0, ffloat(settings.get("revenge_cooldown_hours", 12.0)))
+        all_lc_addrs = [a["address"] for a in (watch_list + triggered_list + (armed_list or [])) if a.get("address")]
+        revenge_map = self.db.get_revenge_cooldown_map(all_lc_addrs, rev_hours)
         keep_v1h_floor = max(min_watch_vol, (max(12_000.0, adapt_vol_1h * 0.80) if adapt_vol_1h > 0 else min_vol_1h * 0.80))
         # Exclude ARUS JUAL from fast 60s velocity spikes (stops 2m ping-pong on 2x-sell coins; handled by 15m arus_jual_ok wakeup!)
         fast_spike_tags = ("", "VOL SEPI", "AUDIT LITE", "PANTAU", "PISAU JATUH")
@@ -1115,7 +1257,7 @@ class RadarEngine:
                         self.log("info", f"Riwayat (Expired) {sym}: volume Watchlist mati > {int(eff_watch_exp_sec/60)}m")
                     continue
 
-            if self.db.in_revenge_cooldown(addr, rev_hours)[0]:
+            if addr in revenge_map:
                 continue
 
             holders_cnt = fint(a.get("holders"))
@@ -1197,8 +1339,8 @@ class RadarEngine:
             )
 
             trig_uts = int(a.get("updated_ts") or 0)
-            in_rc_tr, rc_tr_msg = self.db.in_revenge_cooldown(addr, rev_hours)
-            if in_rc_tr:
+            rc_tr_msg = revenge_map.get(addr, "")
+            if rc_tr_msg:
                 if self.db.expire_audit(addr, f"Entry Siap dibersihkan: {rc_tr_msg}", expected_verdict="SCOUT_PASS", expected_stage="ENTRY_TRIGGERED", expected_updated_ts=trig_uts):
                     self._bump_state_rev()
                     self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Entry Siap ({rc_tr_msg})")
@@ -1221,8 +1363,8 @@ class RadarEngine:
             sym = a.get("symbol", "?")
             armed_ts = int(a.get("armed_ts") or a.get("updated_ts") or now)
             arm_uts = int(a.get("updated_ts") or 0)
-            in_rc_arm, rc_arm_msg = self.db.in_revenge_cooldown(addr, rev_hours)
-            if in_rc_arm:
+            rc_arm_msg = revenge_map.get(addr, "")
+            if rc_arm_msg:
                 if self.db.expire_audit(addr, f"Siap Bidik dibersihkan: {rc_arm_msg}", expected_verdict="SCOUT_PASS", expected_stage="ARMED", expected_updated_ts=arm_uts):
                     self._bump_state_rev()
                     self.log("info", f"Riwayat (Anti-Revenge) {sym}: dibersihkan dari Siap Bidik ({rc_arm_msg})")
@@ -1345,6 +1487,9 @@ class RadarEngine:
             try:
                 self._tick()
             except Exception as exc:
+                with self._state_lock:
+                    self._error_count += 1
+                logger.exception("Error in radar loop")
                 self.log("err", f"Error loop radar: {exc}")
             self._wake_evt.wait(timeout=4.0)
             self._wake_evt.clear()
@@ -1356,31 +1501,50 @@ class RadarEngine:
         mc_max = fint(settings.get("mc_max", 15000000))
 
         # 1. GMGN Mid-Cap Trending 6h / 24h (server-filtered) + Marquee Ribbon
-        if now_m - self._last_midcap_tr_at >= 75.0:
-            self._midcap_tr_toggle = not self._midcap_tr_toggle
-            interval = "6h" if self._midcap_tr_toggle else "24h"
-            ok_mc = self._fetch_midcap_trending(interval, settings)
-            self._last_midcap_tr_at = now_m if ok_mc else (now_m - 60.0)
+        with self._state_lock:
+            run_tr = (now_m - self._last_midcap_tr_at) >= 75.0
+            if run_tr:
+                self._midcap_tr_toggle = not self._midcap_tr_toggle
+                tr_interval = "6h" if self._midcap_tr_toggle else "24h"
+                self._last_midcap_tr_at = now_m
+            else:
+                tr_interval = ""
+        if run_tr:
+            ok_mc = self._fetch_midcap_trending(tr_interval, settings)
+            if not ok_mc:
+                with self._state_lock:
+                    self._last_midcap_tr_at = min(self._last_midcap_tr_at, now_m - 60.0)
 
         # 2. GMGN Mid-Cap Hot-Searches rotating 1h -> 6h -> 24h
-        if now_m - self._last_hot_at >= 75.0:
-            self._last_hot_at = now_m
-            h_int = _HOT_INTERVALS[self._hot_idx % len(_HOT_INTERVALS)]
-            self._hot_idx += 1
+        with self._state_lock:
+            run_hot = (now_m - self._last_hot_at) >= 75.0
+            if run_hot:
+                self._last_hot_at = now_m
+                h_int = _HOT_INTERVALS[self._hot_idx % len(_HOT_INTERVALS)]
+                self._hot_idx += 1
+            else:
+                h_int = ""
+        if run_hot:
             self._fetch_hot_searches(h_int, mc_min, mc_max, settings)
 
         # 3. GMGN Smart Money & KOL Mid-Cap Buys (>= $200) — calm 150s cadence saves ~1,450 CLI spawns/day!
-        if now_m - self._last_sm_at >= 150.0:
-            self._last_sm_at = now_m
+        with self._state_lock:
+            run_sm = (now_m - self._last_sm_at) >= 150.0
+            if run_sm:
+                self._last_sm_at = now_m
+            run_kol = (now_m - self._last_kol_at) >= 150.0
+            if run_kol:
+                self._last_kol_at = now_m
+            run_dexs_disc = (now_m - self._last_dexs_disc_at) >= 90.0
+            if run_dexs_disc:
+                self._last_dexs_disc_at = now_m
+        if run_sm:
             self._fetch_track("smartmoney", settings)
-
-        if now_m - self._last_kol_at >= 150.0:
-            self._last_kol_at = now_m
+        if run_kol:
             self._fetch_track("kol", settings)
 
         # 4. FREE DexScreener Top Active / Boosted Mid-Cap Discovery (0 GMGN quota!)
-        if now_m - self._last_dexs_disc_at >= 90.0:
-            self._last_dexs_disc_at = now_m
+        if run_dexs_disc:
             self._fetch_dexs_midcap_boosts(settings)
 
         # 5. Deep Audit highest-priority candidate ONLY when quota remaining >= 3
@@ -1423,6 +1587,7 @@ class RadarEngine:
                 if (-neg_p) < cur_best - 1e-6:
                     continue
                 self._queued_prio.pop(addr, None)
+                self._queued_tag.pop(addr, None)
                 srcs = self._candidate_sources.pop(addr, None)
                 if srcs and len(srcs) >= 2:
                     src_tag = f"{src_tag} (+{len(srcs)-1}x)"
@@ -1482,20 +1647,33 @@ class RadarEngine:
                 if prio <= self._queued_prio[min_addr]:
                     return False
                 self._queued_prio.pop(min_addr, None)
+                self._queued_tag.pop(min_addr, None)
                 self._candidate_sources.pop(min_addr, None)
                 if len(self._audit_heap) > 200:
                     self._audit_heap = [x for x in self._audit_heap if x[2] in self._queued_prio]
                     heapq.heapify(self._audit_heap)
             srcs = self._candidate_sources.setdefault(addr, set())
+            added_src = src_bucket not in srcs
             srcs.add(src_bucket)
-            if len(srcs) >= 2:
-                prio += 32.0 * (len(srcs) - 1)
             prev_p = self._queued_prio.get(addr, -1.0)
-            upgraded = (not is_new) and (prio > prev_p + 1.0)
-            if prio > prev_p:
-                self._queued_prio[addr] = prio
+            prev_tag = self._queued_tag.get(addr, "")
+            if is_new:
+                eff_prio = prio + (32.0 * (len(srcs) - 1) if len(srcs) >= 2 else 0.0)
+            else:
+                # B-H5: Always add +32 confluence bonus onto max(prev_p, prio) when a distinct new source arrives!
+                eff_prio = max(prev_p, prio) + (32.0 if (added_src and len(srcs) >= 2) else 0.0)
+
+            # B-H5: Preserve active wakeup tags (velocity_spike / wakeup / reversal) so passive trending never strips them!
+            prev_is_wake = any(k in prev_tag.lower() for k in ("velocity_spike", "wakeup", "reversal"))
+            new_is_wake = any(k in src_tag.lower() for k in ("velocity_spike", "wakeup", "reversal"))
+            eff_tag = prev_tag if (prev_is_wake and not new_is_wake) else src_tag
+
+            upgraded = (not is_new) and (eff_prio > prev_p + 1.0)
+            if eff_prio > prev_p:
+                self._queued_prio[addr] = eff_prio
+                self._queued_tag[addr] = eff_tag
                 self._heap_seq += 1
-                heapq.heappush(self._audit_heap, (-prio, self._heap_seq, addr, src_tag))
+                heapq.heappush(self._audit_heap, (-eff_prio, self._heap_seq, addr, eff_tag))
             return is_new or upgraded
 
     def _fetch_midcap_trending(self, interval: str, settings: dict[str, Any]) -> bool:
@@ -1650,8 +1828,8 @@ class RadarEngine:
                 self._enqueue_candidate(addr, f"{mode_track}_buy:{who}", None, settings, open_addrs=open_addrs)
 
     def _fetch_dexs_midcap_boosts(self, settings: dict[str, Any]) -> None:
-        """FREE DexScreener Top Boosted Solana Mid-Cap discovery (0 GMGN quota)."""
-        boosts = _get_json("https://api.dexscreener.com/token-boosts/top/v1", timeout=6)
+        """FREE DexScreener Top Boosted Solana Mid-Cap discovery (0 GMGN quota, 429-aware)."""
+        boosts = self.price_feed.fetch_dexs_json("https://api.dexscreener.com/token-boosts/top/v1", timeout=6)
         if not isinstance(boosts, list):
             return
         sol_addrs = []
@@ -1664,7 +1842,7 @@ class RadarEngine:
                 break
         if not sol_addrs:
             return
-        pairs = _get_json("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(sol_addrs), timeout=6)
+        pairs = self.price_feed.fetch_dexs_json("https://api.dexscreener.com/tokens/v1/solana/" + ",".join(sol_addrs), timeout=6)
         if not isinstance(pairs, list):
             return
         mc_min = ffloat(settings.get("mc_min", 250000))
@@ -1905,6 +2083,26 @@ class RadarEngine:
         vol_ok_pre, _, _ = passes_volume_gate(vol_1h, vol_5m, eff_vol_6h, liq, buy_v1h, sell_v1h, settings)
         low_vol_pre = not vol_ok_pre
 
+        # B-M2: Break Quota-Turbo Catch-22 for established $1M+ CEX mid-caps with healthy volume & activity (reused in step 4!)
+        pre_holders = None
+        if (
+            not low_vol_pre
+            and not sell_heavy_pre
+            and not has_fuel_pre
+            and holders_pre_ok
+            and (sm_w >= 5 or vis_c >= 15)
+            and mc >= 1_000_000.0
+            and not existing_has_cex
+            and self.client.limiter.status()["remaining"] >= 5
+        ):
+            pre_holders = self.client.token_holders(addr, limit=15)
+            if pre_holders is None and self.client.limiter.cooldown_remaining() > 0:
+                return
+            if pre_holders is not None:
+                h_pre_chk = analyze_top15_holders(pre_holders)
+                if h_pre_chk.get("cex_names"):
+                    has_fuel_pre = True
+
         if low_vol_pre or sell_heavy_pre or not has_fuel_pre:
             if existing_db and existing_db.get("verdict") in ("SCOUT_PASS", "ENTERED"):
                 self._mark_watch_passive(addr, 1800.0)
@@ -1952,7 +2150,7 @@ class RadarEngine:
         sec = self.client.token_security(addr)
         if sec is None and self.client.limiter.cooldown_remaining() > 0:
             return  # Abort cleanly during 429 cooldown without wasting holders call or writing DATA KURANG
-        holders = self.client.token_holders(addr, limit=15)
+        holders = pre_holders if pre_holders is not None else self.client.token_holders(addr, limit=15)
         if holders is None and self.client.limiter.cooldown_remaining() > 0:
             return
         try:
@@ -2160,10 +2358,12 @@ class RadarEngine:
         if focus_ca:
             self.set_focus(focus_ca)
         self.ensure_threads_alive()
+        now_m = time.monotonic()
         with self._state_lock:
             s_rev = self.state_rev
             active_tr = list(self.trending_midcap)
-            f_ca = focus_ca or self._focus_ca
+            active_focus = self._focus_ca if (self._focus_ca and (now_m - self._focus_ts) < 300.0) else ""
+            f_ca = focus_ca or active_focus
             tracked = set(self._active_tracked)
             sup_map = dict(self._supply_map)
 
@@ -2250,13 +2450,12 @@ class RadarEngine:
         hist = [self._enrich_audit_live(a, settings, open_addrs) for a in self.db.list_history(limit=60)]
         manuals = {a["address"]: self._enrich_audit_live(a, settings, open_addrs) for a in manuals_copy}
         present_addrs = {a["address"] for a in (sigs + armed + watch + hist)} | set(manuals.keys())
-        paper_audits: dict[str, Any] = {}
-        for pt in all_paper:
-            pa = pt["address"]
-            if pa not in present_addrs and pa not in paper_audits:
-                db_a = self.db.get_audit(pa)
-                if db_a:
-                    paper_audits[pa] = self._enrich_audit_live(db_a, settings, open_addrs)
+        missing_pa = [pt["address"] for pt in all_paper if pt["address"] not in present_addrs]
+        batch_pa = self.db.get_audits_by_addresses(missing_pa)
+        paper_audits: dict[str, Any] = {
+            pa: self._enrich_audit_live(db_a, settings, open_addrs)
+            for pa, db_a in batch_pa.items()
+        }
 
         pipe = self.db.pipeline_counts()
         pipe["signals"] = len(sigs)
@@ -2267,7 +2466,7 @@ class RadarEngine:
         pipe["scanned"] = pipe["watchlist"] + pipe["armed"] + pipe["signals"] + pipe["history"] + len(opens) + filtered_cnt
 
         return {
-            "version": "4.3",
+            "version": APP_VERSION,
             "trading_mode": MODE_MIDCAP,
             "state_rev": s_rev,
             "server_ts": int(time.time()),
@@ -2295,4 +2494,94 @@ class RadarEngine:
             "analytics": self.db.paper_analytics(trades=all_paper_full),
             "settings": self.db.get_public_settings(),
             "logs": logs,
+        }
+
+    def health_status(self) -> dict[str, Any]:
+        """Authoritative liveness + heartbeat freshness + SQLite probe for /healthz."""
+        now_m = time.monotonic()
+        with self._state_lock:
+            running = self.running
+            stopping = self._stop_evt.is_set()
+            paused = self.paused
+            r_alive = self._thread.is_alive() if self._thread is not None else (not running)
+            p_alive = self._price_thread.is_alive() if self._price_thread is not None else (not running)
+            r_age = round(now_m - self._radar_hb, 1) if self._radar_hb > 0 else 0.0
+            p_age = round(now_m - self._price_hb, 1) if self._price_hb > 0 else 0.0
+        db_ok = True
+        try:
+            db_ok = bool(self.db.journal_mode())
+        except Exception:
+            db_ok = False
+        stale_price = bool(running and self._price_hb > 0 and p_age > 90.0)
+        stale_radar = bool(running and not paused and self._radar_hb > 0 and r_age > 240.0)
+        ok = (not stopping) and db_ok and ((not running) or (r_alive and p_alive and not stale_price and not stale_radar))
+        return {
+            "ok": ok,
+            "status": "ok" if ok else "degraded",
+            "version": APP_VERSION,
+            "db_ok": db_ok,
+            "radar_alive": r_alive,
+            "price_alive": p_alive,
+            "radar_hb_age_sec": r_age,
+            "price_hb_age_sec": p_age,
+        }
+
+    def diagnostics(self) -> dict[str, Any]:
+        """Authenticated read-only diagnostics payload for GET /api/diagnostics."""
+        h = self.health_status()
+        now_m = time.monotonic()
+        with self._state_lock:
+            uptime_sec = round(max(0.0, now_m - self._started_at), 1)
+            err_cnt = self._error_count
+            restarts = self._thread_restarts
+            manual_cnt = len(self._manual_cache)
+            peak_cnt = len(self._peak_cache)
+            tracked_cnt = len(self._active_tracked)
+            lp_strikes = len(self._lp_drain_strikes)
+        with self._queue_lock:
+            q_len = len(self._queued_prio)
+            aud_ts_cnt = len(self._audited_ts)
+            passive_cnt = len(self._watch_passive_until)
+            kline_cnt = len(self._kline_cache)
+        db_bytes = 0
+        wal_bytes = 0
+        try:
+            if os.path.exists(self.db.db_path):
+                db_bytes = os.path.getsize(self.db.db_path)
+            wal_p = self.db.db_path + "-wal"
+            if os.path.exists(wal_p):
+                wal_bytes = os.path.getsize(wal_p)
+        except OSError:
+            pass
+        return {
+            "ok": h["ok"],
+            "version": APP_VERSION,
+            "mode": MODE_MIDCAP,
+            "uptime_sec": uptime_sec,
+            "health": h,
+            "paused": self.paused,
+            "scan_count": self.scan_count,
+            "last_scan_ts": self.last_scan_ts,
+            "error_count": err_cnt,
+            "thread_restarts": restarts,
+            "gmgn_cli_bin": self.client.cli_bin,
+            "cli_stats": self.client.stats(),
+            "rate_limit": self.client.limiter.status(),
+            "price_feed": self.price_feed.status(),
+            "caches": {
+                "queue_len": q_len,
+                "audited_ts": aud_ts_cnt,
+                "watch_passive": passive_cnt,
+                "kline_cache": kline_cnt,
+                "manual_cache": manual_cnt,
+                "peak_cache": peak_cnt,
+                "active_tracked": tracked_cnt,
+                "lp_drain_strikes": lp_strikes,
+            },
+            "db": {
+                "path": os.path.basename(self.db.db_path),
+                "journal_mode": self.db.journal_mode(),
+                "size_bytes": db_bytes,
+                "wal_bytes": wal_bytes,
+            },
         }

@@ -1,7 +1,6 @@
-"""Free multi-source Solana real-time 2.5s price engine + GeckoTerminal 15m/5m OHLCV (V4.0, rate-limited & Base58-safe)."""
+"""Free multi-source Solana real-time 2.5s price engine + GeckoTerminal 15m/5m OHLCV (V4.3.3, rate-limited & Base58-safe)."""
 
 import json
-import re
 import threading
 import time
 import urllib.error
@@ -10,20 +9,21 @@ import urllib.request
 from collections import deque
 from typing import Any, Optional
 
+from net_utils import APP_USER_AGENT, ffloat as _ff, fint as _fi, is_valid_sol_address
+
 SOL_MINT = "So11111111111111111111111111111111111111112"
-_SOL_ADDR_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 
 
 def _valid_addr(s: str) -> str:
     a = (s or "").strip()
-    return a if _SOL_ADDR_RE.match(a) else ""
+    return a if is_valid_sol_address(a) else ""
 
 
 def _get_json_status(url: str, timeout: int = 6) -> tuple[Optional[Any], int]:
     req = urllib.request.Request(
         url,
         headers={
-            "User-Agent": "DNSBP-Terminal/4.0",
+            "User-Agent": APP_USER_AGENT,
             "Accept": "application/json",
         },
     )
@@ -33,7 +33,12 @@ def _get_json_status(url: str, timeout: int = 6) -> tuple[Optional[Any], int]:
             data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
             return data, status
     except urllib.error.HTTPError as exc:
-        return None, int(exc.code)
+        code = int(exc.code)
+        try:
+            exc.close()
+        except Exception:
+            pass
+        return None, code
     except Exception:
         return None, 0
 
@@ -41,20 +46,6 @@ def _get_json_status(url: str, timeout: int = 6) -> tuple[Optional[Any], int]:
 def _get_json(url: str, timeout: int = 6) -> Optional[Any]:
     data, _ = _get_json_status(url, timeout=timeout)
     return data
-
-
-def _ff(v: Any, d: float = 0.0) -> float:
-    try:
-        return float(v) if v not in (None, "") else d
-    except Exception:
-        return d
-
-
-def _fi(v: Any, d: int = 0) -> int:
-    try:
-        return int(float(v)) if v not in (None, "") else d
-    except Exception:
-        return d
 
 
 class LivePriceFeed:
@@ -67,13 +58,15 @@ class LivePriceFeed:
         self._ohlcv_cache: dict[str, tuple[float, float, list[dict[str, float]]]] = {}
         self._gt_calls: deque[float] = deque()
         self._gt_cooldown_until: float = 0.0
-        self._last_gt_price_at: float = 0.0
+        self._dexs_cooldown_until: float = 0.0
+        self._jup_cooldown_until: float = 0.0
+        self._last_gt_price_at: float = -1e9
         self.sol_usd: float = 0.0
         self.last_source: str = "init"
         self.last_ok_ts: int = 0
         self.total_ticks: int = 0
         self.delta_seq: int = 0
-        self._last_dexs_at: float = 0.0
+        self._last_dexs_at: float = -1e9
 
     def _acquire_gecko_slot(self, max_per_min: int = 18) -> bool:
         now_m = time.monotonic()
@@ -93,12 +86,25 @@ class LivePriceFeed:
             if until > self._gt_cooldown_until:
                 self._gt_cooldown_until = until
 
+    def fetch_dexs_json(self, url: str, timeout: int = 6) -> Optional[Any]:
+        """DexScreener GET helper that shares the global 429 cooldown breaker."""
+        now_m = time.monotonic()
+        with self._lock:
+            if now_m < self._dexs_cooldown_until:
+                return None
+        data, st = _get_json_status(url, timeout=timeout)
+        if st == 429:
+            with self._lock:
+                self._dexs_cooldown_until = max(self._dexs_cooldown_until, time.monotonic() + 35.0)
+            return None
+        return data
+
     def fetch_dexs_quick(self, address: str) -> Optional[dict[str, Any]]:
-        """Single-token 70ms DexScreener pre-gate / free fallback (0 GMGN quota)."""
+        """Single-token 70ms DexScreener pre-gate / free fallback (0 GMGN quota, 429-aware)."""
         addr = _valid_addr(address)
         if not addr:
             return None
-        ds = _get_json(f"https://api.dexscreener.com/tokens/v1/solana/{urllib.parse.quote(addr, safe='')}", timeout=5)
+        ds = self.fetch_dexs_json(f"https://api.dexscreener.com/tokens/v1/solana/{urllib.parse.quote(addr, safe='')}", timeout=5)
         if not isinstance(ds, list) or not ds:
             return None
         best = max(
@@ -142,8 +148,8 @@ class LivePriceFeed:
         }
 
     def fetch_batch(self, addresses: list[str], force_dexs: bool = False) -> dict[str, dict[str, Any]]:
-        """Fetch live USD prices for up to 90 validated Solana CAs (chunked in 30s) + live SOL/USD price."""
-        all_clean = [a for a in dict.fromkeys(_valid_addr(x) for x in addresses) if a][:90]
+        """Fetch live USD prices for up to 120 validated Solana CAs (chunked in 30s) + live SOL/USD price."""
+        all_clean = [a for a in dict.fromkeys(_valid_addr(x) for x in addresses) if a][:120]
         if not all_clean:
             return {}
 
@@ -171,7 +177,7 @@ class LivePriceFeed:
                 jup, j_st = _get_json_status("https://lite-api.jup.ag/price/v3?ids=" + q_ids, timeout=5)
                 if j_st == 429:
                     with self._lock:
-                        self._jup_cooldown_until = now_m + 30.0
+                        self._jup_cooldown_until = max(self._jup_cooldown_until, time.monotonic() + 30.0)
                     break
                 if isinstance(jup, dict) and jup:
                     if not source_used:
@@ -233,7 +239,7 @@ class LivePriceFeed:
                 ds, ds_st = _get_json_status("https://api.dexscreener.com/tokens/v1/solana/" + q_ch, timeout=6)
                 if ds_st == 429:
                     with self._lock:
-                        self._dexs_cooldown_until = now_m + 35.0
+                        self._dexs_cooldown_until = max(self._dexs_cooldown_until, time.monotonic() + 35.0)
                     run_dexs = False
                     ds = None
                 if isinstance(ds, list):
@@ -302,8 +308,16 @@ class LivePriceFeed:
                     # Expire stale DexScreener metrics (>300s) when Jupiter keeps updating ts so stale LP/vol/txns never masquerade as fresh!
                     if "dexs_ts" not in u and merged.get("dexs_ts"):
                         if (now - _fi(merged.get("dexs_ts"))) > 300:
-                            for dk in ("liquidity", "vol_5m", "vol_1h", "vol_6h", "chg_5m", "chg_1h", "chg_6h", "buys_5m", "sells_5m", "buys_1h", "sells_1h", "dexs_ts"):
+                            for dk in ("liquidity", "vol_5m", "vol_1h", "vol_6h", "chg_5m", "chg_1h", "chg_6h", "buys_5m", "sells_5m", "buys_1h", "sells_1h", "dexs_ts", "dexs_mc", "dexs_supply"):
                                 merged.pop(dk, None)
+                    elif "dexs_ts" in u:
+                        # CRITICAL: If a fresh DexScreener pair omits liquidity or marketCap/fdv (e.g. drained/removed pool),
+                        # NEVER stamp stale pre-rug liquidity/MC with the new dexs_ts!
+                        if "liquidity" not in u:
+                            merged.pop("liquidity", None)
+                        if "dexs_mc" not in u:
+                            merged.pop("dexs_mc", None)
+                            merged.pop("dexs_supply", None)
                     for k, v in u.items():
                         if v is not None and v != "":
                             merged[k] = v
@@ -313,6 +327,8 @@ class LivePriceFeed:
                         merged["mc"] = round(lp_now * sup_now, 2)
                     elif _ff(merged.get("dexs_mc")) > 0:
                         merged["mc"] = round(_ff(merged.get("dexs_mc")), 2)
+                    else:
+                        merged.pop("mc", None)
                     self.prices[addr] = merged
                     merged_out[addr] = dict(merged)
                     dq = self.history.setdefault(addr, deque(maxlen=80))
@@ -329,7 +345,7 @@ class LivePriceFeed:
         agg = 5 if tf_norm == "5m" else 15
         cap_lim = min(max(int(limit), 8), 96 if tf_norm == "15m" else 60)
         ttl_ok = 30.0 if tf_norm == "5m" else 45.0
-        cache_key = f"{pool}:{tf_norm}"
+        cache_key = f"{pool}:{tf_norm}:{cap_lim}"
         now_m = time.monotonic()
         with self._lock:
             cached = self._ohlcv_cache.get(cache_key)
@@ -343,16 +359,17 @@ class LivePriceFeed:
             f"https://api.geckoterminal.com/api/v2/networks/solana/pools/{urllib.parse.quote(pool, safe='')}/ohlcv/minute?aggregate={agg}&limit={cap_lim}",
             timeout=6,
         )
+        done_m = time.monotonic()
         if st == 429:
             self._trigger_gecko_cooldown(60.0)
             with self._lock:
-                self._ohlcv_cache[cache_key] = (now_m, 60.0, list(cached[2]) if cached else [])
+                self._ohlcv_cache[cache_key] = (done_m, 60.0, list(cached[2]) if cached else [])
             return list(cached[2]) if cached else []
         if gt is None:
             # Preserve existing valid cached candles on transient 5xx/network timeout instead of wiping to []!
             prev_c = list(cached[2]) if (cached and cached[2]) else []
             with self._lock:
-                self._ohlcv_cache[cache_key] = (now_m, 25.0 if prev_c else 50.0, prev_c)
+                self._ohlcv_cache[cache_key] = (done_m, 25.0 if prev_c else 50.0, prev_c)
             return prev_c
 
         raw_list = (((gt or {}).get("data") or {}).get("attributes") or {}).get("ohlcv_list") or []
@@ -370,10 +387,10 @@ class LivePriceFeed:
         eff_ttl = ttl_ok if candles else 50.0
         with self._lock:
             if len(self._ohlcv_cache) > 180:
-                self._ohlcv_cache = {k: v for k, v in self._ohlcv_cache.items() if (now_m - v[0]) < v[1]}
+                self._ohlcv_cache = {k: v for k, v in self._ohlcv_cache.items() if (done_m - v[0]) < v[1]}
                 if len(self._ohlcv_cache) > 180:
                     self._ohlcv_cache.clear()
-            self._ohlcv_cache[cache_key] = (now_m, eff_ttl, list(candles))
+            self._ohlcv_cache[cache_key] = (done_m, eff_ttl, list(candles))
         return candles
 
     def fetch_ohlcv_15m(self, pool_address: str, limit: int = 64) -> list[dict[str, float]]:

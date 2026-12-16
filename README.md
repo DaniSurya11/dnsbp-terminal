@@ -17,14 +17,14 @@ DNSBP Terminal is a self-hosted, single-process Python 3 standard-library web ap
   4. **Flow & Smart Money Tracking:** Buy/sell pressure analysis and active Smart Money / KOL retention checks.
   5. **Narrative & CT Alpha Watchlist:** Track narrative buckets and manually inspect or pin any Solana Contract Address (CA).
 - **Stage-2 Rebound Watcher (`ARMED`):** Monitors qualified tokens for healthier pullback/rebound entries instead of blindly market-buying local tops.
-- **Paper Trading Engine (V4.3):**
+- **Paper Trading Engine (V4.3.3):**
   - Dynamic Support Stop-Loss & Equal-Risk position sizing.
   - Soft Break-Even Protection (`+20%` moves SL to `-3%`), TP1 Partial Take-Profit with `+3%` Net BEP, and Post-TP1 Trailing Stop (`>= 1.55x`).
-  - Liquidity-aware dynamic slippage simulation, Smart Time-Stop (`12h` / `24h` / `36h`), and `12h` Anti-Revenge re-entry cooldown.
+  - Liquidity-aware dynamic slippage simulation, Smart Time-Stop (`12h` / `24h` / `36h`), and `12h` Anti-Revenge re-entry cooldown (blocking SL, failed-rally `CLOSED_BEP`, losing Time-Stop, and `24h` LP-Drain).
   - Equity Curve, Profit Factor, Max Drawdown, Live Readiness Scorecard, and persistent per-trade event timelines.
-- **Security & Production Hardening:**
-  - Constant-time HTTP Basic Auth with per-client IP rate-limiting (reverse-proxy `X-Forwarded-For` aware), CSRF origin checks, SSRF protection for outbound webhooks/RPC, and strict Base58 CA validation.
-  - Unauthenticated `/healthz` (`GET` & `HEAD`) endpoint for uptime monitoring.
+- **Security, Observability & Production Hardening:**
+  - Constant-time HTTP Basic Auth (`--require-auth` fail-closed mode) with per-client IP rate-limiting (reverse-proxy `X-Forwarded-For` aware, lockout-eviction immune), CSRF origin checks, IPv4-first DNS-pinned SSRF protection for outbound websites/RPC/webhooks, and strict Base58 CA validation.
+  - Unauthenticated `/healthz` (`GET` & `HEAD`, validating thread liveness, heartbeat freshness & SQLite) + authenticated read-only `/api/diagnostics` + structured stdlib `logging`.
   - Optional Telegram Bot and Discord Webhook alerts configured from the Settings modal.
 
 ---
@@ -33,21 +33,23 @@ DNSBP Terminal is a self-hosted, single-process Python 3 standard-library web ap
 
 ```text
 dnsbp-terminal/
-├── server.py           # HTTP API, SSE stream, Basic Auth, CSRF & healthz server
-├── radar_engine.py     # Background radar loop, Stage-2 watcher & Paper Trading V4.3 engine
+├── net_utils.py        # Single-source APP_VERSION, Base58/numeric helpers & IPv4-first DNS-pinned SSRF HTTP
+├── server.py           # HTTP API, SSE stream, Basic Auth, CSRF, /healthz & /api/diagnostics
+├── radar_engine.py     # Background radar loop, Stage-2 Rebound Watcher, lifecycle & SSE delta snapshots
 ├── auditor.py          # 5-layer on-chain forensics & scoring pipeline
-├── gmgn_client.py      # Rate-limited gmgn-cli wrapper & Base58 address validator
-├── live_prices.py      # Live Solana token & SOL price feeds (Jupiter / DexScreener / GeckoTerminal)
-├── solana_rpc.py       # Direct Solana JSON-RPC fallback & on-chain verification
-├── narrative.py        # Narrative tagging & meta classification
-├── alerts.py           # SSRF-safe Telegram & Discord alert dispatcher
-├── db.py               # Thread-safe SQLite (WAL) persistence & masked secret storage
-├── test_radar.py       # Self-contained unit & integration test suite (10 suites)
+├── gmgn_client.py      # Rate-limited gmgn-cli wrapper, 429 circuit breaker & in-flight dedup
+├── live_prices.py      # Live Solana token & SOL price feeds (Jupiter v3 / DexScreener / GeckoTerminal)
+├── solana_rpc.py       # Direct Solana JSON-RPC on-chain pre-check (0 GMGN quota)
+├── narrative.py        # Off-chain website liveness, narrative tagging & CT Alpha confluence
+├── alerts.py           # DNS-pinned SSRF-safe Telegram & Discord alert dispatcher
+├── db.py               # Thread-safe SQLite (WAL) persistence, Paper Trading simulator & analytics
+├── test_radar.py       # Self-contained unit & integration test suite (12 suites)
+├── scripts/check.py    # Zero-dependency guardrail runner (AST, version, JS syntax, route parity & tests)
 ├── static/             # Single-page web dashboard & favicon assets
-├── deploy/             # Ubuntu systemd service, Caddy HTTPS reverse proxy & backup scripts
-├── docs/               # Trading playbooks & reference documentation
+├── deploy/             # Hardened Ubuntu systemd, Caddy HTTPS, backup, deploy, rollback & restore scripts
+├── docs/               # ADRs (`docs/adr/`) and historical manual trading playbooks
 ├── start_radar.bat     # Windows quick-start launcher
-└── start_24x7.ps1      # Windows resilient 24/7 restart wrapper
+└── start_24x7.ps1      # Windows resilient 24/7 restart wrapper with stdout/stderr log rotation
 ```
 
 ---
@@ -86,6 +88,7 @@ dnsbp-terminal/
 | `--port` | `8787` | HTTP server port |
 | `--db` | `data/radar.db` | Path to the SQLite database file |
 | `--no-auto-scan` | `false` | Start UI/API without the background radar scanning loop |
+| `--require-auth` | `false` | Fail closed (exit 2) if `DNSBP_AUTH_PASS` is empty (used in production systemd) |
 | `DNSBP_AUTH_USER` | `admin` | HTTP Basic Auth username |
 | `DNSBP_AUTH_PASS` | *(empty)* | HTTP Basic Auth password (enables auth when set) |
 
@@ -99,9 +102,15 @@ python3 server.py --host 127.0.0.1 --port 8787
 
 ---
 
-## Running Tests
+## Running Guardrails & Tests
 
-DNSBP Terminal includes a self-contained test suite covering forensics rules, Stage-2 watcher transitions, paper trading SL/TP/trailing math, DB persistence, and server security checks:
+Run all automated checks (AST stdlib-only check, version parity, JS syntax, `/api/*` route parity, deploy hardening & all 12 test suites):
+
+```bash
+python3 scripts/check.py
+```
+
+Or run the test suite directly:
 
 ```bash
 python3 test_radar.py
@@ -113,13 +122,15 @@ python3 test_radar.py
 
 Reference deployment templates for Ubuntu (systemd + Caddy automatic HTTPS + daily SQLite backups) are included under `deploy/`:
 
-- `deploy/install_vps.sh` — Interactive installer for systemd + Caddy + backups
-- `deploy/dnsbp-terminal.service` — Hardened systemd unit (`127.0.0.1:8787`, `MemoryMax=512M`, `NoNewPrivileges=true`)
-- `deploy/Caddyfile.template` — HTTPS reverse proxy forwarding to loopback
-- `deploy/backup_db.sh` — Safe SQLite online backup with retention rotation
+- `deploy/install_vps.sh` — Hardened idempotent installer for non-root systemd + Caddy + backups (pinned `gmgn-cli@1.7.4`)
+- `deploy/dnsbp-terminal.service` — Hardened fail-closed systemd unit (`--require-auth`, `127.0.0.1:8787`, `MemoryMax=512M`)
+- `deploy/Caddyfile.template` — HTTPS reverse proxy with `Referrer-Policy "no-referrer"`, `X-Frame-Options "DENY"` & CSP
+- `deploy/backup_db.sh` — Verified `0600` SQLite online backup (`PRAGMA quick_check` + `gzip -t`) running as the non-root app user
+- `deploy/deploy.sh`, `deploy/rollback.sh`, `deploy/restore_db.sh` — Reproducible deploy with test gate, auto-rollback & verified DB restore
 
-Health check endpoint for UptimeRobot or similar monitors:
-`GET /healthz` (or `HEAD /healthz`) returns `200 OK` with `{"ok": true, "status": "ok"}`.
+Health & diagnostics endpoints:
+- `GET /healthz` (or `HEAD /healthz`, unauthenticated): validates thread liveness, heartbeat freshness & SQLite (`200 OK` or `503 degraded`).
+- `GET /api/diagnostics` (authenticated): uptime, heartbeat ages, cache/queue sizes, active SSE count, CLI stats & DB/WAL sizes.
 
 ---
 

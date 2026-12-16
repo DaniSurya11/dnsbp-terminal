@@ -1,5 +1,9 @@
 # Playbook & Tutorial Lengkap: Cara Analisa dan Memilih Koin Solana di GMGN
 
+> [!NOTE]
+> **Catatan Referensi Playbook Manual (Bukan Spesifikasi Parameter Engine V4.3+):**  
+> Dokumen ini adalah catatan riset manual GMGN. Parameter engine otomatis DNSBP Terminal V4.3.3 (Pure Mid-Cap `$250K–$15M`, LP `>=$30K`, Top10 `<=24%`, 0–100 two-pillar score) didefinisikan di `db.py` (`DEFAULT_SETTINGS`), [`GLOSSARY.md`](../GLOSSARY.md), dan [`docs/adr/`](adr/).
+
 Panduan ini adalah **standar kerja lengkap 5 langkah** yang saya pakai untuk menyaring ratusan koin Solana menjadi 1–2 pilihan siap beli — baik untuk **micro-cap *trenches* (`< $200K` MC)** maupun **mid-cap berlikuiditas tebal (`$500K – $20M` MC)**.
 
 Tujuannya bukan mencari "koin yang pasti 100x", melainkan **membuang 90% jebakan (*rug*, *bundler farm*, *split-wallet dev*, dan *exit liquidity*)** agar setiap kali kamu klik **Buy**, keputusanmu berbasis data on-chain yang terukur dan punya *risk-reward* yang jelas.

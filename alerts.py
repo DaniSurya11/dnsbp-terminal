@@ -1,11 +1,11 @@
-"""Optional Telegram Bot (HTML-safe) and Discord Webhook alert dispatcher for DNSBP Terminal V4.0 (SSRF-safe)."""
+"""Optional Telegram Bot (HTML-safe) and Discord Webhook alert dispatcher for DNSBP Terminal V4.3.3 (DNS-pinned SSRF-safe)."""
 
 import html
 import json
 import re
-import urllib.error
-import urllib.request
 from typing import Any
+
+from net_utils import APP_USER_AGENT, APP_VERSION, pinned_http_request
 
 _TG_TOKEN_RE = re.compile(r"^\d{5,15}:[A-Za-z0-9_-]{20,80}$")
 _TG_CHAT_RE = re.compile(r"^(?:-?\d{3,20}|@[A-Za-z0-9_]{3,64})$")
@@ -14,30 +14,24 @@ _DISCORD_WEBHOOK_RE = re.compile(
 )
 
 
-class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
-    def redirect_request(self, req, fp, code, msg, headers, newurl):
-        raise urllib.error.URLError("Redirects disabled for webhook")
-
-
-_ALERT_OPENER = urllib.request.build_opener(_NoRedirectHandler())
-
-
 def _post_json(url: str, payload: dict[str, Any], timeout: int = 10) -> tuple[bool, str]:
     data = json.dumps(payload).encode("utf-8")
-    req = urllib.request.Request(
-        url,
-        data=data,
-        headers={
-            "Content-Type": "application/json",
-            "User-Agent": "DNSBP-Terminal/4.0",
-        },
-        method="POST",
-    )
     try:
-        with _ALERT_OPENER.open(req, timeout=timeout) as resp:
-            return True, f"HTTP {resp.status}"
-    except urllib.error.HTTPError as exc:
-        return False, f"HTTP {exc.code}"
+        code, _raw = pinned_http_request(
+            url,
+            method="POST",
+            body=data,
+            headers={
+                "Content-Type": "application/json",
+                "User-Agent": APP_USER_AGENT,
+            },
+            max_bytes=8192,
+            max_redirects=0,
+            wall_timeout=float(timeout),
+        )
+        if 200 <= code < 300:
+            return True, f"HTTP {code}"
+        return False, f"HTTP {code}"
     except Exception:
         return False, "Gagal terhubung ke endpoint alert"
 
@@ -64,7 +58,7 @@ def format_scout_message(audit: dict[str, Any], stage_label: str = "ENTRY MID-CA
     tp2m = plan.get("tp2_mult", 2.0)
     tp3m = plan.get("tp3_mult", 3.0)
     return (
-        f"🎯 DNSBP V4.0 [MID-CAP SWING] — {stage_label}: {sym} (Skor {audit.get('score', 0)}/100 | Aman {audit.get('safety_score', 0)} / Bensin {audit.get('fuel_score', 0)})\n"
+        f"🎯 DNSBP V{APP_VERSION} [MID-CAP SWING] — {stage_label}: {sym} (Skor {audit.get('score', 0)}/100 | Aman {audit.get('safety_score', 0)} / Bensin {audit.get('fuel_score', 0)})\n"
         f"CA: {addr}\n"
         f"GMGN: https://gmgn.ai/sol/token/{addr}\n"
         f"DexScreener: https://dexscreener.com/solana/{addr}\n\n"

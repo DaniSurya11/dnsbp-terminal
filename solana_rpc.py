@@ -1,34 +1,34 @@
-"""Optional Solana JSON-RPC (e.g. Helius Free Tier) On-Chain Pre-Check (V4.2, DNS-pinned SSRF-safe, 0 GMGN quota)."""
+"""Optional Solana JSON-RPC (e.g. Helius Free Tier) On-Chain Pre-Check (V4.3.3, DNS-pinned SSRF-safe, 0 GMGN quota)."""
 
 import ipaddress
 import json
-import re
+import math
 import threading
 import time
 import urllib.parse
 from typing import Any, Optional
 
-from narrative import _is_public_host, _pinned_http_request
-
-_SOL_ADDR_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
-_HELIUS_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+from net_utils import (
+    APP_USER_AGENT,
+    is_public_host,
+    is_valid_sol_address,
+    normalize_helius_url,
+    pinned_http_request,
+)
 
 
 def normalize_rpc_url(raw: str) -> str:
-    u = (raw or "").strip()
-    if u and _HELIUS_UUID_RE.match(u):
-        return f"https://mainnet.helius-rpc.com/?api-key={u}"
-    return u
+    return normalize_helius_url(raw)
 
 
 def _rpc_post(rpc_url: str, method: str, params: list[Any], timeout: float = 4.5) -> Optional[dict[str, Any]]:
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
     try:
-        code, raw = _pinned_http_request(
+        code, raw = pinned_http_request(
             rpc_url,
             method="POST",
             body=payload,
-            headers={"Content-Type": "application/json", "User-Agent": "DNSBP-Terminal/4.2"},
+            headers={"Content-Type": "application/json", "User-Agent": APP_USER_AGENT},
             max_bytes=256_000,
             max_redirects=0,
             wall_timeout=timeout,
@@ -66,7 +66,12 @@ def parse_mint_account_info(resp: Optional[dict[str, Any]]) -> dict[str, Any]:
         return {"ok": False}
     if not (0 <= decimals <= 18):
         return {"ok": False}
-    raw_supply = float(parsed_info.get("supply") or 0)
+    try:
+        raw_supply = float(parsed_info.get("supply") or 0)
+    except (ValueError, TypeError):
+        return {"ok": False}
+    if not math.isfinite(raw_supply) or raw_supply < 0:
+        return {"ok": False}
     ui_supply = raw_supply / (10 ** decimals)
     return {
         "ok": True,
@@ -79,16 +84,20 @@ def parse_mint_account_info(resp: Optional[dict[str, Any]]) -> dict[str, Any]:
 
 def parse_largest_accounts(resp: Optional[dict[str, Any]], total_supply: float) -> dict[str, Any]:
     """Parse getTokenLargestAccounts result to estimate Top 10 / Max single account share."""
-    lst = ((resp or {}).get("result") or {}).get("value") or []
-    if not lst or total_supply <= 0:
+    res_obj = (resp or {}).get("result")
+    lst = res_obj.get("value") if isinstance(res_obj, dict) else []
+    if not isinstance(lst, list) or not lst or not math.isfinite(total_supply) or total_supply <= 0:
         return {"ok": False, "top10_pct": 0.0, "max_pct": 0.0, "accounts": 0}
     pcts: list[float] = []
     for item in lst[:20]:
+        if not isinstance(item, dict):
+            continue
         ui_amt = item.get("uiAmount")
-        if ui_amt is None:
-            ui_amt = float(item.get("uiAmountString") or 0)
-        amt = float(ui_amt or 0)
-        if amt > 0:
+        try:
+            amt = float(item.get("uiAmountString") or 0) if ui_amt is None else float(ui_amt or 0)
+        except (ValueError, TypeError):
+            continue
+        if math.isfinite(amt) and amt > 0:
             pcts.append((amt / total_supply) * 100.0)
     pcts.sort(reverse=True)
     non_lp_est = pcts[1:11] if len(pcts) > 1 else pcts[:10]
@@ -130,31 +139,35 @@ class SolanaRpcPreChecker:
                 return ""
         except ValueError:
             pass
-        if check_dns and not _is_public_host(host):
+        if check_dns and not is_public_host(host):
             return ""
         return u
 
     def check_token(self, rpc_url: str, mint: str) -> Optional[dict[str, Any]]:
         """Run on-chain Mint/Freeze + Top 20 check. Returns None if RPC URL invalid or unreachable."""
-        if not _SOL_ADDR_RE.match((mint or "").strip()):
+        mint_c = (mint or "").strip()
+        if not is_valid_sol_address(mint_c):
             return None
-        url = self._valid_url(rpc_url, check_dns=True)
+        url = self._valid_url(rpc_url, check_dns=False)
         if not url:
             return None
 
         now_m = time.monotonic()
-        cache_k = f"{url}|{mint}"
+        cache_k = f"{url}|{mint_c}"
         with self._lock:
             cached = self._cache.get(cache_k)
             if cached and (now_m - cached[0]) < 180.0:
                 return dict(cached[1])
 
-        acc_resp = _rpc_post(url, "getAccountInfo", [mint, {"encoding": "jsonParsed"}])
+        if not self._valid_url(url, check_dns=True):
+            return None
+
+        acc_resp = _rpc_post(url, "getAccountInfo", [mint_c, {"encoding": "jsonParsed"}])
         mint_info = parse_mint_account_info(acc_resp)
         if not mint_info.get("ok"):
             return None
 
-        top_resp = _rpc_post(url, "getTokenLargestAccounts", [mint])
+        top_resp = _rpc_post(url, "getTokenLargestAccounts", [mint_c])
         top_info = parse_largest_accounts(top_resp, mint_info.get("supply", 0.0))
 
         reasons: list[str] = []

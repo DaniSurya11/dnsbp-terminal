@@ -1,16 +1,17 @@
-"""Layer 5 — Off-Chain Narrative, DNS-Pinned SSRF-Safe Website Liveness & CT Alpha Confluence Verifier (V4.2, 0 GMGN quota)."""
+"""Layer 5 — Off-Chain Narrative, DNS-Pinned SSRF-Safe Website Liveness & CT Alpha Confluence Verifier (V4.3.3, 0 GMGN quota)."""
 
-import html
 from html.parser import HTMLParser
-import http.client
-import ipaddress
 import re
-import socket
-import ssl
 import threading
 import time
 import urllib.parse
 from typing import Any, Optional
+
+from net_utils import (
+    is_public_host as _is_public_host,  # noqa: F401
+    pinned_http_request as _pinned_http_request,
+    resolve_public_ip as _resolve_public_ip,  # noqa: F401
+)
 
 _WEB_CACHE_LOCK = threading.Lock()
 _WEB_CACHE: dict[str, tuple[float, float, dict[str, Any]]] = {}  # url -> (ts, ttl, res)
@@ -130,137 +131,6 @@ _NARRATIVE_KEYWORDS = {
 }
 
 
-def _resolve_public_ip(hostname: str) -> Optional[str]:
-    """Resolve hostname ONCE, verify ALL returned IPs are globally routable, and return pinned IP (eliminates DNS rebinding TOCTOU)."""
-    h = (hostname or "").strip().lower().rstrip(".")
-    if not h or h == "localhost" or h.endswith(".local") or h.endswith(".internal"):
-        return None
-    try:
-        ip_obj = ipaddress.ip_address(h)
-        return str(ip_obj) if ip_obj.is_global else None
-    except ValueError:
-        pass
-    try:
-        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
-    except Exception:
-        return None
-    if not infos:
-        return None
-    pinned: Optional[str] = None
-    for info in infos:
-        ip_str = info[4][0]
-        try:
-            ip_obj = ipaddress.ip_address(ip_str)
-            if not ip_obj.is_global:
-                return None
-            if pinned is None:
-                pinned = ip_str
-        except ValueError:
-            return None
-    return pinned
-
-
-def _is_public_host(hostname: str) -> bool:
-    """Resolve hostname and reject loopback, private, link-local, multicast, or reserved IPs (SSRF guard)."""
-    return _resolve_public_ip(hostname) is not None
-
-
-class _PinnedHTTPSConnection(http.client.HTTPSConnection):
-    """Connects directly to a pre-validated public IP while preserving original Host TLS SNI & cert verification."""
-
-    def __init__(self, pinned_ip: str, sni_host: str, port: int = 443, timeout: float = 3.5):
-        ctx = ssl.create_default_context()
-        super().__init__(sni_host, port=port, timeout=timeout, context=ctx)
-        self._pinned_ip = pinned_ip
-        self._sni_host = sni_host
-
-    def connect(self) -> None:
-        sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
-        try:
-            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
-        except Exception:
-            try:
-                sock.close()
-            except Exception:
-                pass
-            raise
-
-
-def _pinned_http_request(
-    url: str,
-    method: str = "GET",
-    body: Optional[bytes] = None,
-    headers: Optional[dict[str, str]] = None,
-    max_bytes: int = 28000,
-    max_redirects: int = 3,
-    wall_timeout: float = 5.0,
-) -> tuple[int, bytes]:
-    """DNS-rebinding-safe & tarpit-bounded HTTP(S) client (single DNS resolve per hop, strict wall-clock deadline)."""
-    cur_url = url
-    deadline = time.monotonic() + max(1.0, float(wall_timeout))
-    for _ in range(max_redirects + 1):
-        rem = deadline - time.monotonic()
-        if rem <= 0.15:
-            raise TimeoutError("Wall-clock deadline reached")
-        parsed = urllib.parse.urlparse(cur_url)
-        scheme = parsed.scheme.lower()
-        if scheme not in ("http", "https"):
-            raise ValueError("Unsupported scheme")
-        host = (parsed.hostname or "").strip().rstrip(".")
-        port = parsed.port or (443 if scheme == "https" else 80)
-        if port not in (80, 443):
-            raise ValueError("Non-standard port blocked")
-        pinned_ip = _resolve_public_ip(host)
-        if not pinned_ip:
-            raise ValueError("Non-public host blocked")
-
-        path = parsed.path or "/"
-        if parsed.query:
-            path += "?" + parsed.query
-        req_hdrs = dict(headers or {})
-        req_hdrs.setdefault("Host", host if port in (80, 443) else f"{host}:{port}")
-        req_hdrs.setdefault("Connection", "close")
-        sock_to = max(0.4, min(3.2, deadline - time.monotonic()))
-        conn: http.client.HTTPConnection = (
-            _PinnedHTTPSConnection(pinned_ip, host, port=port, timeout=sock_to)
-            if scheme == "https"
-            else http.client.HTTPConnection(pinned_ip, port=port, timeout=sock_to)
-        )
-        try:
-            conn.request(method, path, body=body, headers=req_hdrs)
-            resp = conn.getresponse()
-            code = int(resp.status)
-            if code in (301, 302, 303, 307, 308) and max_redirects > 0:
-                loc = resp.getheader("Location")
-                if not loc:
-                    return code, b""
-                cur_url = urllib.parse.urljoin(cur_url, loc)
-                continue
-            chunks: list[bytes] = []
-            total = 0
-            while total < max_bytes:
-                rem_read = deadline - time.monotonic()
-                if rem_read <= 0.05:
-                    break
-                if conn.sock is not None:
-                    try:
-                        conn.sock.settimeout(max(0.2, min(2.0, rem_read)))
-                    except Exception:
-                        pass
-                chunk = resp.read(min(4096, max_bytes - total))
-                if not chunk:
-                    break
-                chunks.append(chunk)
-                total += len(chunk)
-            return code, b"".join(chunks)
-        finally:
-            try:
-                conn.close()
-            except Exception:
-                pass
-    raise ValueError("Too many redirects")
-
-
 def _normalize_url(raw: str) -> str:
     u = (raw or "").strip()
     if not u:
@@ -337,14 +207,16 @@ def verify_website(raw_url: str, allow_network: bool = True) -> dict[str, Any]:
                 res["is_product"] = is_prod
                 res["status"] = "LIVE_PRODUCT" if is_prod else "LIVE_SITE"
     except ValueError:
-        return {"status": "NONE", "title": "", "http_code": 0, "is_product": False, "url": ""}
+        res = {"status": "NONE", "title": "", "http_code": 0, "is_product": False, "url": ""}
+        ttl = _WEB_CACHE_TTL_SHORT
     except Exception:
         res["status"] = "DEAD"
+        ttl = _WEB_CACHE_TTL_SHORT
 
     with _WEB_CACHE_LOCK:
         if len(_WEB_CACHE) > 400:
             _WEB_CACHE.clear()
-        _WEB_CACHE[url] = (now_m, ttl, dict(res))
+        _WEB_CACHE[url] = (time.monotonic(), ttl, dict(res))
     return res
 
 
@@ -359,7 +231,7 @@ def parse_ct_watchlist(raw_text: str) -> set[str]:
 
 def classify_narrative(symbol: str, name: str, web_title: str, twitter_url: str, website_url: str) -> str:
     corpus = f" {symbol} {name} {web_title} {twitter_url} {website_url} ".lower()
-    best_cat = "Meme / Trenches"
+    best_cat = "Meme / Mid-Cap"
     best_hits = 0
     for cat, kws in _NARRATIVE_KEYWORDS.items():
         hits = sum(1 for kw in kws if re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", corpus))

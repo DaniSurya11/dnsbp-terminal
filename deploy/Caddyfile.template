@@ -2,7 +2,11 @@ __DOMAIN__ {
     header {
         Strict-Transport-Security "max-age=31536000; includeSubDomains"
         X-Content-Type-Options "nosniff"
-        Referrer-Policy "strict-origin-when-cross-origin"
+        X-Frame-Options "DENY"
+        Referrer-Policy "no-referrer"
+        Permissions-Policy "geolocation=(), microphone=(), camera=()"
+        Content-Security-Policy "frame-ancestors 'none'"
+        -Server
     }
 
     reverse_proxy 127.0.0.1:8787 {

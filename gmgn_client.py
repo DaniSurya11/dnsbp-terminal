@@ -4,6 +4,7 @@
 - In-memory TTL Response Cache (security 5m, holders 60s, info 30s) to slash redundant CLI spawns
 """
 
+import copy
 import json
 import re
 import shutil
@@ -12,6 +13,8 @@ import threading
 import time
 from collections import deque
 from typing import Any, Optional
+
+from net_utils import is_valid_sol_address
 
 
 def parse_rate_limit_wait(err_text: str) -> float:
@@ -91,12 +94,7 @@ class RateLimiter:
             }
 
 
-_SOL_ADDR_RE = re.compile(r"^[1-9A-HJ-NP-Za-km-z]{32,44}$")
 _SAFE_ARG_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
-
-
-def is_valid_sol_address(addr: str) -> bool:
-    return bool(_SOL_ADDR_RE.match((addr or "").strip()))
 
 
 class GmgnClient:
@@ -113,7 +111,7 @@ class GmgnClient:
         self._stat_lock = threading.Lock()
         self._cache_lock = threading.Lock()
         self._cache: dict[str, tuple[float, float, Any]] = {}
-        self._inflight: dict[str, tuple[threading.Event, list[Any]]] = {}
+        self._inflight: dict[str, tuple[threading.Event, list[Any], bool]] = {}
         self._tls = threading.local()
         self._global_last_error: Optional[str] = None
         self.total_calls: int = 0
@@ -148,7 +146,7 @@ class GmgnClient:
             if hit and (now_m - hit[0]) < hit[1]:
                 with self._stat_lock:
                     self.cache_hits += 1
-                return True, hit[2]
+                return True, copy.deepcopy(hit[2])
         return False, None
 
     def _cache_set(self, key: str, ttl: float, data: Any) -> None:
@@ -158,7 +156,15 @@ class GmgnClient:
         with self._cache_lock:
             if len(self._cache) > 400:
                 self._cache = {k: v for k, v in self._cache.items() if (now_m - v[0]) < v[1]}
-            self._cache[key] = (now_m, ttl, data)
+            self._cache[key] = (now_m, ttl, copy.deepcopy(data))
+
+    def _trigger_rate_limit(self, err_text: str) -> None:
+        wait_sec = parse_rate_limit_wait(err_text)
+        self.limiter.trigger_cooldown(wait_sec, (err_text or "GMGN 429")[:160])
+        with self._stat_lock:
+            self.bans_caught += 1
+            self.failed_calls += 1
+        self._set_error(f"GMGN Rate Limit — Circuit Breaker aktif {int(wait_sec)}s (0 spam request)")
 
     def _run(
         self,
@@ -203,7 +209,7 @@ class GmgnClient:
                 self._set_error(f"Timeout menunggu antrean {' '.join(args[:3])}")
                 return None
             self._set_error(box[1])
-            return box[0]
+            return copy.deepcopy(box[0])
 
         res: Optional[Any] = None
         err_out: Optional[str] = None
@@ -268,12 +274,7 @@ class GmgnClient:
             low = err.lower()
             is_429 = bool(re.search(r"\b429\b", err)) or ("rate_limit" in low) or ("rate limit" in low) or ("too many" in low)
             if is_429:
-                wait_sec = parse_rate_limit_wait(err)
-                self.limiter.trigger_cooldown(wait_sec, err[:160])
-                with self._stat_lock:
-                    self.bans_caught += 1
-                    self.failed_calls += 1
-                self._set_error(f"GMGN Rate Limit — Circuit Breaker aktif {int(wait_sec)}s (0 spam request)")
+                self._trigger_rate_limit(err)
                 return None
             with self._stat_lock:
                 self.failed_calls += 1
@@ -288,6 +289,7 @@ class GmgnClient:
             return None
         data = None
         dec = json.JSONDecoder()
+        candidates: list[tuple[int, int, Any]] = []  # (is_dict, span_len, obj)
         pos = 0
         raw_len = len(raw)
         while pos < raw_len:
@@ -296,13 +298,19 @@ class GmgnClient:
                 break
             start_i = pos + m_br.start()
             try:
-                parsed_obj, _ = dec.raw_decode(raw, start_i)
+                parsed_obj, end_i = dec.raw_decode(raw, start_i)
                 if isinstance(parsed_obj, (dict, list)):
-                    data = parsed_obj
-                    break
+                    span = end_i - start_i
+                    candidates.append((1 if isinstance(parsed_obj, dict) else 0, span, parsed_obj))
+                    pos = end_i
+                    continue
             except json.JSONDecodeError:
                 pass
             pos = start_i + 1
+        if candidates:
+            # Prefer largest valid JSON payload (tie-breaking toward dict) over stray log prefixes like `[1]` or `{}`
+            candidates.sort(key=lambda item: (item[1], item[0]), reverse=True)
+            data = candidates[0][2]
 
         if data is None:
             with self._stat_lock:
@@ -317,12 +325,7 @@ class GmgnClient:
             d_err = str(data.get("error") or data.get("msg") or data.get("message") or "")
             d_low = d_err.lower()
             if d_code_s == "429" or "rate_limit" in d_low or "rate limit" in d_low or "too many" in d_low:
-                wait_sec = parse_rate_limit_wait(d_err or raw[:200])
-                self.limiter.trigger_cooldown(wait_sec, (d_err or "GMGN 429")[:160])
-                with self._stat_lock:
-                    self.bans_caught += 1
-                    self.failed_calls += 1
-                self._set_error(f"GMGN Rate Limit — Circuit Breaker aktif {int(wait_sec)}s (0 spam request)")
+                self._trigger_rate_limit(d_err or raw[:200])
                 return None
             if (d_code_s and d_code_s not in ("0", "200")) or bool(data.get("error")):
                 with self._stat_lock:

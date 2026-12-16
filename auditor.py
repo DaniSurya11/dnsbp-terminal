@@ -1,30 +1,12 @@
-"""DNSBP Terminal V4.2 — Pure Mid-Cap Solana Swing: 5-Layer Forensics, Support/Resistance Guards, Dynamic Support SL, Adaptive TP & Equal-Risk Sizing, Adaptive Volume/Velocity Spike & Smart Money Active-Hold Filter."""
+"""DNSBP Terminal V4.3.3 — Pure Mid-Cap Solana Swing: 5-Layer Forensics, Support/Resistance Guards, Dynamic Support SL, Adaptive TP & Equal-Risk Sizing, Adaptive Volume/Velocity Spike & Smart Money Active-Hold Filter."""
 
 import re
 import time
 from typing import Any, Optional
 
-MODE_MIDCAP = "midcap_swing"
+from net_utils import ffloat, fint
 
-STRATEGY_PRESETS: dict[str, dict[str, Any]] = {
-    "midcap_swing": {
-        "label": "Mid-Cap Swing",
-        "mc_min": 250000,
-        "mc_max": 15000000,
-        "min_liquidity": 30000,
-        "max_bundler_pct": 25.0,
-        "max_top10_pct": 24.0,
-        "max_bot_pct": 70.0,
-        "max_dev_hold_pct": 3.0,
-        "min_vol_1h": 25000,
-        "min_vol_5m": 2000,
-        "min_watchlist_vol_1h": 3000,
-        "sl_pct": 20.0,
-        "tp1_mult": 1.4,
-        "tp2_mult": 2.0,
-        "tp3_mult": 3.0,
-    },
-}
+MODE_MIDCAP = "midcap_swing"
 
 _CEX_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\bmexc\b", re.I), "MEXC"),
@@ -47,24 +29,6 @@ _CEX_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 ]
 
 _PERSONAL_WALLET_TAGS = {"kol", "renowned", "smart_degen", "whale", "bundler", "dev", "creator", "sniper"}
-
-
-def ffloat(v: Any, default: float = 0.0) -> float:
-    try:
-        if v is None or v == "":
-            return default
-        return float(v)
-    except Exception:
-        return default
-
-
-def fint(v: Any, default: int = 0) -> int:
-    try:
-        if v is None or v == "":
-            return default
-        return int(float(v))
-    except Exception:
-        return default
 
 
 def pct_val(v: Any) -> float:
@@ -809,6 +773,8 @@ def evaluate_sniper_trigger(
         return "DISARM", f"Batal bidik: MC sudah lari terlalu tinggi (${live_mc:,.0f})"
     if mc_min > 0 and not (live_mc > 0):
         return "WAIT", "Menunggu data Market Cap live..."
+    if k15_trend == "DOWNTREND":
+        return "WAIT", "Struktur 15m (12j) berubah DOWNTREND — tahan entry sampai tren pulih"
 
     # V4.1 Support-Distance Guard in Rebound Watcher: don't trigger while still overextended above active Support!
     if eff_sup > 0 and max_dist_sup > 0:
@@ -1550,7 +1516,7 @@ def evaluate_deep_audit(
             "timing_status": timing_status,
             "timing_note": timing_note,
             "sniper_note": (
-                "Menunggu pantulan candle 5m hijau & dominasi beli (pantau otomatis tiap 18 dtk)"
+                "Menunggu pantulan candle 5m hijau & dominasi beli (pantau otomatis tiap 22 dtk)"
                 if entry_stage == "ARMED"
                 else ("Terkonfirmasi siap entry Mid-Cap" if entry_stage == "ENTRY_TRIGGERED" else "")
             ),

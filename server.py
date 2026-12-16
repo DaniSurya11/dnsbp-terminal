@@ -1,9 +1,10 @@
-"""Zero-dependency HTTP API, SSE Delta Stream & web dashboard server for DNSBP Terminal V4.3 (Hardened Pure Mid-Cap)."""
+"""Zero-dependency HTTP API, SSE Delta Stream & web dashboard server for DNSBP Terminal V4.3.3 (Hardened Pure Mid-Cap)."""
 
 import argparse
 import base64
 import hmac
 import json
+import logging
 import os
 import signal
 import sys
@@ -15,8 +16,11 @@ from urllib.parse import parse_qs, urlparse
 
 from alerts import send_alerts
 from db import MASK_SENTINEL, SECRET_KEYS, RadarDB
-from gmgn_client import GmgnClient, is_valid_sol_address
-from radar_engine import RadarEngine, _dexs_fresh
+from gmgn_client import GmgnClient
+from net_utils import APP_NAME, APP_VERSION, is_valid_sol_address
+from radar_engine import RadarEngine
+
+logger = logging.getLogger("dnsbp.server")
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 STATIC_INDEX = os.path.join(BASE_DIR, "static", "index.html")
@@ -47,8 +51,10 @@ class RadarHTTPServer(ThreadingHTTPServer):
         self.auth_user = (auth_user or "").strip() or "admin"
         self.auth_pass = (auth_pass or "").strip()
         self._sse_sem = threading.BoundedSemaphore(8)
+        self._sse_active = 0
+        self._sse_lock = threading.Lock()
         self._auth_lock = threading.Lock()
-        self._auth_fails: dict[str, tuple[int, float]] = {}  # ip -> (count, locked_until)
+        self._auth_fails: dict[str, tuple[int, float, float]] = {}  # ip -> (count, locked_until, last_fail_m)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         _, exc, _ = sys.exc_info()
@@ -81,13 +87,18 @@ class RadarHandler(BaseHTTPRequestHandler):
 
     def _client_ip(self) -> str:
         peer = str(self.client_address[0] if self.client_address else "unknown")
-        # Behind trusted local reverse proxy (Caddy on 127.0.0.1), use rightmost X-Forwarded-For to isolate per-client auth lockouts
+        # Behind trusted local reverse proxy (Caddy on 127.0.0.1), combine ALL X-Forwarded-For headers (B-M4)
+        # and take the rightmost proxy-appended IP to isolate per-client auth lockouts.
         if peer in ("127.0.0.1", "::1"):
-            xff = str(self.headers.get("X-Forwarded-For") or "").strip()
-            if xff:
-                parts = [p.strip() for p in xff.split(",") if p.strip()]
-                if parts:
-                    return parts[-1]
+            get_all = getattr(self.headers, "get_all", None)
+            raw_hdrs = get_all("X-Forwarded-For") if callable(get_all) else None
+            if raw_hdrs:
+                xff_all = ",".join(str(x or "") for x in raw_hdrs)
+            else:
+                xff_all = str(self.headers.get("X-Forwarded-For") or "")
+            parts = [p.strip() for p in xff_all.split(",") if p.strip()]
+            if parts:
+                return parts[-1]
         return peer
 
     def _check_auth(self) -> bool:
@@ -98,9 +109,11 @@ class RadarHandler(BaseHTTPRequestHandler):
         now_m = time.monotonic()
         is_locked = False
         with self.server._auth_lock:
-            _, locked_until = self.server._auth_fails.get(ip, (0, 0.0))
-            if locked_until > now_m:
-                is_locked = True
+            entry = self.server._auth_fails.get(ip)
+            if entry is not None:
+                locked_until = entry[1]
+                if locked_until > now_m:
+                    is_locked = True
         if is_locked:
             self._send_json({"ok": False, "error": "Terlalu banyak percobaan gagal — tunggu 30 detik."}, status=429)
             return False
@@ -121,24 +134,41 @@ class RadarHandler(BaseHTTPRequestHandler):
 
         # Only count failed credential attempts (do NOT punish standard initial browser 401 challenges with no Authorization header!)
         if had_auth_hdr:
+            locked_now = False
             with self.server._auth_lock:
+                # B-H2: Expire 1-4 fail counters after 15m TTL & NEVER evict actively locked-out IPs!
                 if len(self.server._auth_fails) > 200:
                     self.server._auth_fails = {
-                        k: v for k, v in self.server._auth_fails.items() if v[1] > now_m or v[0] > 0
+                        k: v for k, v in self.server._auth_fails.items()
+                        if (v[1] > now_m) or (v[0] > 0 and (now_m - (v[2] if len(v) > 2 else now_m)) < 900.0)
                     }
                     if len(self.server._auth_fails) > 200:
-                        for k in list(self.server._auth_fails.keys())[:100]:
-                            self.server._auth_fails.pop(k, None)
-                cur_fc, cur_lock = self.server._auth_fails.get(ip, (0, 0.0))
+                        unlocked = [
+                            (v[2] if len(v) > 2 else 0.0, k)
+                            for k, v in self.server._auth_fails.items()
+                            if v[1] <= now_m
+                        ]
+                        unlocked.sort(key=lambda item: item[0])
+                        for _, k_evict in unlocked[:100]:
+                            self.server._auth_fails.pop(k_evict, None)
+                prev_e = self.server._auth_fails.get(ip)
+                if prev_e is not None:
+                    cur_fc = prev_e[0] if (now_m - (prev_e[2] if len(prev_e) > 2 else now_m)) < 900.0 else 0
+                    cur_lock = prev_e[1]
+                else:
+                    cur_fc, cur_lock = 0, 0.0
                 if cur_lock <= now_m:
                     fc_new = cur_fc + 1
                     lock_t = (now_m + 30.0) if fc_new >= 5 else 0.0
-                    self.server._auth_fails[ip] = (0 if lock_t else fc_new, lock_t)
+                    self.server._auth_fails[ip] = (0 if lock_t else fc_new, lock_t, now_m)
+                    locked_now = lock_t > 0.0
+            if locked_now:
+                logger.warning("Auth lockout 30s triggered for client IP=%s", ip)
 
         body = b'{"ok":false,"error":"Unauthorized"}'
         try:
             self.send_response(401)
-            self.send_header("WWW-Authenticate", 'Basic realm="DNSBP Terminal V4.2"')
+            self.send_header("WWW-Authenticate", f'Basic realm="{APP_NAME}"')
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
@@ -166,7 +196,7 @@ class RadarHandler(BaseHTTPRequestHandler):
                 try:
                     p = urlparse(val)
                     netloc = (p.netloc or "").lower()
-                    if (not netloc) or (host and netloc != host):
+                    if (not netloc) or (not host) or (netloc != host):
                         self._send_json({"ok": False, "error": "Forbidden: Cross-origin request ditolak"}, status=403)
                         return False
                 except Exception:
@@ -187,27 +217,37 @@ class RadarHandler(BaseHTTPRequestHandler):
         except _BENIGN_NET_ERRORS:
             pass
 
-    def _read_json(self) -> dict[str, Any]:
+    def _read_json(self) -> tuple[bool, dict[str, Any], str]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None or str(raw_len).strip() == "":
+            return True, {}, ""
         try:
-            length = int(self.headers.get("Content-Length", "0") or 0)
+            length = int(raw_len)
         except (ValueError, TypeError):
-            return {}
-        if length <= 0 or length > 200_000:
-            return {}
+            return False, {}, "Header Content-Length tidak valid"
+        if length < 0 or length > 200_000:
+            return False, {}, "Ukuran payload melebihi batas (maks 200 KB)"
+        if length == 0:
+            return True, {}, ""
         try:
             raw = self.rfile.read(length)
             d = json.loads(raw.decode("utf-8"))
-            return d if isinstance(d, dict) else {}
+            if not isinstance(d, dict):
+                return False, {}, "Payload JSON harus berupa objek"
+            return True, d, ""
         except Exception:
-            return {}
+            return False, {}, "Payload JSON tidak valid"
 
     def _serve_sse_stream(self, focus_ca: str) -> None:
         if not self.server._sse_sem.acquire(blocking=False):
             self._send_json({"ok": False, "error": "Batas koneksi SSE tercapai"}, status=503)
             return
+        with self.server._sse_lock:
+            self.server._sse_active += 1
         try:
-            if focus_ca and is_valid_sol_address(focus_ca):
-                self.server.engine.set_focus(focus_ca)
+            valid_focus = focus_ca if (focus_ca and is_valid_sol_address(focus_ca)) else ""
+            if valid_focus:
+                self.server.engine.set_focus(valid_focus)
             try:
                 self.connection.settimeout(10.0)
             except Exception:
@@ -222,8 +262,12 @@ class RadarHandler(BaseHTTPRequestHandler):
             last_dseq = -1
             last_srev = -1
             last_sent = 0.0
-            while not self.server.engine._stop_evt.is_set():
+            last_focus_refresh = time.monotonic()
+            while not self.server.engine.is_stopping():
                 now_m = time.monotonic()
+                if valid_focus and (now_m - last_focus_refresh) >= 120.0:
+                    self.server.engine.set_focus(valid_focus)
+                    last_focus_refresh = now_m
                 cur_dseq = self.server.engine.price_feed.delta_seq
                 cur_srev = self.server.engine.state_rev
                 if cur_dseq != last_dseq or cur_srev != last_srev or (now_m - last_sent) >= 2.0:
@@ -238,20 +282,15 @@ class RadarHandler(BaseHTTPRequestHandler):
         except _BENIGN_NET_ERRORS:
             pass
         finally:
+            with self.server._sse_lock:
+                self.server._sse_active = max(0, self.server._sse_active - 1)
             self.server._sse_sem.release()
 
     def _healthz_payload(self) -> tuple[bytes, int]:
-        eng = self.server.engine
-        dead = bool(
-            eng.running
-            and (
-                eng._stop_evt.is_set()
-                or (eng._thread is not None and not eng._thread.is_alive())
-                or (eng._price_thread is not None and not eng._price_thread.is_alive())
-            )
-        )
-        body = json.dumps({"ok": not dead, "status": "degraded" if dead else "ok"}, ensure_ascii=False).encode("utf-8")
-        return body, (503 if dead else 200)
+        h = self.server.engine.health_status()
+        ok = bool(h.get("ok"))
+        body = json.dumps({"ok": ok, "status": "ok" if ok else "degraded"}, ensure_ascii=False).encode("utf-8")
+        return body, (200 if ok else 503)
 
     def do_HEAD(self) -> None:
         parsed = urlparse(self.path)
@@ -266,8 +305,9 @@ class RadarHandler(BaseHTTPRequestHandler):
         if not self._check_auth():
             return
         if parsed.path == "/api/health":
-            body = json.dumps({"ok": True, "ts": int(time.time()), "version": "4.3", "mode": "midcap_swing"}).encode("utf-8")
-            self.send_response(200)
+            h = self.server.engine.health_status()
+            body = json.dumps({"ok": h["ok"], "ts": int(time.time()), "version": APP_VERSION, "mode": "midcap_swing"}).encode("utf-8")
+            self.send_response(200 if h["ok"] else 503)
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
@@ -362,7 +402,15 @@ class RadarHandler(BaseHTTPRequestHandler):
             return
 
         if parsed.path == "/api/health":
-            self._send_json({"ok": True, "ts": int(time.time()), "version": "4.3", "mode": "midcap_swing"})
+            h = self.server.engine.health_status()
+            self._send_json({"ok": h["ok"], "ts": int(time.time()), "version": APP_VERSION, "mode": "midcap_swing", "health": h}, status=200 if h["ok"] else 503)
+            return
+
+        if parsed.path == "/api/diagnostics":
+            diag = self.server.engine.diagnostics()
+            with self.server._sse_lock:
+                diag["sse_active"] = self.server._sse_active
+            self._send_json(diag)
             return
 
         self._send_json({"ok": False, "error": "Not found"}, status=404)
@@ -383,7 +431,10 @@ class RadarHandler(BaseHTTPRequestHandler):
             self._drain_small_body()
             return
         parsed = urlparse(self.path)
-        body = self._read_json()
+        ok_json, body, json_err = self._read_json()
+        if not ok_json:
+            self._send_json({"ok": False, "error": json_err}, status=400)
+            return
 
         if parsed.path == "/api/focus":
             addr = str(body.get("address", "")).strip()
@@ -427,7 +478,9 @@ class RadarHandler(BaseHTTPRequestHandler):
             if not is_valid_sol_address(addr):
                 self._send_json({"ok": False, "error": "CA tidak valid"}, status=400)
                 return
-            self.server.engine.archive_token(addr)
+            if not self.server.engine.archive_token(addr):
+                self._send_json({"ok": False, "error": "Token tidak bisa diarsipkan (sedang aktif di Paper Trade atau tidak ditemukan)."}, status=400)
+                return
             self._send_json({"ok": True})
             return
 
@@ -455,54 +508,8 @@ class RadarHandler(BaseHTTPRequestHandler):
             if not is_valid_sol_address(addr):
                 self._send_json({"ok": False, "error": "CA Solana tidak valid."}, status=400)
                 return
-            audit = self.server.engine.get_any_audit(addr)
-            if not audit:
-                self._send_json({"ok": False, "error": "Audit token belum tersedia. Bedah CA dulu."}, status=400)
-                return
-            det_p = audit.get("detail") or {}
-            if (
-                audit.get("verdict") == "REJECTED"
-                or audit.get("source_tag") == "free_fallback"
-                or bool(det_p.get("deferred_security"))
-                or bool(det_p.get("fail_closed"))
-                or str(audit.get("hold_tag") or det_p.get("hold_tag") or "").upper() == "DATA KURANG"
-            ):
-                self._send_json(
-                    {"ok": False, "error": "Tidak bisa buka Paper Trade pada token Dicoret, Audit Lite, Data Kurang, atau Preview Gratis (klik Re-Audit dulu)."},
-                    status=400,
-                )
-                return
-
-            settings = self.server.db.get_settings()
-            live = self.server.engine.price_feed.get(addr) or {}
-            live_p = float(live.get("price") or 0)
-            sup = float(audit.get("supply") or 0) or (
-                float(audit["mc"]) / float(audit["price"]) if float(audit.get("price") or 0) > 0 else 0.0
-            )
-            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else float(live.get("mc") or audit.get("mc") or 0)
-            live_liq = float(live["liquidity"]) if (_dexs_fresh(live, 180) and "liquidity" in live) else None
-            if live_liq is None:
-                ds_q = self.server.engine.price_feed.fetch_dexs_quick(addr)
-                if ds_q and ("liquidity" in ds_q):
-                    live_liq = float(ds_q["liquidity"])
-            pt = self.server.db.open_paper_trade(
-                audit, settings, live_price=live_p, live_mc=live_mc, live_liq=live_liq, is_auto=False
-            )
-            if not pt:
-                self._send_json(
-                    {"ok": False, "error": self.server.db.last_paper_error or "Gagal membuka Paper Trade."},
-                    status=400,
-                )
-                return
-            # Persist manual-cache audit ONLY after Paper Trade succeeds (never leaves orphaned Watchlist rows on failure!)
-            if self.server.db.get_audit(addr) is None:
-                self.server.db.upsert_audit(audit, preserve_signal_on_reaudit=False)
-                with self.server.engine._state_lock:
-                    self.server.engine._manual_cache.pop(addr, None)
-            self.server.engine.clear_peak_cache(addr)
-            self.server.engine._bump_state_rev()
-            self.server.engine.log("ok", f"Paper Trade Mid-Cap dibuka: {pt['symbol']} ${pt['initial_usd']:.0f} @ MC ${pt['entry_mc']:,.0f}")
-            self._send_json({"ok": True, "trade": pt})
+            ok_p, payload_p = self.server.engine.open_manual_paper_trade(addr)
+            self._send_json(payload_p, status=200 if ok_p else 400)
             return
 
         if parsed.path == "/api/paper/close":
@@ -511,36 +518,22 @@ class RadarHandler(BaseHTTPRequestHandler):
             except (ValueError, TypeError):
                 self._send_json({"ok": False, "error": "ID posisi tidak valid."}, status=400)
                 return
-            settings = self.server.db.get_settings()
-            open_pts = self.server.db.get_open_paper_trades()
-            target_pt = next((x for x in open_pts if int(x.get("id") or 0) == tid), None)
-            live_liq_cl = None
-            if target_pt:
-                live_cl = self.server.engine.price_feed.get(target_pt["address"]) or {}
-                if _dexs_fresh(live_cl, 300) and "liquidity" in live_cl:
-                    live_liq_cl = float(live_cl["liquidity"])
-            res = self.server.db.close_paper_trade_manual(tid, settings=settings, live_liq=live_liq_cl)
-            if not res:
-                self._send_json({"ok": False, "error": "Posisi tidak ditemukan atau sudah tutup."}, status=400)
-                return
-            self.server.engine.clear_lp_drain_strike(tid)
-            self.server.engine._bump_state_rev()
-            self.server.engine.log("info", f"Paper Trade {res['symbol']} ditutup manual -> pindah ke Riwayat.")
-            self._send_json({"ok": True, "trade": res})
+            ok_c, payload_c = self.server.engine.close_manual_paper_trade(tid)
+            self._send_json(payload_c, status=200 if ok_c else 400)
             return
 
         if parsed.path == "/api/paper/reset":
             self.server.db.reset_paper_trades()
             self.server.engine.clear_lp_drain_strike(None)
-            self.server.engine._bump_state_rev()
+            self.server.engine.bump_state_rev()
             self.server.engine.log("warn", "Semua histori Paper Trading telah di-reset.")
             self._send_json({"ok": True})
             return
 
         if parsed.path == "/api/settings":
             self.server.db.update_settings(body)
-            self.server.engine._bump_state_rev()
-            self.server.engine.log("info", "Pengaturan V4.3 Mid-Cap diperbarui.")
+            self.server.engine.bump_state_rev()
+            self.server.engine.log("info", f"Pengaturan V{APP_VERSION} Mid-Cap diperbarui.")
             self._send_json({"ok": True, "settings": self.server.db.get_public_settings()})
             return
 
@@ -555,7 +548,7 @@ class RadarHandler(BaseHTTPRequestHandler):
                     merged[k] = val
             res = send_alerts(
                 merged,
-                "✅ TES ALERT BERHASIL — DNSBP Terminal V4.3 (Pure Mid-Cap Solana Swing) aktif dan terhubung!",
+                f"✅ TES ALERT BERHASIL — {APP_NAME} (Pure Mid-Cap Solana Swing) aktif dan terhubung!",
             )
             if not res:
                 self._send_json({"ok": False, "error": "Isi Telegram Bot Token + Chat ID atau Discord Webhook URL dulu."}, status=400)
@@ -583,22 +576,33 @@ def _resolve_auth(auth_arg: str) -> tuple[str, str]:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="DNSBP Terminal V4.3 — Pure Mid-Cap Solana Swing Terminal")
+    logging.basicConfig(
+        level=getattr(logging, os.environ.get("DNSBP_LOG_LEVEL", "INFO").upper(), logging.INFO),
+        format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+        datefmt="%Y-%m-%dT%H:%M:%S",
+        stream=sys.stderr,
+    )
+    parser = argparse.ArgumentParser(description=f"{APP_NAME} — Pure Mid-Cap Solana Swing Terminal")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8787)
     parser.add_argument("--db", default=DB_PATH, help="SQLite DB path")
     parser.add_argument("--auth", default="", help="Optional Basic Auth 'user:pass' (prefer DNSBP_AUTH_PASS env)")
+    parser.add_argument("--require-auth", action="store_true", help="Fail closed (exit 2) if Basic Auth password is empty")
     parser.add_argument("--no-auto-scan", action="store_true", help="Do not start background radar loop")
     args = parser.parse_args()
 
     try:
         auth_user, auth_pass = _resolve_auth(args.auth)
     except ValueError as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr, flush=True)
+        logger.error("Auth config error: %s", exc)
+        sys.exit(2)
+
+    if args.require_auth and not auth_pass:
+        logger.error("--require-auth aktif tetapi DNSBP_AUTH_PASS kosong! Menolak start (fail-closed).")
         sys.exit(2)
 
     if args.host not in ("127.0.0.1", "localhost", "::1") and not auth_pass:
-        print("[PERINGATAN KEAMANAN] Server bind non-lokal tanpa password! Set DNSBP_AUTH_PASS atau gunakan Tailscale.", flush=True)
+        logger.warning("Server bind non-lokal tanpa password! Set DNSBP_AUTH_PASS atau gunakan Tailscale.")
 
     db = RadarDB(args.db)
     client = GmgnClient(max_calls_per_min=10, priority_extra=4)
@@ -624,11 +628,11 @@ def main() -> None:
         pass
 
     auth_tag = " [Basic Auth AKTIF]" if auth_pass else ""
-    print(f"[DNSBP Terminal V4.3 — Pure Mid-Cap] Running at http://{args.host}:{args.port}{auth_tag}", flush=True)
+    logger.info("[%s — Pure Mid-Cap] Running at http://%s:%s%s", APP_NAME, args.host, args.port, auth_tag)
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:
-        print("\n[DNSBP Terminal V4.3] Shutting down...", flush=True)
+        logger.info("[%s] Shutting down...", APP_NAME)
     finally:
         engine.stop()
         httpd.server_close()
