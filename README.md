@@ -106,7 +106,7 @@ python3 server.py --host 127.0.0.1 --port 8787
 
 ## Running Guardrails & Tests
 
-Run all automated checks (AST stdlib-only check, version parity, JS syntax, `/api/*` route parity, deploy hardening & all 12 test suites):
+Run all automated checks (AST stdlib-only check, version parity, JS syntax, `/api/*` route parity, deploy hardening & all 13 test suites):
 
 ```bash
 python3 scripts/check.py

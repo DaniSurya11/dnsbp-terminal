@@ -263,6 +263,10 @@ class RadarDB:
     def _now_ts(self) -> int:
         return int(self._clock_fn())
 
+    def now_ts(self) -> int:
+        """Public timestamp seam respecting injected clock_fn."""
+        return self._now_ts()
+
     def _now_mono(self) -> float:
         return float(self._mono_fn())
 
@@ -702,7 +706,8 @@ class RadarDB:
                 audit["entry_stage"] = "NONE"
             elif prev and prev["verdict"] == "SCOUT_PASS" and verdict == "SCOUT_PASS":
                 if (prev["entry_stage"] or "") == "ENTRY_TRIGGERED" and int(prev["archived"] or 0) == 0:
-                    det_new = audit.get("detail") if isinstance(audit.get("detail"), dict) else {}
+                    raw_det = audit.get("detail")
+                    det_new = raw_det if isinstance(raw_det, dict) else {}
                     t_new = str(audit.get("timing_status") or "")
                     has_fresh_block = (
                         t_new in ("PISAU_JATUH", "TUNGGU_PULLBACK")
@@ -712,8 +717,13 @@ class RadarDB:
                     if not has_fresh_block:
                         entry_stage = "ENTRY_TRIGGERED"
                         audit["entry_stage"] = "ENTRY_TRIGGERED"
-                        if isinstance(audit.get("detail"), dict):
-                            audit["detail"]["overextended_guard"] = False
+                        if isinstance(raw_det, dict):
+                            raw_det["overextended_guard"] = False
+
+            # Respect user manual archive (×) during background scans — NEVER fire alerts/auto-paper on archived tokens!
+            was_archived = bool(prev and int(prev["archived"] or 0) == 1)
+            archived = 0 if (audit.get("source_tag") in ("manual_audit", "re_audit") or verdict == "ENTERED") else (int(prev["archived"] or 0) if prev else 0)
+            unarchived_now = was_archived and (archived == 0)
 
             upgraded_to_triggered = (
                 verdict == "SCOUT_PASS"
@@ -721,6 +731,7 @@ class RadarDB:
                 and prev is not None
                 and prev["verdict"] == "SCOUT_PASS"
                 and (prev["entry_stage"] or "") != "ENTRY_TRIGGERED"
+                and not unarchived_now
             )
             if (
                 prev
@@ -728,6 +739,7 @@ class RadarDB:
                 and (prev["signal_price"] or 0) > 0
                 and verdict in ("SCOUT_PASS", "ENTERED")
                 and not upgraded_to_triggered
+                and not unarchived_now
             ):
                 sig_price = float(prev["signal_price"])
                 sig_mc = float(prev["signal_mc"] or audit.get("mc", 0))
@@ -737,16 +749,11 @@ class RadarDB:
 
             cur_p = float(audit.get("price", 0))
             prev_peak_p = float(prev["peak_price"] or 0) if prev else 0.0
-            same_phase = bool(prev and prev["verdict"] == verdict and not upgraded_to_triggered)
+            same_phase = bool(prev and prev["verdict"] == verdict and not upgraded_to_triggered and not unarchived_now)
             peak_p = max(prev_peak_p, cur_p) if same_phase else cur_p
             peak_m = (peak_p / sig_price) if (sig_price > 0 and peak_p > 0) else 1.0
             if same_phase:
                 peak_m = max(peak_m, float(prev["peak_mult"] or 1.0))
-
-            # Respect user manual archive (×) during background scans — NEVER fire alerts/auto-paper on archived tokens!
-            was_archived = bool(prev and int(prev["archived"] or 0) == 1)
-            archived = 0 if (audit.get("source_tag") in ("manual_audit", "re_audit") or verdict == "ENTERED") else (int(prev["archived"] or 0) if prev else 0)
-            unarchived_now = was_archived and (archived == 0)
             is_new_pass = (
                 (not has_open_paper)
                 and (archived == 0)
@@ -1438,16 +1445,10 @@ class RadarDB:
                 ),
             )
             # Atomic Anti-Duplicate: ensure audit row exists & transitions to ENTERED in the SAME transaction!
-            upd_cur = conn.execute(
-                """
-                UPDATE audits SET
-                    verdict='ENTERED', entry_stage='NONE', archived=0,
-                    expired_reason='Sedang aktif di Paper Trade', updated_ts=?
-                WHERE address=?
-                """,
-                (now, addr),
-            )
-            if upd_cur.rowcount == 0:
+            # Also sync fresh forensics when upgrading an EXPIRED row or applying a newer _manual_cache audit!
+            prev_a = conn.execute("SELECT verdict, updated_ts FROM audits WHERE address=?", (addr,)).fetchone()
+            audit_upd_ts = int(audit.get("updated_ts") or 0)
+            if prev_a is None:
                 conn.execute(
                     """
                     INSERT OR REPLACE INTO audits (
@@ -1503,6 +1504,64 @@ class RadarDB:
                         now,
                         now,
                     ),
+                )
+            elif prev_a["verdict"] == "EXPIRED" or audit_upd_ts > int(prev_a["updated_ts"] or 0):
+                conn.execute(
+                    """
+                    UPDATE audits SET
+                        symbol=?, name=?, logo=?, supply=?, verdict='ENTERED', entry_stage='NONE',
+                        score=?, safety_score=?, fuel_score=?, price=?, mc=?, liquidity=?, mc_lp_ratio=?,
+                        holders=?, bundler_pct=?, top10_pct=?, bot_pct=?, dev_hold_pct=?, vol_5m=?, vol_1h=?,
+                        visiting_count=?, smart_wallets=?, kol_wallets=?, transfer_in_cnt=?, transfer_in_pct=?,
+                        source_tag=?, timing_status=?, archived=0, signal_price=?, signal_mc=?,
+                        peak_price=?, peak_mult=1.0, expired_reason='Sedang aktif di Paper Trade',
+                        armed_ts=0, triggered_ts=0, reasons_json=?, detail_json=?, updated_ts=?
+                    WHERE address=?
+                    """,
+                    (
+                        audit.get("symbol", "?"),
+                        audit.get("name", ""),
+                        audit.get("logo", ""),
+                        float(audit.get("supply", 0)),
+                        int(audit.get("score", 0)),
+                        int(audit.get("safety_score", 0)),
+                        int(audit.get("fuel_score", 0)),
+                        raw_price,
+                        mc,
+                        liq,
+                        float(audit.get("mc_lp_ratio", 0)),
+                        int(audit.get("holders", 0)),
+                        float(audit.get("bundler_pct", 0)),
+                        float(audit.get("top10_pct", 0)),
+                        float(audit.get("bot_pct", 0)),
+                        float(audit.get("dev_hold_pct", 0)),
+                        float(audit.get("vol_5m", 0)),
+                        float(audit.get("vol_1h", 0)),
+                        int(audit.get("visiting_count", 0)),
+                        int(audit.get("smart_wallets", 0)),
+                        int(audit.get("kol_wallets", 0)),
+                        int(audit.get("transfer_in_cnt", 0)),
+                        float(audit.get("transfer_in_pct", 0)),
+                        str(audit.get("source_tag", "")),
+                        str(audit.get("timing_status", "VOL_SEPI")),
+                        raw_price,
+                        mc,
+                        raw_price,
+                        json.dumps(audit.get("reasons", []), ensure_ascii=False),
+                        json.dumps(audit.get("detail", {}), ensure_ascii=False),
+                        now,
+                        addr,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE audits SET
+                        verdict='ENTERED', entry_stage='NONE', archived=0,
+                        expired_reason='Sedang aktif di Paper Trade', updated_ts=?
+                    WHERE address=?
+                    """,
+                    (now, addr),
                 )
             row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (cur.lastrowid,)).fetchone()
         return _hydrate_paper_row(row) if row else None

@@ -120,6 +120,30 @@ def check_deploy_hygiene() -> None:
     caddy = open(os.path.join(ROOT, "deploy", "Caddyfile.template"), encoding="utf-8").read()
     if 'Referrer-Policy "no-referrer"' not in caddy:
         fail('deploy/Caddyfile.template must enforce Referrer-Policy "no-referrer"')
+    dep = open(os.path.join(ROOT, "deploy", "deploy.sh"), encoding="utf-8").read()
+    if "code_latest_verified.tar.gz" not in dep:
+        fail("deploy/deploy.sh must separate code_latest_verified.tar.gz from code_latest_prev.tar.gz")
+    if 'SRC_DIR="$(cd "${SRC_DIR}" && pwd)"' not in dep:
+        fail("deploy/deploy.sh must canonicalize relative --from SRC_DIR before cd APP_DIR")
+    rst = open(os.path.join(ROOT, "deploy", "restore_db.sh"), encoding="utf-8").read()
+    if 'cp -a "${DB_PATH}" "${SAFETY_DB}"' not in rst:
+        fail("deploy/restore_db.sh must fall back to raw cp -a if sqlite3 .backup fails on a corrupt DB")
+    git_bin = shutil.which("git")
+    if git_bin and os.path.isdir(os.path.join(ROOT, ".git")):
+        exec_files = [
+            "deploy/backup_db.sh",
+            "deploy/deploy.sh",
+            "deploy/install_vps.sh",
+            "deploy/restore_db.sh",
+            "deploy/rollback.sh",
+            "scripts/check.py",
+        ]
+        res = subprocess.run([git_bin, "-C", ROOT, "ls-files", "--stage", "--", *exec_files], capture_output=True, text=True)
+        if res.returncode == 0 and res.stdout.strip():
+            for line in res.stdout.strip().splitlines():
+                parts = line.split()
+                if parts and parts[0] != "100755":
+                    fail(f"Executable script missing 100755 git mode: {line}")
     print("[CHECK 4/7] Deploy & VPS hardening checks OK")
 
 

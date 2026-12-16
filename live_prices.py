@@ -192,14 +192,15 @@ class LivePriceFeed:
             # 1. Primary: Jupiter Price API v3
             for addr in chunk:
                 item = jup_by_addr.get(addr)
-                p = _ff(item.get("usdPrice")) if isinstance(item, dict) else 0.0
-                if p > 0:
-                    updates[addr] = {
-                        "price": p,
-                        "chg_24h": _ff(item.get("priceChange24h")),
-                        "source": "Jupiter",
-                        "ts": now,
-                    }
+                if isinstance(item, dict):
+                    p = _ff(item.get("usdPrice"))
+                    if p > 0:
+                        updates[addr] = {
+                            "price": p,
+                            "chg_24h": _ff(item.get("priceChange24h")),
+                            "source": "Jupiter",
+                            "ts": now,
+                        }
 
             # 2. Throttled & rate-limited GeckoTerminal Simple Price fallback (at most 1 chunk per 20s!)
             missing = [a for a in chunk if a not in updates]

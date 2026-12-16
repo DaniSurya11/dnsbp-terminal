@@ -54,7 +54,7 @@ _NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")
 
 
 def is_strict_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> bool:
-    """Return True only for globally routable unicast public IPs (rejecting multicast, reserved, NAT64, private, loopback, link-local)."""
+    """Return True only for globally routable unicast public IPs (rejecting multicast, reserved, NAT64, site-local, private, loopback, link-local)."""
     if (
         not ip_obj.is_global
         or ip_obj.is_private
@@ -66,6 +66,8 @@ def is_strict_public_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -
     ):
         return False
     if isinstance(ip_obj, ipaddress.IPv6Address):
+        if ip_obj.is_site_local:
+            return False
         if ip_obj in _NAT64_WELL_KNOWN or ip_obj in _NAT64_LOCAL:
             return False
         if ip_obj.ipv4_mapped is not None and not is_strict_public_ip(ip_obj.ipv4_mapped):
@@ -133,13 +135,14 @@ class PinnedHTTPSConnection(http.client.HTTPSConnection):
     def __init__(self, pinned_ip: str, sni_host: str, port: int = 443, timeout: float = 3.5):
         ctx = ssl.create_default_context()
         super().__init__(sni_host, port=port, timeout=timeout, context=ctx)
+        self._ssl_ctx = ctx
         self._pinned_ip = pinned_ip
         self._sni_host = sni_host
 
     def connect(self) -> None:
         sock = socket.create_connection((self._pinned_ip, self.port), self.timeout)
         try:
-            self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_host)
+            self.sock = self._ssl_ctx.wrap_socket(sock, server_hostname=self._sni_host)
         except Exception:
             try:
                 sock.close()
@@ -186,7 +189,8 @@ def pinned_http_request(
         if parsed.query:
             path += "?" + parsed.query
         req_hdrs = dict(headers or {})
-        req_hdrs.setdefault("Host", host if port in (80, 443) else f"{host}:{port}")
+        host_hdr = f"[{host}]" if ":" in host else host
+        req_hdrs.setdefault("Host", host_hdr if port in (80, 443) else f"{host_hdr}:{port}")
         req_hdrs.setdefault("Connection", "close")
 
         last_err: Optional[Exception] = None

@@ -1179,6 +1179,7 @@ let CHART_MODAL_OPEN = false;
 let MODAL_CA = null;
 let CHART_HOVER_CTX = {};
 let MODAL_TV_KEY = '';
+let LAST_MODAL_STRUCT_KEY = '';
 let LAST_MODAL_TRIGGER = null;
 let CALC_USD_OVERRIDE = null;
 let KLINE_CACHE = {};
@@ -2478,7 +2479,7 @@ function renderReadinessCard(sum) {
         <span class="r-chk ${lr.pf_ok ? 'ok' : (hasClosed ? 'bad' : '')}">${lr.pf_ok ? '✓' : (hasClosed ? '✕' : '○')} PF ≥ ${lr.target_pf || 1.4}</span>
         <span class="r-chk ${hasAny ? (ddOk ? 'ok' : 'bad') : ''}" id="rdDdChk">${hasAny ? (ddOk ? '✓' : '✕') : '○'} DD ≤ ${ddLim}%</span>
       </div>
-      <div class="muted" style="font-size:11px;margin-top:7px;line-height:1.4;">${esc(lr.note || 'Kumpulkan minimal 30 closed trade sebelum uji wallet asli.')}</div>
+      <div class="muted" id="rdNote" style="font-size:11px;margin-top:7px;line-height:1.4;">${esc(lr.note || 'Kumpulkan minimal 30 closed trade sebelum uji wallet asli.')}</div>
     </div>`;
 }
 
@@ -2754,10 +2755,11 @@ function computeLeftKey() {
     extra = '|' + (STATE.armed || []).map(a => `${a.address}:${(a.detail && a.detail.sniper_note) || ''}`).join(',');
   } else if (ACTIVE_TAB === 'paper') {
     const ps = STATE.paper_summary || {};
+    const lr = ps.live_readiness || {};
     const openSig = (STATE.paper_trades || []).filter(t => t.status === 'OPEN').map(t =>
       `${t.id}:${(t.events_log || []).length}:${Number(t.sl_price || 0).toPrecision(5)}:${Number(t.trailing_stop_price || 0).toPrecision(5)}:${t.tp1_hit || 0}:${t.tp2_hit || 0}:${t.soft_bep_hit || 0}`
     ).join(',');
-    extra = `|ev:${[...EXPANDED_PAPER_IDS].sort((a, b) => a - b).join(',')}|cl:${ps.closed_count || 0}|op:${ps.open_count || 0}|o:${openSig}`;
+    extra = `|ev:${[...EXPANDED_PAPER_IDS].sort((a, b) => a - b).join(',')}|cl:${ps.closed_count || 0}|op:${ps.open_count || 0}|lr:${lr.status || ''}:${Number(ps.max_drawdown_pct || 0).toFixed(1)}|o:${openSig}`;
   }
   return `${STATE.state_rev}|${ACTIVE_TAB}|${SELECTED_CA || ''}|${document.getElementById('sortBy')?.value || ''}|${(document.getElementById('globalSearch')?.value || '').trim()}${extra}`;
 }
@@ -2979,6 +2981,15 @@ function getChartData(a) {
 }
 
 // ---- Full-Screen Chart Modal (⤢ / Shortcut F) ----
+function computeModalStructKey(a) {
+  if (!a) return '';
+  const openPt = (STATE && STATE.paper_trades || []).find(t => t.status === 'OPEN' && t.address === a.address);
+  const ptSig = openPt
+    ? `${openPt.id}:${Number(openPt.sl_price || 0).toPrecision(6)}:${openPt.tp1_hit || 0}:${openPt.tp2_hit || 0}:${Number(openPt.trailing_stop_price || 0).toPrecision(6)}`
+    : '0';
+  return `${a.address}|${a.verdict || ''}|${a.entry_stage || ''}|${a.archived ? 1 : 0}|${a.score || 0}|${ptSig}`;
+}
+
 function openChartModal() {
   const a = findAudit(SELECTED_CA);
   if (!a) { showToast('Pilih token terlebih dahulu.'); return; }
@@ -2986,11 +2997,14 @@ function openChartModal() {
   CHART_MODAL_OPEN = true;
   MODAL_CA = a.address;
   MODAL_TV_KEY = '';
+  LAST_MODAL_STRUCT_KEY = '';
   CHART_HOVER_CTX.side = null;
   CHART_HOVER_CTX.modal = null;
   const bg = document.getElementById('chartModal');
   if (bg) bg.style.display = 'flex';
   renderChartModal(true);
+  const closeBtn = document.getElementById('chartModalCloseBtn');
+  if (closeBtn && typeof closeBtn.focus === 'function') setTimeout(() => closeBtn.focus(), 0);
   if (CHART_MODE !== 'tv') ensureKline(a.address, CHART_TF);
 }
 
@@ -2998,6 +3012,7 @@ function closeChartModal() {
   CHART_MODAL_OPEN = false;
   MODAL_CA = null;
   MODAL_TV_KEY = '';
+  LAST_MODAL_STRUCT_KEY = '';
   CHART_HOVER_CTX.modal = null;
   const bg = document.getElementById('chartModal');
   if (bg) bg.style.display = 'none';
@@ -3026,12 +3041,14 @@ function renderChartModal(forceCanvas = false) {
   const cd = getChartData(a);
   const enc = encodeURIComponent(a.address);
   const tvKey = `${a.address}|${pool}|${CHART_MODE}|${CHART_TF}`;
+  const structKey = computeModalStructKey(a);
 
-  if (!forceCanvas && CHART_MODE === 'tv' && MODAL_TV_KEY === tvKey && document.getElementById('modalChartCanvas')) {
-    patchChartModalLive(a, 0);
+  if (!forceCanvas && CHART_MODE === 'tv' && MODAL_TV_KEY === tvKey && LAST_MODAL_STRUCT_KEY === structKey && document.getElementById('modalChartCanvas')) {
+    patchChartModalLive(a, 0, true);
     return;
   }
   MODAL_TV_KEY = tvKey;
+  LAST_MODAL_STRUCT_KEY = structKey;
 
   const openPt = (STATE && STATE.paper_trades || []).find(t => t.status === 'OPEN' && t.address === a.address);
   const paperPill = openPt
@@ -3060,7 +3077,7 @@ function renderChartModal(forceCanvas = false) {
         <div style="min-width:0;flex:1;">
           <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
             <span id="chartModalTitle" style="font-size:15.5px;font-weight:800;letter-spacing:-0.02em;">${esc(a.symbol)}</span>
-            ${verdictBadge(a.verdict, a.entry_stage)}
+            ${verdictBadge(a.verdict, a.entry_stage, !!a.archived)}
             <span class="score-pill" style="background:var(--bg-tertiary-solid);color:${a.score>=70?'var(--green)':(a.score>=45?'var(--yellow)':'var(--red)')}">${a.score}</span>
             <span class="mono" id="modalBigPrice" style="font-size:17px;font-weight:800;margin-left:2px;">${fmtPrice(liveP)}</span>
             <span id="modalC5m" style="font-size:12px;">${fmtPct(c5m)} <span class="muted">5m</span></span>
@@ -3090,7 +3107,7 @@ function renderChartModal(forceCanvas = false) {
         </div>
         <div style="display:inline-flex;align-items:center;gap:6px;">
           <a class="btn-row-buy" style="height:30px;padding:0 11px;font-size:11.5px;" href="https://gmgn.ai/sol/token/${enc}" target="_blank" rel="noopener noreferrer">GMGN</a>
-          <button class="btn-ghost" style="height:30px;padding:0 10px;font-size:11.5px;" onclick="closeChartModal()">Tutup</button>
+          <button id="chartModalCloseBtn" class="btn-ghost" style="height:30px;padding:0 10px;font-size:11.5px;" onclick="closeChartModal()">Tutup</button>
         </div>
       </div>
     </div>
@@ -3166,9 +3183,9 @@ function patchInspectorLive(a, flashDir = 0, rebuildChart = true) {
   setText('inspVol', fmtUsd(a.live_vol_1h || a.vol_1h));
   setHtml('inspLp', `${fmtUsd(liveLp)} <span class="muted" style="font-size:10.5px;">· ${fmtRatio(ratio)}</span>`);
   setText('inspBigPrice', fmtPrice(liveP), true);
-  const statusPill = a.verdict === 'SCOUT_PASS'
+  const statusPill = a.archived ? '' : (a.verdict === 'SCOUT_PASS'
     ? timingBadge(a.timing_status)
-    : (a.verdict === 'WATCHLIST' ? holdTagBadge(a.hold_tag || d.hold_tag) : '');
+    : (a.verdict === 'WATCHLIST' ? holdTagBadge(a.hold_tag || d.hold_tag) : ''));
   setHtml('inspC5m', `${fmtPct(c5m)} <span class="muted" style="font-size:11.5px;">5m</span> ${statusPill}`);
   setHtml('inspPerf5m', fmtPct(c5m));
   setHtml('inspPerf1h', fmtPct(c1h));
@@ -3304,9 +3321,9 @@ function renderInspector(forceMount = false) {
         <span><b>Mode Inspeksi Manual</b> — di luar tab aktif</span>
         <button class="btn-ghost" style="height:24px;padding:0 8px;font-size:11px;" onclick="switchTab(ACTIVE_TAB)">Kembali ke Tab</button>
       </div>` : '';
-    const statusPill = a.verdict === 'SCOUT_PASS'
+    const statusPill = a.archived ? '' : (a.verdict === 'SCOUT_PASS'
       ? timingBadge(a.timing_status)
-      : (a.verdict === 'WATCHLIST' ? holdTagBadge(a.hold_tag || d.hold_tag) : '');
+      : (a.verdict === 'WATCHLIST' ? holdTagBadge(a.hold_tag || d.hold_tag) : ''));
     const srBar = `<div id="inspSrStrip" class="sr-strip mono" style="display:${(cd.sup12 > 0 && cd.res12 > 0) ? 'flex' : 'none'};">
       ${(cd.sup12 > 0 && cd.res12 > 0) ? `<span><span class="muted">SUP 12j</span> <b class="up">${fmtPrice(cd.sup12)}</b></span><span><span class="muted">RES 12j</span> <b style="color:var(--yellow);">${fmtPrice(cd.res12)}</b></span>${trendBadge(cd.trend12)}` : ''}
     </div>`;
@@ -3699,8 +3716,10 @@ function renderAll() {
   renderInspector(false);
   if (CHART_MODAL_OPEN && MODAL_CA && MODAL_CA !== SELECTED_CA) {
     const ma = findAudit(MODAL_CA);
-    if (ma) patchChartModalLive(ma, 0, false);
-    else closeChartModal();
+    if (ma) {
+      if (computeModalStructKey(ma) !== LAST_MODAL_STRUCT_KEY) renderChartModal(false);
+      else patchChartModalLive(ma, 0, true);
+    } else closeChartModal();
   }
 }
 
@@ -3926,16 +3945,33 @@ function applyDeltaPacket(pkt) {
     const elRdSub = document.getElementById('rdMaxDdSub');
     const elRdChk = document.getElementById('rdDdChk');
     const elRdBadge = document.getElementById('rdStatusBadge');
+    const elRdNote = document.getElementById('rdNote');
     if (elRdDd) { elRdDd.textContent = `-${effDdRnd.toFixed(1)}%`; elRdDd.className = `rv num ${ddCls}`; }
     if (elRdSub) elRdSub.textContent = `Puncak turun -$${effMaxDdUsd.toFixed(2)}`;
     if (elRdChk) {
       const ok = effDdRnd <= ddLim;
       elRdChk.className = `r-chk ${ok ? 'ok' : 'bad'}`;
       elRdChk.textContent = `${ok ? '✓' : '✕'} DD ≤ ${ddLim}%`;
-      if (elRdBadge && lr.trades_ok) {
+      if (lr.trades_ok) {
         const allReady = !!(lr.pf_ok && lr.pnl_ok && ok);
-        elRdBadge.className = `pill-tag ${allReady ? 'pill-green' : 'pill-red'}`;
-        elRdBadge.textContent = allReady ? 'SIAP LIVE' : 'PERLU KALIBRASI';
+        if (elRdBadge) {
+          elRdBadge.className = `pill-tag ${allReady ? 'pill-green' : 'pill-red'}`;
+          elRdBadge.textContent = allReady ? 'SIAP LIVE' : 'PERLU KALIBRASI';
+        }
+        if (elRdNote) {
+          if (allReady) {
+            const pfStr = STATE.paper_summary.profit_factor_infinite
+              ? '∞'
+              : Number(STATE.paper_summary.profit_factor || 0).toFixed(2);
+            elRdNote.textContent = `Lulus uji ${STATE.paper_summary.closed_count || 0} trade · PF ${pfStr} · Max DD -${effDdRnd.toFixed(1)}%.`;
+          } else {
+            const fails = [];
+            if (!lr.pf_ok) fails.push(`PF < ${Number(lr.target_pf || 1.4).toFixed(1)}`);
+            if (!ok) fails.push(`Max DD > ${ddLim.toFixed(0)}%`);
+            if (!lr.pnl_ok) fails.push('Closed PnL belum positif');
+            elRdNote.textContent = `Belum memenuhi syarat live: ${fails.join(', ')}.`;
+          }
+        }
       }
     }
 
@@ -4177,6 +4213,7 @@ async function archiveToken(addr) {
     const d = await safeJson(r);
     if (!r.ok || d.ok === false) { showToast(d.error || 'Gagal memindahkan token'); return; }
     if (SELECTED_CA === addr) {
+      AUDIT_REQ_SEQ++;
       if (CHART_MODAL_OPEN) closeChartModal();
       SELECTED_CA = null; MOUNTED_TOP_KEY = ''; MOUNTED_SUB_KEY = '';
     }
@@ -4195,6 +4232,7 @@ async function restoreToken(addr) {
     const r = await postJson('/api/restore', { address: addr });
     const d = await safeJson(r);
     if (r.ok && d.ok) {
+      AUDIT_REQ_SEQ++;
       if (MANUAL_AUDIT && MANUAL_AUDIT.address === addr) MANUAL_AUDIT = null;
       SELECTED_CA = addr;
       ACTIVE_TAB = 'watchlist';
@@ -4219,6 +4257,7 @@ async function forceTriggerSniper(addr) {
     const r = await postJson('/api/sniper/force-trigger', { address: addr, open_paper: true });
     const d = await safeJson(r);
     if (r.ok && d.ok) {
+      AUDIT_REQ_SEQ++;
       if (MANUAL_AUDIT && MANUAL_AUDIT.address === addr) MANUAL_AUDIT = null;
       SELECTED_CA = addr;
       ACTIVE_TAB = d.paper_trade ? 'paper' : 'signals';
@@ -4269,6 +4308,7 @@ async function openPaper(addr) {
     const r = await postJson('/api/paper/open', { address: addr });
     const d = await safeJson(r);
     if (r.ok && d.ok) {
+      AUDIT_REQ_SEQ++;
       showToast(`Paper Trade dibuka: ${d.trade.symbol} ($${d.trade.initial_usd}) — pindah ke tab Paper`);
       ACTIVE_TAB = 'paper';
       SELECTED_CA = addr;

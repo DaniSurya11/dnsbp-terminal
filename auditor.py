@@ -1262,6 +1262,8 @@ def evaluate_deep_audit(
 
     if timing_status == "PISAU_JATUH":
         yellow_flags.append(timing_note)
+    elif timing_status == "VOL_SEPI" and not low_momentum:
+        priority_yellows.append(timing_note)
 
     yellow_flags = priority_yellows + yellow_flags
 

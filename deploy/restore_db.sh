@@ -73,9 +73,21 @@ echo "[2/3] Menyimpan safety copy (termasuk frame WAL) & mengganti ${DB_PATH} (o
 run_as_app mkdir -p "${APP_DIR}/data"
 if run_as_app test -f "${DB_PATH}"; then
     SAFETY_DB="${DB_PATH}.pre_restore_$(date -u +%Y%m%d_%H%M%S)"
-    # Use SQLite online .backup so any uncheckpointed WAL frames are preserved in the safety copy!
-    run_as_app sqlite3 "${DB_PATH}" ".timeout 15000" ".backup '${SAFETY_DB}'"
-    run_as_app chmod 640 "${SAFETY_DB}"
+    # Try SQLite online .backup first to preserve WAL frames; fall back to raw copy if live DB is corrupted!
+    if run_as_app sqlite3 "${DB_PATH}" ".timeout 15000" ".backup '${SAFETY_DB}'"; then
+        run_as_app chmod 640 "${SAFETY_DB}"
+    else
+        echo "PERINGATAN: sqlite3 .backup gagal (DB live kemungkinan korup) — fallback raw copy ke ${SAFETY_DB}..." >&2
+        run_as_app rm -f "${SAFETY_DB}"
+        run_as_app cp -a "${DB_PATH}" "${SAFETY_DB}"
+        if run_as_app test -f "${DB_PATH}-wal"; then
+            run_as_app cp -a "${DB_PATH}-wal" "${SAFETY_DB}-wal"
+        fi
+        if run_as_app test -f "${DB_PATH}-shm"; then
+            run_as_app cp -a "${DB_PATH}-shm" "${SAFETY_DB}-shm"
+        fi
+        run_as_app chmod 640 "${SAFETY_DB}"
+    fi
 fi
 run_as_app rm -f "${DB_PATH}-wal" "${DB_PATH}-shm"
 sudo_sys install -o "${RUN_USER}" -g "${RUN_USER}" -m 640 "${TMP_DB}" "${DB_PATH}"

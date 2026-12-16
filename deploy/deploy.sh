@@ -20,6 +20,7 @@ elif [[ "${1:-}" == "--from" ]]; then
         echo "ERROR: --from memerlukan direktori sumber yang valid." >&2
         exit 1
     fi
+    SRC_DIR="$(cd "${SRC_DIR}" && pwd)"
 elif [[ -n "${1:-}" ]]; then
     echo "Penggunaan: $0 [--pull | --from <dir>]" >&2
     exit 1
@@ -79,7 +80,11 @@ rollback_code() {
 }
 
 cd "${APP_DIR}"
-PREV_GOOD="$(run_as_app readlink -f "${BACKUP_DIR}/code_latest_prev.tar.gz" 2>/dev/null || true)"
+PREV_VERIFIED="$(run_as_app readlink -f "${BACKUP_DIR}/code_latest_verified.tar.gz" 2>/dev/null || true)"
+if [[ -z "${PREV_VERIFIED}" ]]; then
+    # Backward-compat with older deployments that only wrote code_latest_prev.tar.gz
+    PREV_VERIFIED="$(run_as_app readlink -f "${BACKUP_DIR}/code_latest_prev.tar.gz" 2>/dev/null || true)"
+fi
 PREV_GIT_SHA=""
 ROLLBACK_TAR=""
 
@@ -102,8 +107,8 @@ if [[ "${MODE}" != "inplace" ]]; then
         run_as_app bash -c 'set -euo pipefail; tar -cf - --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$1" . | tar -xf - -C "$2"' _ "${SRC_DIR}" "${APP_DIR}"
     fi
 else
-    echo "[2/5] Mode in-place: mempertahankan snapshot known-good sebelumnya (${PREV_GOOD:-none})..."
-    ROLLBACK_TAR="${PREV_GOOD}"
+    echo "[2/5] Mode in-place: mempertahankan snapshot known-good sebelumnya (${PREV_VERIFIED:-none})..."
+    ROLLBACK_TAR="${PREV_VERIFIED}"
 fi
 
 echo "[3/5] Jalankan automated checks & test suite (user=${RUN_USER})..."
@@ -126,17 +131,22 @@ if wait_healthz; then
         umask 077
         mkdir -p "$1"
         tar -czf "$2" --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$3" .
-        ln -sfn "$2" "$1/code_latest_prev.tar.gz"
-        # Retain newest 5 code snapshots to prevent unbounded backup disk growth
+        ln -sfn "$2" "$1/code_latest_verified.tar.gz"
+        if [[ -n "$4" && -f "$4" && "$4" != "$2" ]]; then
+            ln -sfn "$4" "$1/code_latest_prev.tar.gz"
+        fi
+        KEEP_VERIFIED="$(readlink -f "$1/code_latest_verified.tar.gz" 2>/dev/null || true)"
+        KEEP_PREV="$(readlink -f "$1/code_latest_prev.tar.gz" 2>/dev/null || true)"
+        # Retain newest 5 code snapshots (always preserving verified & rollback symlink targets)
         for pat in "code_verified_*.tar.gz" "code_pre_deploy_*.tar.gz"; do
             mapfile -t old_files < <(find "$1" -maxdepth 1 -type f -name "${pat}" -printf "%T@ %p\n" | sort -rn | tail -n +6 | cut -d" " -f2-)
             for f in "${old_files[@]}"; do
-                if [[ -n "${f}" && "${f}" != "$2" ]]; then
+                if [[ -n "${f}" && "${f}" != "$2" && "${f}" != "${KEEP_VERIFIED}" && "${f}" != "${KEEP_PREV}" ]]; then
                     rm -f "${f}"
                 fi
             done
         done
-    ' _ "${BACKUP_DIR}" "${VERIFIED_BAK}" "${APP_DIR}"
+    ' _ "${BACKUP_DIR}" "${VERIFIED_BAK}" "${APP_DIR}" "${ROLLBACK_TAR}"
     echo "DEPLOY VERIFIED OK! (known-good snapshot: ${VERIFIED_BAK})"
     exit 0
 fi

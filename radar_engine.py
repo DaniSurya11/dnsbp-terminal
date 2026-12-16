@@ -617,10 +617,17 @@ class RadarEngine:
                     live_mc = ffloat(ds_q["mc"])
                 elif live_p > 0 and supply > 0:
                     live_mc = live_p * supply
+        audit_ts = int(a.get("updated_ts") or 0)
+        audit_fresh = audit_ts > 0 and (self.db.now_ts() - audit_ts) <= 180
         if live_p <= 0.0:
-            live_p = ffloat(a.get("price"))
+            if audit_fresh:
+                live_p = ffloat(a.get("price"))
+            else:
+                return {"ok": False, "error": "Harga live token belum tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu."}
+        if live_liq is None and not audit_fresh:
+            return {"ok": False, "error": "Liquidity live tidak tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu."}
         if live_mc <= 0.0:
-            live_mc = (live_p * supply) if (live_p > 0 and supply > 0) else ffloat(a.get("mc"))
+            live_mc = (live_p * supply) if (live_p > 0 and supply > 0) else (ffloat(a.get("mc")) if audit_fresh else 0.0)
         if live_p <= 0.0:
             return {"ok": False, "error": "Harga live token belum tersedia — promosi dibatalkan."}
         mc_min = ffloat(settings.get("mc_min", 250000))
@@ -840,8 +847,23 @@ class RadarEngine:
                     live_mc = ffloat(ds_q["mc"])
                 elif live_p > 0 and sup > 0:
                     live_mc = live_p * sup
+        audit_ts = int(audit.get("updated_ts") or 0)
+        audit_fresh = audit_ts > 0 and (self.db.now_ts() - audit_ts) <= 180
+        if live_p <= 0.0:
+            if audit_fresh:
+                live_p = ffloat(audit.get("price"))
+            else:
+                return False, {
+                    "ok": False,
+                    "error": "Harga live token tidak tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu.",
+                }
+        if live_liq is None and not audit_fresh:
+            return False, {
+                "ok": False,
+                "error": "Liquidity live token tidak tersedia & audit sudah basi (>3 menit) — klik Re-Audit dulu.",
+            }
         if live_mc <= 0.0:
-            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else ffloat(audit.get("mc"))
+            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else (ffloat(audit.get("mc")) if audit_fresh else 0.0)
         pt = self.db.open_paper_trade(
             audit, settings, live_price=live_p, live_mc=live_mc, live_liq=live_liq, is_auto=False
         )
@@ -1753,7 +1775,7 @@ class RadarEngine:
         rank = (raw.get("data") or {}).get("rank") or []
         vol_div = 24.0 if interval == "24h" else (6.0 if interval == "6h" else 1.0)
         open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
-        items = []
+        items: list[dict[str, Any]] = []
         added = 0
         for t in rank[:60]:
             a = t.get("address")

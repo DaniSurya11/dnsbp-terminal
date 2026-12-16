@@ -2621,19 +2621,53 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
 
 def test_v434_superpowers_zero_bug_regressions() -> None:
     """Suite 13 (Superpowers TDD): Failing-first regression suite for every HIGH/MEDIUM/LOW bug from the V4.3.3 Matt Pocock re-audit."""
-    import alerts as _alerts
+    from db import compute_effective_slippage
     import net_utils
     import solana_rpc
 
     cfg = dict(DEFAULT_SETTINGS)
     now_i = int(time.time())
 
-    # 1. MEDIUM-1: SSRF guard MUST reject multicast (224.0.0.1, ff02::1) and RFC 6052 NAT64 (64:ff9b::169.254.169.254, 64:ff9b::127.0.0.1)
-    for bad_host in ("224.0.0.1", "239.255.255.250", "ff02::1", "64:ff9b::169.254.169.254", "64:ff9b::127.0.0.1"):
+    # 1. MEDIUM-1 & LOW-1: SSRF guard MUST reject multicast, RFC 6052 NAT64 & IPv6 Site-Local (fec0::/10)
+    for bad_host in ("224.0.0.1", "239.255.255.250", "ff02::1", "64:ff9b::169.254.169.254", "64:ff9b:1::127.0.0.1", "fec0::1", "fec0:0:0:ffff::1"):
         assert net_utils.resolve_public_ips(bad_host) == [], f"SSRF bypass allowed {bad_host}"
     rpc_s = solana_rpc.SolanaRpcPreChecker()
     assert rpc_s._valid_url("http://[64:ff9b::169.254.169.254]/", check_dns=True) == ""
     assert rpc_s._valid_url("http://224.0.0.1/", check_dns=True) == ""
+    assert rpc_s._valid_url("http://[fec0::1]/", check_dns=True) == ""
+
+    # 1b. LOW-4: pinned_http_request MUST bracket IPv6 literals in Host header (RFC 9110 §7.2)!
+    seen_hosts: list[str] = []
+    class _FakeIPv6Resp:
+        status = 200
+        def getheader(self, _k: str, _d: str = "") -> str: return ""
+        def read(self, _n: int = -1) -> bytes: return b"ok"
+    class _FakeIPv6Conn:
+        sock = None
+        def __init__(self, *_a: Any, **_kw: Any) -> None: pass
+        def request(self, _m: str, _p: str, body: Any = None, headers: Any = None) -> None:
+            seen_hosts.append((headers or {}).get("Host", ""))
+        def getresponse(self) -> Any: return _FakeIPv6Resp()
+        def close(self) -> None: pass
+    orig_pin_cls = net_utils.PinnedHTTPSConnection
+    try:
+        net_utils.PinnedHTTPSConnection = _FakeIPv6Conn  # type: ignore[misc,assignment]
+        st_v6, _ = net_utils.pinned_http_request(
+            "https://[2606:4700:4700::1111]/health",
+            resolve_ips_fn=lambda h: ["2606:4700:4700::1111"],
+        )
+        assert st_v6 == 200 and seen_hosts == ["[2606:4700:4700::1111]"], f"Unbracketed IPv6 Host header: {seen_hosts}"
+    finally:
+        net_utils.PinnedHTTPSConnection = orig_pin_cls
+
+    # 1c. LOW-3: evaluate_deep_audit with min_vol_5m=0 & $0 5m vol MUST NOT return empty reasons/yellow_flags on VOL_SEPI WATCHLIST!
+    info_vs0 = _sample_midcap_info(addr="VS01111111111111111111111111111111111111111", sym="VS0", price=0.0010, mc=1_000_000.0, vol_5m=0.0)
+    info_vs0["price"]["buys_5m"] = 0
+    info_vs0["price"]["sells_5m"] = 0
+    res_vs0 = evaluate_deep_audit(info_vs0, _sample_sec(), _sample_holders(), dict(cfg, min_vol_5m=0.0))
+    assert res_vs0["verdict"] == "WATCHLIST" and res_vs0["hold_tag"] == "VOL SEPI"
+    assert len(res_vs0["reasons"]) > 0, f"LOW-3 empty reasons on VOL_SEPI WATCHLIST: {res_vs0}"
+    assert len(res_vs0["detail"]["yellow_flags"]) > 0, f"LOW-3 empty yellow_flags on VOL_SEPI WATCHLIST: {res_vs0['detail']}"
 
     # 2. MEDIUM-3: evaluate_deep_audit MUST NOT use broken 6h support when price <= recent_support_6h!
     k15_brk = _make_candles_15m("up", base=0.0010, n=48)
@@ -2655,16 +2689,16 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         db = RadarDB(os.path.join(tmp, "v434.db"), clock_fn=lambda: int(fake_now[0]), mono_fn=lambda: fake_mono[0])
         cfg_big = db.update_settings({"paper_starting_budget": 1000.0, "max_open_paper": 10})
 
-        cfg_bm8 = dict(cfg_big, min_sl_pct=15.0, max_sl_pct=24.0, sl_pct=10.0, dynamic_support_sl=True)
+        # 3. B-M8 (LOW-2 non-vacuous): Dynamic-SL fallback branch (kline_15m=None) MUST respect eff_min_s=min(min_sl_pct, sl_pct)!
+        cfg_bm8 = dict(cfg_big, min_sl_pct=15.0, max_sl_pct=24.0, sl_pct=10.0, dynamic_support_sl=True, slippage_pct=0.0, dynamic_slippage=False)
         ca_bm8 = "BM81111111111111111111111111111111111111111"
         a_bm8 = evaluate_deep_audit(_sample_midcap_info(addr=ca_bm8, sym="BM8", price=0.0010, mc=1_000_000.0), _sample_sec(), _sample_holders(), cfg_bm8)
-        a_bm8["detail"]["plan"] = {}  # Force fallback dynamic-SL calculation inside open_paper_trade
-        a_bm8["detail"]["kline_15m"] = {"support_12h": 0.00095, "trend_12h": "SIDEWAYS", "candles": 20}
+        a_bm8["detail"]["kline_15m"] = None  # Force else-branch in db.py open_paper_trade
+        a_bm8["detail"]["plan"] = {"sl_price": 0.00089, "sl_source": "SUPPORT_12H"}  # -11% (between -10% eff_min_s and -15% min_sl_pct!)
         db.upsert_audit(a_bm8)
         pt_bm8 = db.open_paper_trade(a_bm8, cfg_bm8, live_price=0.0010, live_mc=1_000_000.0, live_liq=120_000.0)
         assert pt_bm8 is not None
-        # With support=0.00095 -> raw sl ~10.65%, allowed because eff_min_s = min(15, 10) = 10% (NOT forced to 15%!)
-        assert pt_bm8["sl_price"] > pt_bm8["entry_price"] * 0.88, f"B-M8 ignored min(min_sl_pct, sl_pct): sl={pt_bm8['sl_price']} ep={pt_bm8['entry_price']}"
+        assert abs(pt_bm8["sl_price"] - 0.00089) < 1e-9, f"B-M8 fallback rejected valid -11% SUPPORT_12H SL: got {pt_bm8['sl_price']}"
         db.close_paper_trade_manual(pt_bm8["id"], cfg_bm8)
 
         # 4. HIGH-1 Path A & B: Kill-switched ENTERED re-audit & CLOSED_LP_DRAIN MUST block re-entry after close & mark fail_closed on restore!
@@ -2721,6 +2755,70 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         ft_h2 = eng.force_trigger_sniper(ca_h2f, open_paper=True)
         assert not ft_h2["ok"], f"HIGH-2 force_trigger promoted crashed $150K token at stale $1M: {ft_h2}"
 
+        # 5b. MEDIUM-2: Fail-closed when audit is stale (>180s) AND fetch_dexs_quick returns None (delisted/429)!
+        ca_m2s = "M2S1111111111111111111111111111111111111111"
+        a_m2s = evaluate_deep_audit(_sample_midcap_info(addr=ca_m2s, sym="M2S", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_m2s)
+        db.expire_audit(ca_m2s, "Jendela Entry Siap berakhir")
+        with db._lock, db._conn() as conn:
+            conn.execute("UPDATE audits SET updated_ts=? WHERE address=?", (int(fake_now[0]) - 14400, ca_m2s))
+        eng.price_feed.prices.pop(ca_m2s, None)
+        eng.price_feed.fetch_dexs_quick = lambda a: None
+        ok_m2s, res_m2s = eng.open_manual_paper_trade(ca_m2s)
+        assert not ok_m2s, f"MEDIUM-2 failed open on stale EXPIRED audit when DexS returned None: {res_m2s}"
+        # Even if Jupiter has fresh price while live LP is unknown and DexS returns None on a 4h-old audit, MUST fail closed!
+        eng.price_feed.prices[ca_m2s] = {"price": 0.0010, "ts": now_i}
+        ok_m2s_lp, res_m2s_lp = eng.open_manual_paper_trade(ca_m2s)
+        assert not ok_m2s_lp, f"MEDIUM-2 substituted 4h-old DB LP when live LP unavailable: {res_m2s_lp}"
+        # Same fail-closed check for force_trigger_sniper on stale ARMED audit when DexS returns None!
+        ca_m2f = "M2F1111111111111111111111111111111111111111"
+        a_m2f = evaluate_deep_audit(_sample_midcap_info(addr=ca_m2f, sym="M2F", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_m2f["verdict"] = "SCOUT_PASS"; a_m2f["entry_stage"] = "ARMED"
+        db.upsert_audit(a_m2f)
+        with db._lock, db._conn() as conn:
+            conn.execute("UPDATE audits SET updated_ts=? WHERE address=?", (int(fake_now[0]) - 14400, ca_m2f))
+        eng.price_feed.prices.pop(ca_m2f, None)
+        ft_m2f = eng.force_trigger_sniper(ca_m2f, open_paper=True)
+        assert not ft_m2f["ok"], f"MEDIUM-2 force_trigger failed open on stale ARMED audit when DexS returned None: {ft_m2f}"
+
+        # 5c. MEDIUM-1: Re-auditing manually archived SCOUT_PASS (unarchived_now) MUST reset signal_price & peak_price!
+        ca_ua = "UAT1111111111111111111111111111111111111111"
+        a_ua1 = evaluate_deep_audit(_sample_midcap_info(addr=ca_ua, sym="UAT", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_ua1["verdict"] = "SCOUT_PASS"; a_ua1["entry_stage"] = "ARMED"
+        db.upsert_audit(a_ua1)
+        assert db.set_archived(ca_ua, True) is True
+        a_ua2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_ua, sym="UAT", price=0.0005, mc=500_000.0, liq=90_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_ua2["verdict"] = "SCOUT_PASS"; a_ua2["entry_stage"] = "ARMED"; a_ua2["source_tag"] = "manual_audit"
+        assert db.upsert_audit(a_ua2) is True
+        row_ua = db.get_audit(ca_ua)
+        assert row_ua is not None and row_ua["archived"] == 0
+        assert abs(row_ua["signal_price"] - 0.0005) < 1e-9, f"MEDIUM-1 preserved stale pre-archive signal_price={row_ua['signal_price']}"
+        assert abs(row_ua["peak_price"] - 0.0005) < 1e-9, f"MEDIUM-1 preserved stale pre-archive peak_price={row_ua['peak_price']}"
+        dec_ua, note_ua = evaluate_sniper_trigger(row_ua, 0.00051, 510_000.0, 90_000.0, 2.0, 12, 4, 5000.0, None, cfg_big)
+        assert dec_ua != "DISARM", f"MEDIUM-1 disarmed brand-new unarchived setup against stale price: {note_ua}"
+
+        # 5d. LOW-5: Opening manual Paper Trade from tolerance-band _manual_cache over stale EXPIRED DB row MUST sync fresh forensics!
+        ca_l5 = "L5S1111111111111111111111111111111111111111"
+        a_l5_old = evaluate_deep_audit(_sample_midcap_info(addr=ca_l5, sym="L5S", price=0.0010, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_l5_old["score"] = 66
+        a_l5_old["detail"]["red_flags"] = ["Old stale flag"]
+        a_l5_old["detail"]["reaudit_warning"] = "Old stale warning"
+        db.upsert_audit(a_l5_old)
+        db.expire_audit(ca_l5, "Selesai Paper Trade: CLOSED_SL")
+        a_l5_new = evaluate_deep_audit(_sample_midcap_info(addr=ca_l5, sym="L5S", price=0.00024, mc=240_000.0, liq=80_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        a_l5_new["verdict"] = "WATCHLIST"; a_l5_new["score"] = 92; a_l5_new["updated_ts"] = int(fake_now[0]) + 5
+        a_l5_new["detail"]["red_flags"] = []; a_l5_new["detail"].pop("reaudit_warning", None)
+        with eng._state_lock:
+            eng._manual_cache[ca_l5] = a_l5_new
+        eng.price_feed.prices[ca_l5] = {"price": 0.00024, "mc": 240_000.0, "liquidity": 80_000.0, "ts": now_i, "dexs_ts": now_i}
+        ok_l5, res_l5 = eng.open_manual_paper_trade(ca_l5)
+        assert ok_l5, f"LOW-5 manual open from tolerance-band cache failed: {res_l5}"
+        row_l5 = db.get_audit(ca_l5)
+        assert row_l5 is not None and row_l5["verdict"] == "ENTERED" and row_l5["score"] == 92, f"LOW-5 discarded fresh manual_cache forensics: {row_l5}"
+        assert not (row_l5.get("detail") or {}).get("red_flags"), f"LOW-5 left stale red_flags on ENTERED row: {row_l5.get('detail')}"
+        assert not (row_l5.get("detail") or {}).get("reaudit_warning"), f"LOW-5 left stale reaudit_warning on ENTERED row: {row_l5.get('detail')}"
+        db.close_paper_trade_manual(res_l5["trade"]["id"], cfg_big, live_price=0.00024, live_mc=240_000.0, live_liq=80_000.0)
+
         # 6. MEDIUM-2: Losing CLOSED_TRAILING gap-down applies panic slippage AND triggers Anti-Revenge cooldown!
         ca_m2 = "M2T1111111111111111111111111111111111111111"
         cfg_m2 = dict(cfg_big, revenge_cooldown_hours=12.0, adaptive_tp_by_mc=True)
@@ -2732,9 +2830,18 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         # Hit TP1 (1.25x) & arm post-TP1 trailing (1.56x)
         u_m2_1 = db.update_paper_trade_price(pt_m2["id"], ep_m2 * 1.58, 11_000_000.0, live_liq=150_000.0, settings=cfg_m2)
         assert u_m2_1 is not None and u_m2_1["tp1_hit"] == 1 and u_m2_1["trailing_stop_price"] > 0
-        # Flash-crash to 0.25x -> closes CLOSED_TRAILING at net loss -> MUST trigger Anti-Revenge!
+        # Flash-crash to 0.25x -> closes CLOSED_TRAILING at net loss WITH panic slippage AND triggers Anti-Revenge!
+        realized_before = float(u_m2_1["realized_usd"])
+        rem_frac_m2 = float(u_m2_1["remaining_frac"])
+        init_usd_m2 = float(u_m2_1["initial_usd"])
         u_m2_2 = db.update_paper_trade_price(pt_m2["id"], ep_m2 * 0.25, 1_750_000.0, live_liq=150_000.0, settings=cfg_m2)
         assert u_m2_2 is not None and u_m2_2["status"] == "CLOSED_TRAILING"
+        base_slip_only = compute_effective_slippage(float(cfg_m2["slippage_pct"]), init_usd_m2 * rem_frac_m2, 150_000.0, dynamic=True, is_panic=False)
+        panic_slip = compute_effective_slippage(float(cfg_m2["slippage_pct"]), init_usd_m2 * rem_frac_m2, 150_000.0, dynamic=True, is_panic=True)
+        assert panic_slip > base_slip_only
+        exit_proceeds = float(u_m2_2["realized_usd"]) - realized_before
+        non_panic_proceeds = init_usd_m2 * rem_frac_m2 * 0.25 * (1.0 - base_slip_only)
+        assert exit_proceeds < non_panic_proceeds - 1e-4, f"CLOSED_TRAILING gap-down skipped panic slippage: {exit_proceeds} vs {non_panic_proceeds}"
         assert db._trade_net_pnl(u_m2_2) < 0
         assert ca_m2 in db.get_revenge_cooldown_map([ca_m2], 12.0), "Losing CLOSED_TRAILING did not trigger Anti-Revenge!"
         assert db.open_paper_trade(a_m2, cfg_m2, live_price=ep_m2, live_mc=7_000_000.0, live_liq=150_000.0, is_auto=True) is None
@@ -2763,12 +2870,17 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         summ_d6 = db.paper_summary(cfg_big)
         assert "closed_max_drawdown_pct" in summ_d6 and "closed_max_drawdown_usd" in summ_d6
 
-        # 9. Domain #7a/b/c & #9: mc_max block ($500M manual cache), atomic ENTERED audit insert, get_any_audit newer manual cache, PREVIEW GRATIS
+        # 9. Domain #7a/b/c & #9: mc_max block ($500M manual cache over EXPIRED DB row), atomic ENTERED audit insert, get_any_audit newer manual cache, PREVIEW GRATIS
         ca_big = "BIG1111111111111111111111111111111111111111"
+        a_big_old = evaluate_deep_audit(_sample_midcap_info(addr=ca_big, sym="BIG", price=0.001, mc=1_000_000.0, liq=120_000.0), _sample_sec(), _sample_holders(), cfg_big)
+        db.upsert_audit(a_big_old)
+        db.expire_audit(ca_big, "Jendela Entry Siap berakhir")
         a_big = evaluate_deep_audit(_sample_midcap_info(addr=ca_big, sym="BIG", price=0.50, mc=500_000_000.0, liq=5_000_000.0), _sample_sec(), _sample_holders(), cfg_big)
-        a_big["verdict"] = "WATCHLIST"; a_big["updated_ts"] = now_i + 10
+        a_big["verdict"] = "WATCHLIST"; a_big["updated_ts"] = int(fake_now[0]) + 10
         with eng._state_lock:
             eng._manual_cache[ca_big] = a_big
+        got_big = eng.get_any_audit(ca_big)
+        assert got_big is not None and got_big["mc"] == 500_000_000.0, f"get_any_audit did not prefer newer manual_cache over EXPIRED DB row: {got_big}"
         eng.price_feed.prices[ca_big] = {"price": 0.50, "mc": 500_000_000.0, "liquidity": 5_000_000.0, "ts": now_i, "dexs_ts": now_i}
         ok_big, res_big = eng.open_manual_paper_trade(ca_big)
         assert not ok_big, f"Domain #7a allowed $500M token above mc_max: {res_big}"
@@ -2825,7 +2937,6 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
         port = httpd.server_address[1]
         t_h = threading.Thread(target=httpd.serve_forever, daemon=True)
         t_h.start()
-        orig_sa = _alerts.send_alerts
         try:
             auth_h = "Basic " + base64.b64encode(b"admin:secret434").decode()
             for raw_body in (b'{"id": 1e309}', b'{"id": 1000000000000000000000}', b'{"id": true}'):
@@ -2869,7 +2980,6 @@ def test_v434_superpowers_zero_bug_regressions() -> None:
             finally:
                 _srv_mod.send_alerts = orig_srv_sa
         finally:
-            _alerts.send_alerts = orig_sa
             httpd.shutdown()
             httpd.server_close()
 
