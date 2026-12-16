@@ -80,10 +80,10 @@ rollback_code() {
 }
 
 cd "${APP_DIR}"
-PREV_VERIFIED="$(run_as_app readlink -f "${BACKUP_DIR}/code_latest_verified.tar.gz" 2>/dev/null || true)"
+PREV_VERIFIED="$(run_as_app readlink -e "${BACKUP_DIR}/code_latest_verified.tar.gz" 2>/dev/null || true)"
 if [[ -z "${PREV_VERIFIED}" ]]; then
     # Backward-compat with older deployments that only wrote code_latest_prev.tar.gz
-    PREV_VERIFIED="$(run_as_app readlink -f "${BACKUP_DIR}/code_latest_prev.tar.gz" 2>/dev/null || true)"
+    PREV_VERIFIED="$(run_as_app readlink -e "${BACKUP_DIR}/code_latest_prev.tar.gz" 2>/dev/null || true)"
 fi
 PREV_GIT_SHA=""
 ROLLBACK_TAR=""
@@ -131,12 +131,13 @@ if wait_healthz; then
         umask 077
         mkdir -p "$1"
         tar -czf "$2" --exclude="data" --exclude="__pycache__" --exclude=".git" -C "$3" .
+        PREV_REAL="$(readlink -e "$4" 2>/dev/null || true)"
         ln -sfn "$2" "$1/code_latest_verified.tar.gz"
-        if [[ -n "$4" && -f "$4" && "$4" != "$2" ]]; then
-            ln -sfn "$4" "$1/code_latest_prev.tar.gz"
+        if [[ -n "${PREV_REAL}" && -f "${PREV_REAL}" && "${PREV_REAL}" != "$2" ]]; then
+            ln -sfn "${PREV_REAL}" "$1/code_latest_prev.tar.gz"
         fi
-        KEEP_VERIFIED="$(readlink -f "$1/code_latest_verified.tar.gz" 2>/dev/null || true)"
-        KEEP_PREV="$(readlink -f "$1/code_latest_prev.tar.gz" 2>/dev/null || true)"
+        KEEP_VERIFIED="$(readlink -e "$1/code_latest_verified.tar.gz" 2>/dev/null || true)"
+        KEEP_PREV="$(readlink -e "$1/code_latest_prev.tar.gz" 2>/dev/null || true)"
         # Retain newest 5 code snapshots (always preserving verified & rollback symlink targets)
         for pat in "code_verified_*.tar.gz" "code_pre_deploy_*.tar.gz"; do
             mapfile -t old_files < <(find "$1" -maxdepth 1 -type f -name "${pat}" -printf "%T@ %p\n" | sort -rn | tail -n +6 | cut -d" " -f2-)

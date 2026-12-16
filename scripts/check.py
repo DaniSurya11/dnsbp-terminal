@@ -123,6 +123,8 @@ def check_deploy_hygiene() -> None:
     dep = open(os.path.join(ROOT, "deploy", "deploy.sh"), encoding="utf-8").read()
     if "code_latest_verified.tar.gz" not in dep:
         fail("deploy/deploy.sh must separate code_latest_verified.tar.gz from code_latest_prev.tar.gz")
+    if "readlink -f" in dep or "readlink -e" not in dep:
+        fail("deploy/deploy.sh must use readlink -e (not readlink -f) so non-existent symlinks resolve empty")
     if 'SRC_DIR="$(cd "${SRC_DIR}" && pwd)"' not in dep:
         fail("deploy/deploy.sh must canonicalize relative --from SRC_DIR before cd APP_DIR")
     rst = open(os.path.join(ROOT, "deploy", "restore_db.sh"), encoding="utf-8").read()
