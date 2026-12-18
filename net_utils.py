@@ -29,6 +29,20 @@ def normalize_helius_url(raw: str) -> str:
     return u
 
 
+_REDACT_QS_RE = re.compile(r"([?&](?:api[-_]?key|key|token|secret)=)([^&\s]+)", re.I)
+_REDACT_BOT_RE = re.compile(r"(/bot)(\d+:[A-Za-z0-9_-]+)(/)", re.I)
+
+
+def redact_url(url: str) -> str:
+    """Redact API keys, query secrets, and bot tokens before logging any URL."""
+    s = (url or "").strip()
+    if not s:
+        return ""
+    s = _REDACT_QS_RE.sub(r"\1***REDACTED***", s)
+    s = _REDACT_BOT_RE.sub(r"\1***REDACTED***\3", s)
+    return s
+
+
 def ffloat(val: Any, default: float = 0.0) -> float:
     try:
         if val is None or val == "":

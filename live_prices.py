@@ -1,16 +1,23 @@
 """Free multi-source Solana real-time 2.5s price engine + GeckoTerminal 15m/5m OHLCV (V4.3.4, rate-limited & Base58-safe)."""
 
 import json
+import logging
 import threading
 import time
-import urllib.error
 import urllib.parse
-import urllib.request
 from collections import deque
 from typing import Any, Optional
 
-from net_utils import APP_USER_AGENT, ffloat as _ff, fint as _fi, is_valid_sol_address
+from net_utils import (
+    APP_USER_AGENT,
+    ffloat as _ff,
+    fint as _fi,
+    is_valid_sol_address,
+    pinned_http_request,
+    redact_url,
+)
 
+logger = logging.getLogger("dnsbp.live_prices")
 SOL_MINT = "So11111111111111111111111111111111111111112"
 
 
@@ -20,25 +27,23 @@ def _valid_addr(s: str) -> str:
 
 
 def _get_json_status(url: str, timeout: int = 6) -> tuple[Optional[Any], int]:
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": APP_USER_AGENT,
-            "Accept": "application/json",
-        },
-    )
+    """DNS-pinned, IPv4-first JSON GET helper (NET-P1-05)."""
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
-            status = int(getattr(resp, "status", 200) or 200)
-            data = json.loads(resp.read(1_000_000).decode("utf-8", errors="replace"))
-            return data, status
-    except urllib.error.HTTPError as exc:
-        code = int(exc.code)
-        try:
-            exc.close()
-        except Exception:
-            pass
-        return None, code
+        code, raw = pinned_http_request(
+            url,
+            method="GET",
+            headers={
+                "User-Agent": APP_USER_AGENT,
+                "Accept": "application/json",
+            },
+            max_bytes=1_000_000,
+            max_redirects=1,
+            wall_timeout=float(timeout),
+        )
+        if not raw or code < 200 or code >= 300:
+            return None, int(code)
+        data = json.loads(raw.decode("utf-8", errors="replace"))
+        return data, int(code)
     except Exception:
         return None, 0
 
@@ -56,12 +61,21 @@ class LivePriceFeed:
         self._dexs_cooldown_until: float = 0.0
         self._jup_cooldown_until: float = 0.0
         self._last_gt_price_at: float = -1e9
+        self._net_err_last_log: dict[str, float] = {}
         self.sol_usd: float = 0.0
         self.last_source: str = "init"
         self.last_ok_ts: int = 0
         self.total_ticks: int = 0
         self.delta_seq: int = 0
         self._last_dexs_at: float = -1e9
+
+    def _log_net_err(self, provider: str, status: int, url: str) -> None:
+        now_m = time.monotonic()
+        with self._lock:
+            if (now_m - self._net_err_last_log.get(provider, -1e9)) < 60.0:
+                return
+            self._net_err_last_log[provider] = now_m
+        logger.warning("[NET-ERR] %s failed (status=%s, url=%s) — cooldown aktif", provider, status, redact_url(url))
 
     def _acquire_gecko_slot(self, max_per_min: int = 18) -> bool:
         now_m = time.monotonic()
@@ -169,10 +183,17 @@ class LivePriceFeed:
             for i in range(0, len(jup_list), 30):
                 jup_ids = jup_list[i:i + 30]
                 q_ids = urllib.parse.quote(",".join(jup_ids), safe=",")
-                jup, j_st = _get_json_status("https://lite-api.jup.ag/price/v3?ids=" + q_ids, timeout=5)
+                jup_url = "https://lite-api.jup.ag/price/v3?ids=" + q_ids
+                jup, j_st = _get_json_status(jup_url, timeout=5)
                 if j_st == 429:
                     with self._lock:
                         self._jup_cooldown_until = max(self._jup_cooldown_until, time.monotonic() + 30.0)
+                    self._log_net_err("Jupiter", j_st, jup_url)
+                    break
+                if j_st == 0 or j_st >= 500:
+                    with self._lock:
+                        self._jup_cooldown_until = max(self._jup_cooldown_until, time.monotonic() + 15.0)
+                    self._log_net_err("Jupiter", j_st, jup_url)
                     break
                 if isinstance(jup, dict) and jup:
                     if not source_used:
@@ -229,13 +250,21 @@ class LivePriceFeed:
                                 "ts": now,
                             }
 
-            # 3. DexScreener enrichment (throttled to >= 6s + 429 backoff; filters strictly to requested base tokens!)
+            # 3. DexScreener enrichment (throttled to >= 6s + 429/5xx circuit break; filters strictly to requested base tokens!)
             if run_dexs:
                 q_ch = urllib.parse.quote(",".join(chunk), safe=",")
-                ds, ds_st = _get_json_status("https://api.dexscreener.com/tokens/v1/solana/" + q_ch, timeout=6)
+                ds_url = "https://api.dexscreener.com/tokens/v1/solana/" + q_ch
+                ds, ds_st = _get_json_status(ds_url, timeout=6)
                 if ds_st == 429:
                     with self._lock:
                         self._dexs_cooldown_until = max(self._dexs_cooldown_until, time.monotonic() + 35.0)
+                    self._log_net_err("DexScreener", ds_st, ds_url)
+                    run_dexs = False
+                    ds = None
+                elif ds_st == 0 or ds_st >= 500:
+                    with self._lock:
+                        self._dexs_cooldown_until = max(self._dexs_cooldown_until, time.monotonic() + 15.0)
+                    self._log_net_err("DexScreener", ds_st, ds_url)
                     run_dexs = False
                     ds = None
                 if isinstance(ds, list):
@@ -304,13 +333,16 @@ class LivePriceFeed:
                     # Expire stale DexScreener metrics (>300s) when Jupiter keeps updating ts so stale LP/vol/txns never masquerade as fresh!
                     if "dexs_ts" not in u and merged.get("dexs_ts"):
                         if (now - _fi(merged.get("dexs_ts"))) > 300:
-                            for dk in ("liquidity", "vol_5m", "vol_1h", "vol_6h", "chg_5m", "chg_1h", "chg_6h", "buys_5m", "sells_5m", "buys_1h", "sells_1h", "dexs_ts", "dexs_mc", "dexs_supply"):
+                            for dk in ("liquidity", "vol_5m", "vol_1h", "vol_6h", "chg_5m", "chg_1h", "chg_6h", "buys_5m", "sells_5m", "buys_1h", "sells_1h", "dexs_ts", "dexs_mc", "dexs_supply", "dexs_lp_omitted"):
                                 merged.pop(dk, None)
                     elif "dexs_ts" in u:
                         # CRITICAL: If a fresh DexScreener pair omits liquidity or marketCap/fdv (e.g. drained/removed pool),
-                        # NEVER stamp stale pre-rug liquidity/MC with the new dexs_ts!
+                        # NEVER stamp stale pre-rug liquidity/MC with the new dexs_ts, and flag omitted LP explicitly (ENG-P1-02).
                         if "liquidity" not in u:
                             merged.pop("liquidity", None)
+                            merged["dexs_lp_omitted"] = True
+                        else:
+                            merged.pop("dexs_lp_omitted", None)
                         if "dexs_mc" not in u:
                             merged.pop("dexs_mc", None)
                             merged.pop("dexs_supply", None)

@@ -6,6 +6,7 @@
 
 import copy
 import json
+import logging
 import re
 import shutil
 import subprocess
@@ -15,6 +16,8 @@ from collections import deque
 from typing import Any, Optional
 
 from net_utils import is_valid_sol_address
+
+logger = logging.getLogger("dnsbp.gmgn")
 
 
 def parse_rate_limit_wait(err_text: str) -> float:
@@ -118,6 +121,37 @@ class GmgnClient:
         self.failed_calls: int = 0
         self.cache_hits: int = 0
         self.bans_caught: int = 0
+        self.cli_version: str = self.check_cli_version()
+
+    _VERSION_CHECK_LOCK = threading.Lock()
+    _CACHED_CLI_VERSION: Optional[str] = None
+
+    def check_cli_version(self) -> str:
+        """Best-effort runtime check of gmgn-cli --version once per process (warns if < 1.7.4, never blocks boot)."""
+        with GmgnClient._VERSION_CHECK_LOCK:
+            if GmgnClient._CACHED_CLI_VERSION is not None:
+                return GmgnClient._CACHED_CLI_VERSION
+            ver_s = ""
+            try:
+                res = subprocess.run(
+                    [self.cli_bin, "--version"],
+                    capture_output=True,
+                    text=True,
+                    timeout=3,
+                )
+                raw = (res.stdout or res.stderr or "").strip()
+                m = re.search(r"(\d+)\.(\d+)\.(\d+)", raw)
+                if m:
+                    ver_t = (int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    ver_s = f"{ver_t[0]}.{ver_t[1]}.{ver_t[2]}"
+                    if ver_t < (1, 7, 4):
+                        logger.warning("[GMGN-CLI] Versi %s < 1.7.4 direkomendasikan — pertimbangkan upgrade.", ver_s)
+                    else:
+                        logger.info("[GMGN-CLI] Versi terdeteksi: %s", ver_s)
+            except Exception:
+                ver_s = ""
+            GmgnClient._CACHED_CLI_VERSION = ver_s
+            return ver_s
 
     @property
     def last_error(self) -> Optional[str]:
@@ -137,6 +171,7 @@ class GmgnClient:
                 "cache_hits": self.cache_hits,
                 "bans_caught": self.bans_caught,
                 "last_error": self._global_last_error,
+                "cli_version": self.cli_version,
             }
 
     def _cache_get(self, key: str) -> tuple[bool, Any]:

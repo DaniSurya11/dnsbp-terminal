@@ -229,6 +229,15 @@ def parse_ct_watchlist(raw_text: str) -> set[str]:
     return items
 
 
+def matches_ct_watchlist(ct_set: set[str], address: str, symbol: str) -> bool:
+    """Single Source of Truth matching an address or $SYMBOL against normalized CT Alpha watchlist."""
+    if not ct_set:
+        return False
+    addr_l = str(address or "").strip().lower()
+    sym_l = str(symbol or "").strip().lstrip("$").lower()
+    return bool((addr_l and addr_l in ct_set) or (sym_l and sym_l in ct_set))
+
+
 def classify_narrative(symbol: str, name: str, web_title: str, twitter_url: str, website_url: str) -> str:
     corpus = f" {symbol} {name} {web_title} {twitter_url} {website_url} ".lower()
     best_cat = "Meme / Mid-Cap"
@@ -255,12 +264,7 @@ def evaluate_narrative(
 ) -> dict[str, Any]:
     web = verify_website(website_url, allow_network=allow_network)
     ct_set = parse_ct_watchlist(ct_watchlist_raw)
-    ct_match = bool(
-        ct_set and (
-            (address or "").lower() in ct_set
-            or (symbol or "").strip().lstrip("$").lower() in ct_set
-        )
-    )
+    ct_match = matches_ct_watchlist(ct_set, address, symbol)
     category = classify_narrative(symbol, name, web.get("title", ""), twitter_url, website_url)
 
     tags: list[str] = []

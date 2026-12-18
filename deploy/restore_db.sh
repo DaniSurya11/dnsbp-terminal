@@ -4,12 +4,32 @@ umask 077
 
 # Verified SQLite restore script from gzipped backup:
 # checkpoints WAL into safety copy, verifies PRAGMA quick_check, fixes owner/perms, restarts & verifies /healthz.
-BACKUP_GZ="${1:-}"
+BACKUP_GZ=""
+SCRUB_SECRETS=0
+for arg in "$@"; do
+    case "${arg}" in
+        --scrub-secrets)
+            SCRUB_SECRETS=1
+            ;;
+        -h|--help)
+            echo "Penggunaan: $0 [--scrub-secrets] /opt/dnsbp-backups/radar_YYYYMMDD_HHMMSS.db.gz"
+            exit 0
+            ;;
+        *)
+            if [[ -z "${BACKUP_GZ}" ]]; then
+                BACKUP_GZ="${arg}"
+            else
+                echo "ERROR: Argumen tidak dikenal: ${arg}" >&2
+                exit 1
+            fi
+            ;;
+    esac
+done
 APP_DIR="${DNSBP_APP_DIR:-/opt/dnsbp-terminal}"
 DB_PATH="${APP_DIR}/data/radar.db"
 
 if [[ -z "${BACKUP_GZ}" ]]; then
-    echo "Penggunaan: $0 /opt/dnsbp-backups/radar_YYYYMMDD_HHMMSS.db.gz" >&2
+    echo "Penggunaan: $0 [--scrub-secrets] /opt/dnsbp-backups/radar_YYYYMMDD_HHMMSS.db.gz" >&2
     exit 1
 fi
 
@@ -108,6 +128,22 @@ TBL_CNT="$(sqlite3 "${TMP_DB}" "SELECT COUNT(*) FROM sqlite_master WHERE type='t
 if [[ "${TBL_CNT}" != "3" ]]; then
     echo "ERROR: Skema backup DB tidak lengkap (tabel inti=${TBL_CNT}/3) — restore dibatalkan." >&2
     exit 1
+fi
+
+PLAINTEXT_SECRETS="$(sqlite3 "${TMP_DB}" "SELECT COUNT(*) FROM settings WHERE key IN ('solana_rpc_url','telegram_bot_token','discord_webhook_url') AND value != '\"\"' AND value != '';")"
+if [[ "${PLAINTEXT_SECRETS}" != "0" ]]; then
+    if [[ "${SCRUB_SECRETS}" -eq 1 ]]; then
+        echo "[F-22] Men-scrub ${PLAINTEXT_SECRETS} plaintext secret pada ${TMP_DB} sebelum restore..."
+        sqlite3 "${TMP_DB}" "UPDATE settings SET value='\"\"' WHERE key IN ('solana_rpc_url','telegram_bot_token','discord_webhook_url');"
+        LEFT_AFTER="$(sqlite3 "${TMP_DB}" "SELECT COUNT(*) FROM settings WHERE key IN ('solana_rpc_url','telegram_bot_token','discord_webhook_url') AND value != '\"\"' AND value != '';")"
+        if [[ "${LEFT_AFTER}" != "0" ]]; then
+            echo "ERROR: Scrub secret gagal (${LEFT_AFTER} tersisa) — restore dibatalkan." >&2
+            exit 1
+        fi
+    else
+        echo "ERROR: Backup mengandung ${PLAINTEXT_SECRETS} plaintext secret! Jalankan ulang dengan flag --scrub-secrets (secret aktif disuplai /etc/dnsbp-terminal.env)." >&2
+        exit 1
+    fi
 fi
 
 echo "[1/3] Menghentikan dnsbp-terminal..."

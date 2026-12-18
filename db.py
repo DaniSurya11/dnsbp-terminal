@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -9,8 +10,16 @@ import threading
 import time
 from typing import Any, Callable, Iterator, Optional
 
-from auditor import MODE_MIDCAP, build_trade_plan, compute_position_size_usd
+from auditor import (
+    MODE_MIDCAP,
+    build_trade_plan,
+    compute_position_size_usd,
+    compute_post_tp1_trailing_trigger,
+    compute_soft_bep_trigger_pct,
+)
 from net_utils import normalize_helius_url
+
+logger = logging.getLogger("dnsbp.db")
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "mc_min": 250000,
@@ -38,12 +47,27 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "adaptive_tp_by_mc": True,
     "soft_bep_trigger_pct": 20.0,
     "revenge_cooldown_hours": 12.0,
+    "progressive_loss_cooldown": False,
+    "ca_max_loss_entries": 0,
+    "cb_max_drawdown_pct": 25.0,
+    "cb_daily_loss_usd": 25.0,
+    "cb_max_loss_streak": 4,
+    "cb_streak_pause_hours": 12.0,
     "tp1_mult": 1.4,
     "tp2_mult": 2.0,
     "tp3_mult": 3.0,
     "post_tp1_bep_pct": 3.0,
     "post_tp1_trailing_mult": 1.55,
     "post_tp1_trailing_pct": 16.0,
+    "adaptive_post_tp1_trailing": False,
+    "soft_bep_mode": "legacy_minus3",
+    "cto_early_exemption": False,
+    "cex_transfer_in_exemption": False,
+    "scoring_v2_clean": False,
+    "watchlist_grace_mins": 15.0,
+    "max_active_watchlist": 60,
+    "fee_aware_sizing": False,
+    "lp_exposure_cap_pct": 0.0,
     "auto_paper_trade": True,
     "skip_falling_knife_paper": True,
     "sniper_wait_trigger": True,
@@ -66,7 +90,35 @@ DEFAULT_SETTINGS: dict[str, Any] = {
 
 
 SECRET_KEYS = ("telegram_bot_token", "discord_webhook_url", "solana_rpc_url")
+SECRET_ENV_MAP: dict[str, str] = {
+    "telegram_bot_token": "DNSBP_TELEGRAM_BOT_TOKEN",
+    "discord_webhook_url": "DNSBP_DISCORD_WEBHOOK_URL",
+    "solana_rpc_url": "DNSBP_SOLANA_RPC_URL",
+}
+OPTIONAL_ENV_OVERRIDES: dict[str, str] = {
+    "telegram_chat_id": "DNSBP_TELEGRAM_CHAT_ID",
+}
 MASK_SENTINEL = "__DNSBP_KEEP_SECRET__"
+
+
+def secret_migration_mode() -> bool:
+    """Explicit F-22 migration mode: only allow reading legacy plaintext DB secrets during copy step."""
+    return os.environ.get("DNSBP_SECRET_MIGRATION_MODE", "").strip() == "1"
+
+
+def db_secrets_locked() -> bool:
+    """Fail-closed DB secret lock: reject writing plaintext secrets to SQLite settings."""
+    return os.environ.get("DNSBP_LOCK_DB_SECRETS", "1").strip() != "0"
+
+
+def _resolve_secret_from_env(key: str) -> str:
+    env_name = SECRET_ENV_MAP.get(key)
+    if not env_name:
+        return ""
+    raw = os.environ.get(env_name, "").strip()
+    if not raw:
+        return ""
+    return normalize_helius_url(raw) if key == "solana_rpc_url" else raw
 
 
 def mask_secret(val: str) -> str:
@@ -121,6 +173,30 @@ def compute_effective_slippage(
     return min(0.25, (base + extra) / 100.0)
 
 
+def _safe_json_obj(raw: Any) -> dict[str, Any]:
+    if isinstance(raw, dict):
+        return dict(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return {}
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def _safe_json_list(raw: Any) -> list[Any]:
+    if isinstance(raw, list):
+        return list(raw)
+    if not isinstance(raw, str) or not raw.strip():
+        return []
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, list) else []
+    except Exception:
+        return []
+
+
 def _append_trade_event(
     events_log: list[dict[str, Any]],
     ts: int,
@@ -128,14 +204,22 @@ def _append_trade_event(
     price: float,
     mult: float,
     text: str,
+    *,
+    slip_pct: Optional[float] = None,
+    slip_usd: Optional[float] = None,
 ) -> None:
-    events_log.append({
+    item: dict[str, Any] = {
         "ts": int(ts),
         "type": str(ev_type),
         "price": float(price or 0.0),
         "mult": round(float(mult or 1.0), 3),
         "text": str(text),
-    })
+    }
+    if slip_pct is not None:
+        item["slip_pct"] = round(float(slip_pct) * 100.0, 2)
+    if slip_usd is not None:
+        item["slip_usd"] = round(float(slip_usd), 4)
+    events_log.append(item)
     if len(events_log) > 24:
         del events_log[:-24]
 
@@ -287,6 +371,7 @@ class RadarDB:
         self._mono_fn: Callable[[], float] = mono_fn or time.monotonic
         self._sl_strikes: dict[int, tuple[int, float]] = {}
         self._post_tp1_strikes: dict[int, tuple[int, float]] = {}
+        self._warned_db_secrets: set[str] = set()
         parent = os.path.dirname(os.path.abspath(db_path))
         if parent:
             os.makedirs(parent, exist_ok=True)
@@ -459,6 +544,19 @@ class RadarDB:
                 ("entry_stage", "TEXT DEFAULT 'ENTRY_TRIGGERED'"),
                 ("soft_bep_hit", "INTEGER NOT NULL DEFAULT 0"),
                 ("events_json", "TEXT DEFAULT '[]'"),
+                ("last_valid_price", "REAL DEFAULT 0.0"),
+                ("last_valid_price_ts", "INTEGER DEFAULT 0"),
+                ("price_staleness_sec", "INTEGER DEFAULT 0"),
+                ("is_estimated_exit", "INTEGER NOT NULL DEFAULT 0"),
+                ("exit_price_source", "TEXT DEFAULT 'LIVE'"),
+                ("exit_fallback_reason", "TEXT DEFAULT ''"),
+                ("utc_day_start_pnl", "REAL DEFAULT 0.0"),
+                ("utc_day_anchor_date", "TEXT DEFAULT ''"),
+                ("peak_ts", "INTEGER DEFAULT 0"),
+                ("entry_audit_json", "TEXT DEFAULT '{}'"),
+                ("sl_strike_ts", "INTEGER DEFAULT 0"),
+                ("trailing_strike_ts", "INTEGER DEFAULT 0"),
+                ("lp_drain_strike_ts", "INTEGER DEFAULT 0"),
             ]:
                 if col_name not in paper_cols:
                     conn.execute(f"ALTER TABLE paper_trades ADD COLUMN {col_name} {col_def}")
@@ -505,31 +603,97 @@ class RadarDB:
 
     # ---- Settings ----
 
+    def _read_db_secret_raw(self, conn: sqlite3.Connection, key: str) -> str:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return ""
+        try:
+            decoded = json.loads(row["value"])
+        except Exception:
+            decoded = row["value"]
+        return str(decoded or "").strip()
+
+    def find_plaintext_db_secrets(self) -> list[str]:
+        """Return any SECRET_KEYS still storing non-empty plaintext inside SQLite settings."""
+        found: list[str] = []
+        with self._lock, self._conn() as conn:
+            for k in SECRET_KEYS:
+                if self._read_db_secret_raw(conn, k):
+                    found.append(k)
+        return found
+
+    def read_migration_db_secrets(self) -> dict[str, str]:
+        """Read legacy plaintext secrets from SQLite ONLY when DNSBP_SECRET_MIGRATION_MODE=1."""
+        if not secret_migration_mode():
+            raise RuntimeError("DNSBP_SECRET_MIGRATION_MODE=1 wajib diaktifkan untuk membaca secret legacy DB.")
+        out: dict[str, str] = {}
+        with self._lock, self._conn() as conn:
+            for k in SECRET_KEYS:
+                val = self._read_db_secret_raw(conn, k)
+                if val:
+                    out[k] = normalize_helius_url(val) if k == "solana_rpc_url" else val
+        return out
+
+    def scrub_db_secrets(self) -> int:
+        """Overwrite all SECRET_KEYS in SQLite settings with JSON empty string '\"\"'."""
+        scrubbed = 0
+        with self._lock, self._conn() as conn:
+            for k in SECRET_KEYS:
+                had_val = bool(self._read_db_secret_raw(conn, k))
+                conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (k, '""'))
+                if had_val:
+                    scrubbed += 1
+        return scrubbed
+
     def get_settings(self) -> dict[str, Any]:
         with self._lock, self._conn() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
         out = dict(DEFAULT_SETTINGS)
+        mig_mode = secret_migration_mode()
         for r in rows:
-            if r["key"] not in DEFAULT_SETTINGS:
+            k = r["key"]
+            if k not in DEFAULT_SETTINGS:
                 continue
             try:
-                out[r["key"]] = json.loads(r["value"])
+                val = json.loads(r["value"])
             except Exception:
-                pass
+                continue
+            if k in SECRET_KEYS:
+                if mig_mode:
+                    sv = str(val or "").strip()
+                    out[k] = normalize_helius_url(sv) if (k == "solana_rpc_url" and sv) else sv
+                else:
+                    if str(val or "").strip() and k not in self._warned_db_secrets:
+                        self._warned_db_secrets.add(k)
+                        logger.warning("[SEC-WARN] Secret '%s' masih tersimpan plaintext di SQLite dan diabaikan pada runtime normal.", k)
+                    out[k] = ""
+            else:
+                out[k] = val
+        for k in SECRET_KEYS:
+            env_val = _resolve_secret_from_env(k)
+            if env_val:
+                out[k] = env_val
+        for k, env_name in OPTIONAL_ENV_OVERRIDES.items():
+            ov = os.environ.get(env_name, "").strip()
+            if ov:
+                out[k] = ov
         return out
 
     def get_public_settings(self) -> dict[str, Any]:
-        """Return settings safe for GET /api/state (masks secret tokens/URLs while keeping flags)."""
+        """Return settings safe for GET /api/state (masks secret tokens/URLs while keeping source flags)."""
         s = self.get_settings()
+        mig_mode = secret_migration_mode()
         for k in SECRET_KEYS:
             raw = str(s.get(k) or "").strip()
+            env_val = _resolve_secret_from_env(k)
             s[f"{k}_set"] = bool(raw)
             s[k] = MASK_SENTINEL if raw else ""
             s[f"{k}_hint"] = mask_secret(raw)
+            s[f"{k}_source"] = "env" if env_val else ("migration_db" if (mig_mode and raw) else "unset")
         return s
 
     def update_settings(self, updates: dict[str, Any]) -> dict[str, Any]:
-        """Type- and bounds-validated settings update."""
+        """Type-, bounds-, and secret-lock-validated settings update."""
         num_bounds: dict[str, tuple[float, float]] = {
             "mc_min": (50_000.0, 50_000_000.0),
             "mc_max": (100_000.0, 500_000_000.0),
@@ -553,6 +717,10 @@ class RadarDB:
             "min_room_resistance_pct": (0.0, 50.0),
             "soft_bep_trigger_pct": (0.0, 80.0),
             "revenge_cooldown_hours": (0.0, 72.0),
+            "cb_max_drawdown_pct": (0.0, 99.0),
+            "cb_daily_loss_usd": (0.0, 1_000_000.0),
+            "cb_max_loss_streak": (0.0, 100.0),
+            "cb_streak_pause_hours": (0.0, 168.0),
             "tp1_mult": (1.05, 50.0),
             "tp2_mult": (1.2, 100.0),
             "tp3_mult": (1.5, 500.0),
@@ -593,13 +761,25 @@ class RadarDB:
                     continue
                 if not math.isfinite(fv):
                     continue
+                if k == "paper_starting_budget" and fv <= 0.0:
+                    raise ValueError("Modal simulasi awal wajib > $0.")
+                if k == "scout_size_usd" and fv <= 0.0:
+                    raise ValueError("Ukuran posisi awal wajib > $0.")
                 lo, hi = num_bounds.get(k, (-1e12, 1e12))
                 fv = max(lo, min(hi, fv))
                 clean[k] = int(round(fv)) if isinstance(default_v, int) else round(fv, 4)
             elif isinstance(default_v, str):
                 sv = str(v).strip()
-                if k in SECRET_KEYS and (sv == MASK_SENTINEL or sv.startswith("••••••••")):
-                    continue  # Preserve existing stored secret when masked placeholder submitted!
+                if k in SECRET_KEYS:
+                    if sv == MASK_SENTINEL or sv.startswith("••••••••"):
+                        continue  # Preserve existing env/configured secret when masked placeholder submitted!
+                    if sv == "":
+                        clean[k] = ""
+                        continue
+                    if db_secrets_locked():
+                        raise ValueError(
+                            f"Penulisan secret '{k}' ke SQLite dikunci (F-22 env-only): perbarui {SECRET_ENV_MAP[k]} di /etc/dnsbp-terminal.env."
+                        )
                 if k == "solana_rpc_url":
                     sv = normalize_helius_url(sv)
                 clean[k] = sv[:2000]
@@ -616,9 +796,8 @@ class RadarDB:
 
             eff_min = clean.get("mc_min", cur.get("mc_min", 250000))
             eff_max = clean.get("mc_max", cur.get("mc_max", 15000000))
-            if eff_min >= eff_max:
-                clean.pop("mc_min", None)
-                clean.pop("mc_max", None)
+            if ("mc_min" in clean or "mc_max" in clean) and eff_min >= eff_max:
+                raise ValueError(f"mc_min ({eff_min:,.0f}) wajib lebih kecil dari mc_max ({eff_max:,.0f}).")
 
             # Enforce strictly ascending TP ladder: tp1_mult < tp2_mult < tp3_mult
             t1 = float(clean.get("tp1_mult", cur.get("tp1_mult", 1.4)))
@@ -658,7 +837,7 @@ class RadarDB:
                     (k, json.dumps(v)),
                 )
             cur.update(clean)
-        return cur
+        return self.get_settings()
 
     # ---- Audits (Pure Mid-Cap, Zero-Junk DB, Anti-Duplicate Entry Siap <-> Paper <-> Riwayat) ----
 
@@ -923,7 +1102,7 @@ class RadarDB:
                     (now, address),
                 )
                 return None
-            detail = json.loads(row["detail_json"] or "{}")
+            detail = _safe_json_obj(row["detail_json"])
             p = live_price if live_price > 0 else float(row["price"] or 0)
             m = live_mc if live_mc > 0 else float(row["mc"] or 0)
             if isinstance(kline_15m, dict) and int(kline_15m.get("candles") or 0) >= 8 and float(kline_15m.get("support_12h") or 0) > 0:
@@ -1013,8 +1192,8 @@ class RadarDB:
                 return None
             if expected_updated_ts is not None and int(row["updated_ts"] or 0) != int(expected_updated_ts):
                 return None
-            reasons = json.loads(row["reasons_json"] or "[]")
-            detail = json.loads(row["detail_json"] or "{}")
+            reasons = _safe_json_list(row["reasons_json"])
+            detail = _safe_json_obj(row["detail_json"])
             detail["sniper_note"] = reason
             if is_kill_switch_or_lp_reason(reason):
                 detail["killed_or_lp_drained"] = True
@@ -1043,7 +1222,7 @@ class RadarDB:
                 return None
             if conn.execute("SELECT id FROM paper_trades WHERE address = ? AND status = 'OPEN'", (address,)).fetchone():
                 return None
-            detail = json.loads(row["detail_json"] or "{}")
+            detail = _safe_json_obj(row["detail_json"])
             was_kill_switched = (
                 bool(detail.get("killed_or_lp_drained"))
                 or is_kill_switch_or_lp_reason(row["expired_reason"])
@@ -1096,7 +1275,7 @@ class RadarDB:
             ).fetchone()
             if not row or row["verdict"] != "SCOUT_PASS" or row["entry_stage"] != "ARMED":
                 return
-            detail = json.loads(row["detail_json"] or "{}")
+            detail = _safe_json_obj(row["detail_json"])
             if detail.get("sniper_note") == note:
                 return
             detail["sniper_note"] = note
@@ -1182,8 +1361,8 @@ class RadarDB:
 
     def _row_to_audit(self, row: sqlite3.Row) -> dict[str, Any]:
         d = dict(row)
-        d["reasons"] = json.loads(d.pop("reasons_json", "[]") or "[]")
-        d["detail"] = json.loads(d.pop("detail_json", "{}") or "{}")
+        d["reasons"] = _safe_json_list(d.pop("reasons_json", "[]"))
+        d["detail"] = _safe_json_obj(d.pop("detail_json", "{}"))
         d["hold_tag"] = str(d["detail"].get("hold_tag") or "")
         return d
 
@@ -1202,8 +1381,8 @@ class RadarDB:
         if row["verdict"] not in ("ENTERED", "SCOUT_PASS"):
             return
         exp_msg = f"Selesai Paper Trade: {close_reason}"
-        reasons = json.loads(row["reasons_json"] or "[]")
-        detail = json.loads(row["detail_json"] or "{}")
+        reasons = _safe_json_list(row["reasons_json"])
+        detail = _safe_json_obj(row["detail_json"])
         detail["sniper_note"] = exp_msg
         if is_kill_switch_or_lp_reason(close_reason):
             detail["killed_or_lp_drained"] = True
@@ -1235,38 +1414,78 @@ class RadarDB:
         return row is not None
 
     def _check_revenge_cooldown_tx(
-        self, conn: sqlite3.Connection, address: str, now: int, rev_hours: float
+        self,
+        conn: sqlite3.Connection,
+        address: str,
+        now: int,
+        rev_hours: float,
+        *,
+        progressive: bool = False,
+        max_loss_entries: int = 0,
     ) -> tuple[bool, str]:
-        """Single source of truth for Anti-Revenge Cooldown: blocks SL, ALL BEP failed-rally exits, losing Time-Stops (rev_hours) & LP-Drain (max 24h); NEVER blocks TP3/Trailing/winning Moonbag!"""
+        """Single source of truth for Anti-Revenge Cooldown: blocks SL & losing exits (with optional progressive backoff & per-CA loss cap), NEVER blocks profitable CLOSED_BEP/TP3."""
         eff_rev = max(0.0, float(rev_hours))
         lp_drain_hours = max(24.0, eff_rev)
+        loss_cond = (
+            "status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN') "
+            "OR (status IN ('CLOSED_BEP', 'CLOSED_TIMESTOP', 'CLOSED_TRAILING', 'STALE_PRICE_FORCED_EXIT', 'ENTRY_PRICE_FALLBACK') "
+            "AND (realized_usd - initial_usd - COALESCE(fee_usd, 0.0)) < 0)"
+        )
         revenge = conn.execute(
-            """
+            f"""
             SELECT
                 MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
-                MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_BEP')
-                           OR (status IN ('CLOSED_TIMESTOP', 'CLOSED_TRAILING') AND (realized_usd - initial_usd - fee_usd) < 0)
-                         THEN close_ts END) AS last_sl_ts
+                MAX(CASE WHEN {loss_cond} THEN close_ts END) AS last_sl_ts,
+                SUM(CASE WHEN {loss_cond} THEN 1 ELSE 0 END) AS loss_count
             FROM paper_trades
-            WHERE address = ? AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP', 'CLOSED_TRAILING')
+            WHERE address = ?
+              AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP', 'CLOSED_TRAILING', 'STALE_PRICE_FORCED_EXIT', 'ENTRY_PRICE_FALLBACK')
             """,
             (address,),
         ).fetchone()
         if revenge:
             last_lpd = revenge["last_lp_drain"]
             last_sl = revenge["last_sl_ts"]
+            loss_cnt = int(revenge["loss_count"] or 0)
             if last_lpd and ((now - int(last_lpd)) / 3600.0) < lp_drain_hours:
                 return True, f"Anti-Revenge Cooldown {lp_drain_hours:.0f}j: koin ini baru saja kena LP-Drain."
-            if last_sl and eff_rev > 0 and ((now - int(last_sl)) / 3600.0) < eff_rev:
-                return True, f"Anti-Revenge Cooldown {eff_rev:.0f}j: koin ini baru saja kena SL/BEP/Time-Stop."
+            if int(max_loss_entries) > 0 and loss_cnt >= int(max_loss_entries) and last_sl:
+                cap_hours = max(72.0, eff_rev)
+                if ((now - int(last_sl)) / 3600.0) < cap_hours:
+                    return True, f"Anti-Revenge Cap ({loss_cnt}x rugi pada CA sama): kunci {cap_hours:.0f}j."
+            if last_sl and eff_rev > 0:
+                needed_h = eff_rev
+                if progressive:
+                    if loss_cnt >= 3:
+                        needed_h = max(eff_rev, 72.0)
+                    elif loss_cnt >= 2:
+                        needed_h = max(eff_rev, 48.0)
+                if ((now - int(last_sl)) / 3600.0) < needed_h:
+                    return True, f"Anti-Revenge Cooldown {needed_h:.0f}j: koin ini baru saja mengalami exit rugi ({loss_cnt}x)."
         return False, ""
 
-    def in_revenge_cooldown(self, address: str, rev_hours: float = 12.0) -> tuple[bool, str]:
+    def in_revenge_cooldown(
+        self,
+        address: str,
+        rev_hours: float = 12.0,
+        *,
+        progressive: bool = False,
+        max_loss_entries: int = 0,
+    ) -> tuple[bool, str]:
         now = self._now_ts()
         with self._lock, self._conn() as conn:
-            return self._check_revenge_cooldown_tx(conn, address, now, rev_hours)
+            return self._check_revenge_cooldown_tx(
+                conn, address, now, rev_hours, progressive=progressive, max_loss_entries=max_loss_entries
+            )
 
-    def get_revenge_cooldown_map(self, addresses: list[str], rev_hours: float = 12.0) -> dict[str, str]:
+    def get_revenge_cooldown_map(
+        self,
+        addresses: list[str],
+        rev_hours: float = 12.0,
+        *,
+        progressive: bool = False,
+        max_loss_entries: int = 0,
+    ) -> dict[str, str]:
         """Batch Anti-Revenge lookup in a single query per 200 addresses (eliminates N+1 lock churn in _lifecycle_tick)."""
         uniq = list(dict.fromkeys(a for a in addresses if a))
         if not uniq:
@@ -1274,6 +1493,11 @@ class RadarDB:
         now = self._now_ts()
         eff_rev = max(0.0, float(rev_hours))
         lp_drain_hours = max(24.0, eff_rev)
+        loss_cond = (
+            "status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN') "
+            "OR (status IN ('CLOSED_BEP', 'CLOSED_TIMESTOP', 'CLOSED_TRAILING', 'STALE_PRICE_FORCED_EXIT', 'ENTRY_PRICE_FALLBACK') "
+            "AND (realized_usd - initial_usd - COALESCE(fee_usd, 0.0)) < 0)"
+        )
         blocked: dict[str, str] = {}
         with self._lock, self._conn() as conn:
             for i in range(0, len(uniq), 200):
@@ -1284,12 +1508,11 @@ class RadarDB:
                     SELECT
                         address,
                         MAX(CASE WHEN status = 'CLOSED_LP_DRAIN' THEN close_ts END) AS last_lp_drain,
-                        MAX(CASE WHEN status IN ('CLOSED_SL', 'CLOSED_BEP')
-                                   OR (status IN ('CLOSED_TIMESTOP', 'CLOSED_TRAILING') AND (realized_usd - initial_usd - fee_usd) < 0)
-                                 THEN close_ts END) AS last_sl_ts
+                        MAX(CASE WHEN {loss_cond} THEN close_ts END) AS last_sl_ts,
+                        SUM(CASE WHEN {loss_cond} THEN 1 ELSE 0 END) AS loss_count
                     FROM paper_trades
                     WHERE address IN ({placeholders})
-                      AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP', 'CLOSED_TRAILING')
+                      AND status IN ('CLOSED_SL', 'CLOSED_LP_DRAIN', 'CLOSED_TIMESTOP', 'CLOSED_BEP', 'CLOSED_TRAILING', 'STALE_PRICE_FORCED_EXIT', 'ENTRY_PRICE_FALLBACK')
                     GROUP BY address
                     """,
                     tuple(chunk),
@@ -1298,11 +1521,231 @@ class RadarDB:
                     addr = r["address"]
                     last_lpd = r["last_lp_drain"]
                     last_sl = r["last_sl_ts"]
+                    loss_cnt = int(r["loss_count"] or 0)
                     if last_lpd and ((now - int(last_lpd)) / 3600.0) < lp_drain_hours:
                         blocked[addr] = f"Anti-Revenge Cooldown {lp_drain_hours:.0f}j: koin ini baru saja kena LP-Drain."
-                    elif last_sl and eff_rev > 0 and ((now - int(last_sl)) / 3600.0) < eff_rev:
-                        blocked[addr] = f"Anti-Revenge Cooldown {eff_rev:.0f}j: koin ini baru saja kena SL/BEP/Time-Stop."
+                    elif int(max_loss_entries) > 0 and loss_cnt >= int(max_loss_entries) and last_sl and ((now - int(last_sl)) / 3600.0) < max(72.0, eff_rev):
+                        blocked[addr] = f"Anti-Revenge Cap ({loss_cnt}x rugi pada CA sama): kunci {max(72.0, eff_rev):.0f}j."
+                    elif last_sl and eff_rev > 0:
+                        needed_h = eff_rev
+                        if progressive:
+                            if loss_cnt >= 3:
+                                needed_h = max(eff_rev, 72.0)
+                            elif loss_cnt >= 2:
+                                needed_h = max(eff_rev, 48.0)
+                        if ((now - int(last_sl)) / 3600.0) < needed_h:
+                            blocked[addr] = f"Anti-Revenge Cooldown {needed_h:.0f}j: koin ini baru saja mengalami exit rugi ({loss_cnt}x)."
         return blocked
+
+    @staticmethod
+    def _utc_day_start_ts(ts: int) -> int:
+        return (int(ts) // 86400) * 86400
+
+    @staticmethod
+    def _utc_date_str(ts: int) -> str:
+        return time.strftime("%Y-%m-%d", time.gmtime(int(ts)))
+
+    def _get_kv_raw(self, conn: sqlite3.Connection, key: str, default: Any = None) -> Any:
+        row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
+        if not row:
+            return default
+        try:
+            return json.loads(row["value"])
+        except Exception:
+            return default
+
+    def _set_kv_raw(self, conn: sqlite3.Connection, key: str, val: Any) -> None:
+        conn.execute("INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)", (key, json.dumps(val)))
+
+    def _rollover_utc_daily_anchors_tx(self, conn: sqlite3.Connection, now: int) -> str:
+        today_utc = self._utc_date_str(now)
+        day_start = self._utc_day_start_ts(now)
+        cur_date = str(self._get_kv_raw(conn, "daily_loss_utc_date", "") or "")
+        open_rows = conn.execute("SELECT * FROM paper_trades WHERE status = 'OPEN'").fetchall()
+        for r in open_rows:
+            rd = dict(r)
+            anc_date = str(rd.get("utc_day_anchor_date") or "")
+            if anc_date != today_utc or cur_date != today_utc:
+                if int(rd.get("entry_ts") or 0) < day_start:
+                    if anc_date != today_utc:
+                        snap_pnl = self._trade_net_pnl(rd)
+                        conn.execute(
+                            "UPDATE paper_trades SET utc_day_start_pnl = ?, utc_day_anchor_date = ? WHERE id = ?",
+                            (snap_pnl, today_utc, rd["id"]),
+                        )
+                else:
+                    if anc_date != today_utc or float(rd.get("utc_day_start_pnl") or 0.0) != 0.0:
+                        conn.execute(
+                            "UPDATE paper_trades SET utc_day_start_pnl = 0.0, utc_day_anchor_date = ? WHERE id = ?",
+                            (today_utc, rd["id"]),
+                        )
+        if cur_date != today_utc:
+            self._set_kv_raw(conn, "daily_loss_utc_date", today_utc)
+        return today_utc
+
+    def _append_cb_audit_tx(self, conn: sqlite3.Connection, entry: dict[str, Any]) -> None:
+        log_list = self._get_kv_raw(conn, "cb_audit_log_json", [])
+        if not isinstance(log_list, list):
+            log_list = []
+        log_list.append(entry)
+        if len(log_list) > 50:
+            log_list = log_list[-50:]
+        self._set_kv_raw(conn, "cb_audit_log_json", log_list)
+
+    def _evaluate_circuit_breaker_tx(
+        self, conn: sqlite3.Connection, settings: dict[str, Any], now: int
+    ) -> dict[str, Any]:
+        today_utc = self._rollover_utc_daily_anchors_tx(conn, now)
+        day_start = self._utc_day_start_ts(now)
+        start_budget = float(settings.get("paper_starting_budget", 150.0))
+        dd_lim = max(0.0, float(settings.get("cb_max_drawdown_pct", 25.0)))
+        daily_lim = max(0.0, float(settings.get("cb_daily_loss_usd", 25.0)))
+        max_streak = max(0, int(settings.get("cb_max_loss_streak", 4)))
+        streak_pause_h = max(0.0, float(settings.get("cb_streak_pause_hours", 12.0)))
+
+        rows = conn.execute("SELECT * FROM paper_trades ORDER BY close_ts ASC, id ASC").fetchall()
+        trades = [dict(r) for r in rows]
+
+        # Reconstruct historical peak equity in case HWM key has not been seeded yet
+        hist_run = start_budget
+        hist_peak = start_budget
+        live_total_pnl = 0.0
+        for t in trades:
+            pnl = self._trade_net_pnl(t)
+            live_total_pnl += pnl
+            if t["status"] != "OPEN":
+                hist_run += pnl
+                if hist_run > hist_peak:
+                    hist_peak = hist_run
+        live_eq = start_budget + live_total_pnl
+
+        raw_hwm = self._get_kv_raw(conn, "cb_hwm_equity", None)
+        hwm_eq = float(raw_hwm) if (raw_hwm is not None and float(raw_hwm) > 0) else max(start_budget, hist_peak)
+        hwm_ts = int(self._get_kv_raw(conn, "cb_hwm_ts", 0) or 0)
+        if live_eq > hwm_eq or raw_hwm is None:
+            hwm_eq = max(hwm_eq, live_eq)
+            hwm_ts = now
+            self._set_kv_raw(conn, "cb_hwm_equity", round(hwm_eq, 6))
+            self._set_kv_raw(conn, "cb_hwm_ts", hwm_ts)
+
+        live_dd_pct = max(0.0, (hwm_eq - live_eq) / hwm_eq * 100.0) if hwm_eq > 0 else 0.0
+
+        # Incremental UTC Daily Loss formula (V4.3 Final Review §2.1)
+        daily_realized = 0.0
+        daily_unrealized = 0.0
+        for t in trades:
+            e_ts = int(t.get("entry_ts") or 0)
+            base = (
+                0.0
+                if e_ts >= day_start
+                else (
+                    float(t.get("utc_day_start_pnl") or 0.0)
+                    if str(t.get("utc_day_anchor_date") or "") == today_utc
+                    else 0.0
+                )
+            )
+            if t["status"] == "OPEN":
+                daily_unrealized += self._trade_net_pnl(t) - base
+            elif int(t.get("close_ts") or 0) >= day_start:
+                daily_realized += self._trade_net_pnl(t) - base
+        daily_pnl_utc = daily_realized + daily_unrealized
+
+        # Consecutive losing streak post-resume watermark
+        streak_res_ts = int(self._get_kv_raw(conn, "cb_streak_resume_ts", 0) or 0)
+        streak_after_id = int(self._get_kv_raw(conn, "cb_streak_after_id", 0) or 0)
+        closed_desc = sorted(
+            [t for t in trades if t["status"] != "OPEN"],
+            key=lambda x: (int(x.get("close_ts") or 0), int(x.get("id") or 0)),
+            reverse=True,
+        )
+        loss_streak = 0
+        latest_loss_ts = 0
+        for t in closed_desc:
+            cts = int(t.get("close_ts") or 0)
+            tid_x = int(t.get("id") or 0)
+            if cts < streak_res_ts or (cts == streak_res_ts and tid_x <= streak_after_id):
+                break
+            if self._trade_net_pnl(t) < 0.0:
+                if loss_streak == 0:
+                    latest_loss_ts = cts
+                loss_streak += 1
+            else:
+                break
+
+        if max_streak > 0 and loss_streak >= max_streak and streak_pause_h > 0 and latest_loss_ts > 0:
+            if (now - latest_loss_ts) >= streak_pause_h * 3600.0:
+                max_cid = max((int(t.get("id") or 0) for t in closed_desc), default=0)
+                self._set_kv_raw(conn, "cb_streak_resume_ts", now)
+                self._set_kv_raw(conn, "cb_streak_after_id", max_cid)
+                loss_streak = 0
+
+        dd_tripped = bool(dd_lim > 0 and live_dd_pct >= dd_lim)
+        daily_tripped = bool(daily_lim > 0 and daily_pnl_utc <= -abs(daily_lim))
+        streak_tripped = bool(max_streak > 0 and loss_streak >= max_streak)
+        reasons: list[str] = []
+        if dd_tripped:
+            reasons.append(f"Drawdown -{live_dd_pct:.1f}% >= {dd_lim:.1f}% (HWM ${hwm_eq:.2f})")
+        if daily_tripped:
+            reasons.append(f"Daily Loss UTC ${daily_pnl_utc:.2f} <= -${daily_lim:.2f}")
+        if streak_tripped:
+            reasons.append(f"Losing Streak {loss_streak} >= {max_streak}")
+        return {
+            "tripped": bool(reasons),
+            "reasons": reasons,
+            "dd_tripped": dd_tripped,
+            "daily_tripped": daily_tripped,
+            "streak_tripped": streak_tripped,
+            "live_dd_pct": round(live_dd_pct, 2),
+            "hwm_equity": round(hwm_eq, 2),
+            "hwm_ts": hwm_ts,
+            "live_equity": round(live_eq, 2),
+            "daily_pnl_utc": round(daily_pnl_utc, 4),
+            "daily_loss_utc_date": today_utc,
+            "loss_streak": loss_streak,
+        }
+
+    def get_circuit_breaker_state(self, settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        cfg = settings if settings is not None else self.get_settings()
+        now = self._now_ts()
+        with self._lock, self._conn() as conn:
+            return self._evaluate_circuit_breaker_tx(conn, cfg, now)
+
+    def resume_circuit_breaker(
+        self,
+        reason: str = "",
+        mode: str = "all",
+        actor: str = "manual",
+        settings: Optional[dict[str, Any]] = None,
+    ) -> dict[str, Any]:
+        cfg = settings if settings is not None else self.get_settings()
+        now = self._now_ts()
+        norm_mode = (mode or "all").strip().lower()
+        clean_reason = (reason or "").strip() or "Operator manual resume"
+        with self._lock, self._conn() as conn:
+            before = self._evaluate_circuit_breaker_tx(conn, cfg, now)
+            if norm_mode in ("all", "dd", "drawdown"):
+                self._set_kv_raw(conn, "cb_hwm_equity", round(float(before["live_equity"]), 6))
+                self._set_kv_raw(conn, "cb_hwm_ts", now)
+            if norm_mode in ("all", "streak"):
+                max_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM paper_trades").fetchone()[0] or 0)
+                self._set_kv_raw(conn, "cb_streak_resume_ts", now)
+                self._set_kv_raw(conn, "cb_streak_after_id", max_id)
+            after = self._evaluate_circuit_breaker_tx(conn, cfg, now)
+            # Manual resume NEVER resets daily_loss_utc_date or utc_day_start_pnl!
+            self._append_cb_audit_tx(
+                conn,
+                {
+                    "ts_utc": now,
+                    "event": "CB_MANUAL_RESUME",
+                    "mode": norm_mode,
+                    "actor": actor,
+                    "reason": clean_reason,
+                    "dd_pct_before": before["live_dd_pct"],
+                    "daily_pnl_utc": after["daily_pnl_utc"],
+                    "still_tripped": after["tripped"],
+                },
+            )
+            return after
 
     def open_paper_trade(
         self,
@@ -1395,7 +1838,7 @@ class RadarDB:
             # Prevent entry slippage cliff from discarding RES_12H TP1 and jumping above 12h resistance!
             if raw_plan.get("tp_source") == "RES_12H" and po.get("tp_source") != "RES_12H":
                 raw_t1 = float(raw_plan.get("tp1_price") or 0.0)
-                if raw_t1 >= ep * 1.08 and raw_t1 < t1:
+                if raw_t1 >= ep * 1.04 and raw_t1 < t1:
                     t1 = raw_t1
             t2 = float(po.get("tp2_price") or (ep * float(settings.get("tp2_mult", 2.0))))
             t3 = float(po.get("tp3_price") or (ep * float(settings.get("tp3_mult", 3.0))))
@@ -1404,9 +1847,17 @@ class RadarDB:
 
         eff_entry_p, eff_entry_mc, sl_price, tp1_price, tp2_price, tp3_price, eff_sl_pct = _compute_entry_levels(slip_pct)
         equal_risk = bool(settings.get("equal_risk_sizing", True))
-        size = compute_position_size_usd(base_size, eff_sl_pct, ref_sl_pct=sl_pct_num, equal_risk=equal_risk)
+        fee_aware = bool(settings.get("fee_aware_sizing", False))
+        lp_cap_pct = max(0.0, float(settings.get("lp_exposure_cap_pct", 0.0)))
+        rt_cost_pct = ((slip_pct * 2.0 * 100.0) + (gas_fee / max(1.0, base_size) * 100.0)) if fee_aware else 0.0
+        size = compute_position_size_usd(
+            base_size, eff_sl_pct, ref_sl_pct=sl_pct_num, equal_risk=equal_risk,
+            round_trip_cost_pct=rt_cost_pct, liq_usd=liq, lp_cap_pct=lp_cap_pct,
+        )
 
         rev_hours = max(0.0, float(settings.get("revenge_cooldown_hours", 12.0)))
+        prog_cd = bool(settings.get("progressive_loss_cooldown", False))
+        max_loss_cap = int(settings.get("ca_max_loss_entries", 0) or 0)
 
         with self._lock, self._conn() as conn:
             existing = conn.execute(
@@ -1429,9 +1880,31 @@ class RadarDB:
                         self.last_paper_error = blk_db
                         return None
 
-            # V4.3+ Anti-Revenge Cooldown (SL / ALL BEP / losing Time-Stop / losing Trailing; strictly >= 24h for LP-Drain!)
+            # Atomic Circuit Breaker gate (single gate for ALL auto-entry paths; OPEN management remains active!)
+            cb_state = self._evaluate_circuit_breaker_tx(conn, settings, now)
+            if is_auto and cb_state["tripped"]:
+                self._append_cb_audit_tx(
+                    conn,
+                    {
+                        "ts_utc": now,
+                        "event": "CB_TRIP",
+                        "address": addr,
+                        "symbol": str(audit.get("symbol") or "?"),
+                        "dd_pct": cb_state["live_dd_pct"],
+                        "daily_pnl_utc": cb_state["daily_pnl_utc"],
+                        "streak": cb_state["loss_streak"],
+                        "actor": "auto",
+                        "reason": "; ".join(cb_state["reasons"]),
+                    },
+                )
+                self.last_paper_error = f"Circuit Breaker Aktif: {'; '.join(cb_state['reasons'])}"
+                return None
+
+            # V4.3+ Anti-Revenge Cooldown (progressive + max loss cap + LP-Drain)
             if is_auto:
-                in_cd, cd_msg = self._check_revenge_cooldown_tx(conn, addr, now, rev_hours)
+                in_cd, cd_msg = self._check_revenge_cooldown_tx(
+                    conn, addr, now, rev_hours, progressive=prog_cd, max_loss_entries=max_loss_cap
+                )
                 if in_cd:
                     self.last_paper_error = cd_msg
                     return None
@@ -1458,9 +1931,43 @@ class RadarDB:
                 eff_entry_p, eff_entry_mc, sl_price, tp1_price, tp2_price, tp3_price, eff_sl_pct = _compute_entry_levels(slip_pct)
 
             init_events: list[dict[str, Any]] = []
+            cb_ov_tag = " [Manual CB Override]" if (not is_auto and cb_state["tripped"]) else ""
             _append_trade_event(
                 init_events, now, "ENTRY", eff_entry_p, 1.0,
-                f"Buka posisi ${size:.2f} @ MC ${eff_entry_mc:,.0f} (SL -{eff_sl_pct:.1f}%, slip {slip_pct*100:.2f}%)",
+                f"Buka posisi ${size:.2f} @ MC ${eff_entry_mc:,.0f} (SL -{eff_sl_pct:.1f}%, slip {slip_pct*100:.2f}%){cb_ov_tag}",
+                slip_pct=slip_pct, slip_usd=size * slip_pct,
+            )
+            if not is_auto and cb_state["tripped"]:
+                self._append_cb_audit_tx(
+                    conn,
+                    {
+                        "ts_utc": now,
+                        "event": "CB_MANUAL_ENTRY_OVERRIDE",
+                        "address": addr,
+                        "symbol": str(audit.get("symbol") or "?"),
+                        "dd_pct": cb_state["live_dd_pct"],
+                        "daily_pnl_utc": cb_state["daily_pnl_utc"],
+                        "streak": cb_state["loss_streak"],
+                        "actor": "manual",
+                        "reason": "; ".join(cb_state["reasons"]),
+                    },
+                )
+            today_utc_str = self._utc_date_str(now)
+            entry_snap = json.dumps(
+                {
+                    "score": int(audit.get("score") or 0),
+                    "safety_score": int(audit.get("safety_score") or 0),
+                    "fuel_score": int(audit.get("fuel_score") or 0),
+                    "liq": round(liq, 2),
+                    "mc": round(mc, 2),
+                    "bundler_pct": round(float(audit.get("bundler_pct") or 0.0), 2),
+                    "holders": int(audit.get("holders") or 0),
+                    "dev_hold_pct": round(float(audit.get("dev_hold_pct") or 0.0), 2),
+                    "source_tag": str(audit.get("source_tag") or "")[:64],
+                    "timing_status": str(audit.get("timing_status") or "")[:32],
+                    "quote_ts": int(audit.get("quote_ts") or now),
+                },
+                ensure_ascii=False,
             )
             cur = conn.execute(
                 """
@@ -1470,8 +1977,10 @@ class RadarDB:
                     initial_usd, remaining_frac, realized_usd,
                     sl_price, tp1_price, tp2_price, tp3_price,
                     tp1_hit, tp2_hit, tp3_hit, last_update_ts,
-                    source_tag, entry_score, mode, entry_liq, fee_usd, trailing_stop_price, entry_stage, soft_bep_hit, events_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,?,?,?,?,?,?,0.0,?,0,?)
+                    source_tag, entry_score, mode, entry_liq, fee_usd, trailing_stop_price, entry_stage, soft_bep_hit, events_json,
+                    last_valid_price, last_valid_price_ts, utc_day_start_pnl, utc_day_anchor_date,
+                    peak_ts, entry_audit_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,?,?,?,?,?,?,0.0,?,0,?,0.0,0,0.0,?,?,?)
                 """,
                 (
                     addr,
@@ -1500,6 +2009,9 @@ class RadarDB:
                     gas_fee,
                     str(audit.get("entry_stage", "ENTRY_TRIGGERED")),
                     json.dumps(init_events, ensure_ascii=False),
+                    today_utc_str,
+                    now,
+                    entry_snap,
                 ),
             )
             # Atomic Anti-Duplicate: ensure audit row exists & transitions to ENTERED in the SAME transaction!
@@ -1688,6 +2200,10 @@ class RadarDB:
             mult = price / entry_p if entry_p > 0 else 1.0
             peak_p = max(t["peak_price"], price) if allow_tp else t["peak_price"]
             peak_m = max(t["peak_mult"], mult) if allow_tp else t["peak_mult"]
+            prev_peak_ts = int(t.get("peak_ts") or t.get("entry_ts") or now)
+            peak_ts_val = now if (peak_p > float(t.get("peak_price") or 0.0)) else prev_peak_ts
+            sl_strike_ts_val = int(t.get("sl_strike_ts") or 0)
+            trl_strike_ts_val = int(t.get("trailing_strike_ts") or 0)
             rem = t["remaining_frac"]
             realized = t["realized_usd"]
             fee_usd = float(t.get("fee_usd") or 0.0)
@@ -1736,6 +2252,7 @@ class RadarDB:
             if status == "OPEN" and rem > 0 and entry_liq > 0 and live_liq is not None and live_liq <= entry_liq * (1.0 - lp_drain_pct):
                 drop_p = max(0.0, (1.0 - float(live_liq) / entry_liq) * 100.0)
                 sm_lpd, slip_lpd = _sell_mult(rem, is_panic=True, is_lp_drain=True)
+                s_lpd_usd = init_usd * rem * mult * slip_lpd
                 realized += init_usd * rem * sm_lpd
                 fee_usd += gas_fee
                 rem = 0.0
@@ -1743,7 +2260,7 @@ class RadarDB:
                 close_ts = now
                 close_reason = f"Emergency Exit: LP bocor -{drop_p:.0f}% (${entry_liq:,.0f} -> ${float(live_liq):,.0f}, slip {slip_lpd*100:.1f}%)"
                 events.append(close_reason)
-                _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                _append_trade_event(events_log, now, "EXIT", price, mult, close_reason, slip_pct=slip_lpd, slip_usd=s_lpd_usd)
 
             # Single-tick multi-TP cascade shares one gas fee instead of triple-charging gas on one price jump (DM-5)
             tp_fee_charged = False
@@ -1763,14 +2280,10 @@ class RadarDB:
                 bep_lbl = ((sl_price / entry_p) - 1.0) * 100.0 if entry_p > 0 else (bep_floor_mult - 1.0) * 100.0
                 ev_tp1 = f"TP1 tercapai ({mult:.2f}x)! Kunci profit 50% & SL pindah BEP bersih ({bep_lbl:+.1f}%, slip {slip_tp1*100:.1f}%)"
                 events.append(ev_tp1)
-                _append_trade_event(events_log, now, "TP1", price, mult, ev_tp1)
+                _append_trade_event(events_log, now, "TP1", price, mult, ev_tp1, slip_pct=slip_tp1, slip_usd=init_usd * sell_frac * mult * slip_tp1)
 
-            # V4.2 Soft Breakeven Guard: arm ONLY when live mult actually reaches threshold (prevents retroactive ambush!)
-            eff_soft_bep_pct = soft_bep_pct
-            if eff_soft_bep_pct > 0.0 and entry_p > 0 and float(t.get("tp1_price") or 0.0) > entry_p:
-                tp1_gain_pct = ((float(t["tp1_price"]) / entry_p) - 1.0) * 100.0
-                if eff_soft_bep_pct >= tp1_gain_pct:
-                    eff_soft_bep_pct = round(max(6.0, tp1_gain_pct * 0.65), 1)
+            # Soft Breakeven Guard (SSOT trigger + configurable legacy -3% vs Net-True +BEP)
+            eff_soft_bep_pct = compute_soft_bep_trigger_pct(soft_bep_pct, tp1_ratio)
             if (
                 status == "OPEN"
                 and allow_tp
@@ -1780,12 +2293,18 @@ class RadarDB:
                 and entry_p > 0
                 and mult >= (1.0 + eff_soft_bep_pct / 100.0)
             ):
-                soft_sl = entry_p * 0.97
+                sb_mode = str(settings.get("soft_bep_mode") or "legacy_minus3").strip()
+                if sb_mode == "net_plus3":
+                    soft_sl = entry_p * bep_floor_mult
+                    sb_lbl = f"BEP bersih ({(bep_floor_mult - 1.0)*100:+.1f}%)"
+                else:
+                    soft_sl = entry_p * 0.97
+                    sb_lbl = "-3% dari entry"
                 if soft_sl > sl_price:
                     sl_price = soft_sl
                     soft_bep_hit = 1
                     self._sl_strikes.pop(trade_id, None)
-                    ev_sb = f"Soft BEP aktif (Live {mult:.2f}x >= +{eff_soft_bep_pct:.0f}%)! SL naik ke -3% dari entry"
+                    ev_sb = f"Soft BEP aktif (Live {mult:.2f}x >= +{eff_soft_bep_pct:.0f}%)! SL naik ke {sb_lbl}"
                     events.append(ev_sb)
                     _append_trade_event(events_log, now, "SOFT_BEP", price, mult, ev_sb)
 
@@ -1801,10 +2320,11 @@ class RadarDB:
                 trailing_p = max(trailing_p, sl_price, price * (1.0 - trail_pct))
                 ev_tp2 = f"TP2 tercapai ({mult:.2f}x)! Kunci 25% & Trailing Stop -{trail_pct*100:.0f}% aktif (slip {slip_tp2*100:.1f}%)"
                 events.append(ev_tp2)
-                _append_trade_event(events_log, now, "TP2", price, mult, ev_tp2)
+                _append_trade_event(events_log, now, "TP2", price, mult, ev_tp2, slip_pct=slip_tp2, slip_usd=init_usd * sell_frac * mult * slip_tp2)
 
             if status == "OPEN" and allow_tp and not tp3_hit and price >= t["tp3_price"] and rem > 0:
-                sm_tp3, _ = _sell_mult(rem)
+                sm_tp3, slip_tp3 = _sell_mult(rem)
+                s_tp3_usd = init_usd * rem * mult * slip_tp3
                 realized += init_usd * rem * sm_tp3
                 if not tp_fee_charged:
                     fee_usd += gas_fee
@@ -1815,16 +2335,19 @@ class RadarDB:
                 close_ts = now
                 close_reason = f"TP3 MOONBAG ({mult:.2f}x)!"
                 events.append(close_reason)
-                _append_trade_event(events_log, now, "TP3", price, mult, close_reason)
+                _append_trade_event(events_log, now, "TP3", price, mult, close_reason, slip_pct=slip_tp3, slip_usd=s_tp3_usd)
 
-            # V4.3 Trailing Ratchet (Audit Fixes #1 & #5): ratchet strictly from live price via max() (zero 2-tick retroactive ambush!)
+            # V4.3+ Trailing Ratchet (SSOT adaptive/legacy trigger + strict live max() monotonic ratchet)
             if allow_tp and tp2_hit and status == "OPEN":
                 trailing_p = max(trailing_p, sl_price, price * (1.0 - trail_pct))
             elif allow_tp and tp1_hit and not tp2_hit and status == "OPEN":
                 if trailing_p > 0.0:
                     trailing_p = max(trailing_p, sl_price, price * (1.0 - post_tp1_trl_pct))
                 elif post_tp1_trl_mult > 0.0:
-                    eff_pt1_trig = max(post_tp1_trl_mult, tp1_ratio + 0.05) if tp1_ratio > 1.0 else post_tp1_trl_mult
+                    eff_pt1_trig = compute_post_tp1_trailing_trigger(
+                        post_tp1_trl_mult, tp1_ratio,
+                        adaptive=bool(settings.get("adaptive_post_tp1_trailing", False)),
+                    )
                     if mult >= eff_pt1_trig:
                         trailing_p = max(sl_price, price * (1.0 - post_tp1_trl_pct))
                         ev_pt1 = (
@@ -1841,12 +2364,19 @@ class RadarDB:
                     if float(sl_min_confirm_sec) > 0.0 and price > trailing_p * 0.92:
                         now_m = self._now_mono()
                         prev_ps, first_pm = self._post_tp1_strikes.get(trade_id, (0, now_m))
+                        if prev_ps == 0 and trl_strike_ts_val > 0:
+                            prev_ps = 1
+                            first_pm = now_m - max(0.0, float(now - trl_strike_ts_val))
                         p_strikes = prev_ps + 1
                         self._post_tp1_strikes[trade_id] = (p_strikes, first_pm)
+                        if trl_strike_ts_val == 0:
+                            trl_strike_ts_val = now
                         trl_confirmed = (p_strikes >= 2) and ((now_m - first_pm) >= float(sl_min_confirm_sec))
                     if trl_confirmed:
+                        trl_strike_ts_val = 0
                         is_trl_gap = price <= trailing_p * 0.92
                         sm_trl, slip_trl = _sell_mult(rem, is_panic=is_trl_gap)
+                        s_trl_usd = init_usd * rem * mult * slip_trl
                         realized += init_usd * rem * sm_trl
                         fee_usd += gas_fee
                         rem = 0.0
@@ -1855,7 +2385,7 @@ class RadarDB:
                         trl_lbl = "pasca-TP2" if tp2_hit else "pasca-TP1"
                         close_reason = f"Trailing Stop {trl_lbl} terkunci @ {mult:.2f}x (Peak {peak_m:.2f}x, slip {slip_trl*100:.1f}%)"
                         events.append(close_reason)
-                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason, slip_pct=slip_trl, slip_usd=s_trl_usd)
                 elif not tp1_hit and price <= sl_price:
                     # V4.2 Anti-Wick 2-Tick + Time-Separated SL Confirmation (instant exit on extreme crash!)
                     if soft_bep_hit:
@@ -1864,12 +2394,19 @@ class RadarDB:
                         extreme_p = max(sl_price * 0.92, entry_p - max(0.0, entry_p - sl_price) * 1.35)
                     now_m = self._now_mono()
                     prev_s, first_m = self._sl_strikes.get(trade_id, (0, now_m))
+                    if prev_s == 0 and sl_strike_ts_val > 0:
+                        prev_s = 1
+                        first_m = now_m - max(0.0, float(now - sl_strike_ts_val))
                     strikes = prev_s + 1
                     self._sl_strikes[trade_id] = (strikes, first_m)
+                    if sl_strike_ts_val == 0:
+                        sl_strike_ts_val = now
                     sustained = (strikes >= 2) and ((now_m - first_m) >= max(0.0, float(sl_min_confirm_sec)))
                     if price <= extreme_p or sustained:
+                        sl_strike_ts_val = 0
                         is_clean_sb = bool(soft_bep_hit and price >= entry_p * 0.92)
                         sm_sl, slip_sl = _sell_mult(rem, is_panic=(not is_clean_sb))
+                        s_sl_usd = init_usd * rem * mult * slip_sl
                         realized += init_usd * rem * sm_sl
                         fee_usd += gas_fee
                         rem = 0.0
@@ -1884,19 +2421,26 @@ class RadarDB:
                             status = "CLOSED_SL"
                             close_reason = f"Cut Loss ({(mult - 1.0)*100:.1f}%, slip {slip_sl*100:.1f}%)"
                         events.append(close_reason)
-                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason, slip_pct=slip_sl, slip_usd=s_sl_usd)
                 elif tp1_hit and price <= (sl_price if sl_price > 0 else entry_p * 0.96):
                     bep_trig_p = sl_price if sl_price > 0 else entry_p * 0.96
                     bep_confirmed = True
                     if float(sl_min_confirm_sec) > 0.0 and price > bep_trig_p * 0.92:
                         now_m = self._now_mono()
                         prev_ps, first_pm = self._post_tp1_strikes.get(trade_id, (0, now_m))
+                        if prev_ps == 0 and trl_strike_ts_val > 0:
+                            prev_ps = 1
+                            first_pm = now_m - max(0.0, float(now - trl_strike_ts_val))
                         p_strikes = prev_ps + 1
                         self._post_tp1_strikes[trade_id] = (p_strikes, first_pm)
+                        if trl_strike_ts_val == 0:
+                            trl_strike_ts_val = now
                         bep_confirmed = (p_strikes >= 2) and ((now_m - first_pm) >= float(sl_min_confirm_sec))
                     if bep_confirmed:
+                        trl_strike_ts_val = 0
                         is_bep_gap_down = price <= bep_trig_p * 0.92
-                        sm_bep, _ = _sell_mult(rem, is_panic=is_bep_gap_down)
+                        sm_bep, slip_bep = _sell_mult(rem, is_panic=is_bep_gap_down)
+                        s_bep_usd = init_usd * rem * mult * slip_bep
                         realized += init_usd * rem * sm_bep
                         fee_usd += gas_fee
                         rem = 0.0
@@ -1908,11 +2452,13 @@ class RadarDB:
                         else:
                             close_reason = f"Moonbag ditutup pasca TP1 @ {mult:.2f}x (Gap-down)"
                         events.append(close_reason)
-                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                        _append_trade_event(events_log, now, "EXIT", price, mult, close_reason, slip_pct=slip_bep, slip_usd=s_bep_usd)
                 else:
                     # Price cleanly above SL/Trailing -> reset Anti-Wick strike counters
                     self._sl_strikes.pop(trade_id, None)
                     self._post_tp1_strikes.pop(trade_id, None)
+                    sl_strike_ts_val = 0
+                    trl_strike_ts_val = 0
                     # V4.2 Smart Time-Stop: 12h closes red/stagnant; 24h closes < +12% or low vol; 36h hard backstop prevents permanent slot locks!
                     age_sec = now - int(t["entry_ts"])
                     if not tp1_hit and age_sec >= time_stop_sec:
@@ -1928,7 +2474,8 @@ class RadarDB:
                         )
                         hard_36h = age_sec >= time_stop_sec * 3.0
                         if stagnant_12h or expired_24h or hard_36h:
-                            sm_ts, _ = _sell_mult(rem)
+                            sm_ts, slip_ts = _sell_mult(rem)
+                            s_ts_usd = init_usd * rem * mult * slip_ts
                             realized += init_usd * rem * sm_ts
                             fee_usd += gas_fee
                             rem = 0.0
@@ -1938,7 +2485,7 @@ class RadarDB:
                             lbl_ts = "stagnan" if stagnant_12h else ("lanjutan" if expired_24h else "batas maks")
                             close_reason = f"Time-Stop {hrs}j ({lbl_ts} {(mult - 1.0)*100:+.1f}%, Peak {peak_m:.2f}x)"
                             events.append(close_reason)
-                            _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                            _append_trade_event(events_log, now, "EXIT", price, mult, close_reason, slip_pct=slip_ts, slip_usd=s_ts_usd)
                     elif tp1_hit:
                         # Post-TP1 moonbag anti-lock backstop (even with active trailing): close dead sideways moonbag at 48h (low vol) or 72h hard cap!
                         moon_dead_48h = (
@@ -1949,7 +2496,8 @@ class RadarDB:
                         moon_hard_72h = (trailing_p <= 0.0) and (age_sec >= max(72.0 * 3600.0, time_stop_sec * 6.0))
                         moon_hard_96h = age_sec >= max(96.0 * 3600.0, time_stop_sec * 8.0)
                         if moon_dead_48h or moon_hard_72h or moon_hard_96h:
-                            sm_ts, _ = _sell_mult(rem)
+                            sm_ts, slip_ts2 = _sell_mult(rem)
+                            s_ts2_usd = init_usd * rem * mult * slip_ts2
                             realized += init_usd * rem * sm_ts
                             fee_usd += gas_fee
                             rem = 0.0
@@ -1958,11 +2506,13 @@ class RadarDB:
                             hrs = int(round(age_sec / 3600.0))
                             close_reason = f"Time-Stop Moonbag {hrs}j (pasca-TP1 {(mult - 1.0)*100:+.1f}%, Peak {peak_m:.2f}x)"
                             events.append(close_reason)
-                            _append_trade_event(events_log, now, "EXIT", price, mult, close_reason)
+                            _append_trade_event(events_log, now, "EXIT", price, mult, close_reason, slip_pct=slip_ts2, slip_usd=s_ts2_usd)
 
             if status != "OPEN":
                 self._sl_strikes.pop(trade_id, None)
                 self._post_tp1_strikes.pop(trade_id, None)
+                sl_strike_ts_val = 0
+                trl_strike_ts_val = 0
 
             conn.execute(
                 """
@@ -1970,7 +2520,9 @@ class RadarDB:
                     current_price=?, current_mc=?, peak_price=?, peak_mult=?,
                     remaining_frac=?, realized_usd=?, fee_usd=?, sl_price=?, trailing_stop_price=?,
                     tp1_hit=?, tp2_hit=?, tp3_hit=?, soft_bep_hit=?,
-                    status=?, close_ts=?, close_reason=?, last_update_ts=?, events_json=?
+                    status=?, close_ts=?, close_reason=?, last_update_ts=?, events_json=?,
+                    last_valid_price=?, last_valid_price_ts=?,
+                    peak_ts=?, sl_strike_ts=?, trailing_strike_ts=?
                 WHERE id=?
                 """,
                 (
@@ -1979,6 +2531,8 @@ class RadarDB:
                     tp1_hit, tp2_hit, tp3_hit, soft_bep_hit,
                     status, close_ts, close_reason, now,
                     json.dumps(events_log, ensure_ascii=False),
+                    price, now,
+                    peak_ts_val, sl_strike_ts_val, trl_strike_ts_val,
                     trade_id,
                 ),
             )
@@ -2002,6 +2556,144 @@ class RadarDB:
             updated = _hydrate_paper_row(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
             updated["events"] = events
             return updated
+
+    def set_lp_drain_strike_ts(self, trade_id: int, strike_ts: int) -> None:
+        with self._lock, self._conn() as conn:
+            conn.execute("UPDATE paper_trades SET lp_drain_strike_ts = ? WHERE id = ?", (int(strike_ts), int(trade_id)))
+
+    def wal_checkpoint_passive(self) -> tuple[int, int, int]:
+        with self._lock, self._conn() as conn:
+            row = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
+        if not row:
+            return (0, 0, 0)
+        return (int(row[0] or 0), int(row[1] or 0), int(row[2] or 0))
+
+    def backfill_open_trade_peak(self, trade_id: int, peak_price: float, peak_ts: int) -> None:
+        if peak_price <= 0:
+            return
+        with self._lock, self._conn() as conn:
+            row = conn.execute("SELECT entry_price, peak_price FROM paper_trades WHERE id = ? AND status = 'OPEN'", (trade_id,)).fetchone()
+            if not row or float(peak_price) <= float(row["peak_price"] or 0.0):
+                return
+            ep = float(row["entry_price"] or 0.0)
+            pm = (float(peak_price) / ep) if ep > 0 else 1.0
+            conn.execute(
+                "UPDATE paper_trades SET peak_price = ?, peak_mult = ?, peak_ts = ? WHERE id = ?",
+                (float(peak_price), pm, int(peak_ts), trade_id),
+            )
+
+    def close_stale_forced_exit(
+        self,
+        trade_id: int,
+        settings: Optional[dict[str, Any]] = None,
+    ) -> Optional[dict[str, Any]]:
+        """Atomic Case A/B/C forced Time-Stop accounting exit per V4.3 8 Invariants (never calls with current_price<=0)."""
+        now = self._now_ts()
+        cfg = settings or {}
+        base_slip_pct = max(0.0, float(cfg.get("slippage_pct", 1.5)))
+        dyn_slip = bool(cfg.get("dynamic_slippage", True))
+        gas_fee = max(0.0, float(cfg.get("gas_fee_usd", 0.35)))
+        with self._lock, self._conn() as conn:
+            self._sl_strikes.pop(trade_id, None)
+            self._post_tp1_strikes.pop(trade_id, None)
+            row = conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone()
+            if not row or row["status"] != "OPEN":
+                return None
+            t = dict(row)
+            rem = float(t.get("remaining_frac") or 0.0)
+            if rem <= 0.0:
+                return None
+
+            entry_p = float(t.get("entry_price") or 0.0)
+            entry_mc = float(t.get("entry_mc") or 0.0)
+            init_usd = float(t.get("initial_usd") or 0.0)
+            prior_realized = float(t.get("realized_usd") or 0.0)
+            prior_fee = float(t.get("fee_usd") or 0.0)
+            entry_liq = float(t.get("entry_liq") or 0.0)
+            eff_liq: Optional[float] = entry_liq if entry_liq > 0.0 else None
+
+            events_log: list[dict[str, Any]] = []
+            raw_ev = t.get("events_json")
+            if isinstance(raw_ev, str) and raw_ev.strip():
+                try:
+                    parsed_ev = json.loads(raw_ev)
+                    if isinstance(parsed_ev, list):
+                        events_log = [x for x in parsed_ev if isinstance(x, dict)]
+                except Exception:
+                    events_log = []
+
+            lvp_ts = int(t.get("last_valid_price_ts") or 0)
+            lvp = float(t.get("last_valid_price") or 0.0)
+            cur_p = float(t.get("current_price") or 0.0)
+
+            recovered_lvp = 0.0
+            if lvp_ts > 0:
+                if math.isfinite(lvp) and lvp > 0.0:
+                    recovered_lvp = lvp
+                elif math.isfinite(cur_p) and cur_p > 0.0:
+                    recovered_lvp = cur_p
+                else:
+                    for ev in reversed(events_log):
+                        if str(ev.get("type") or "").upper() != "ENTRY":
+                            ep_ev = float(ev.get("price") or 0.0)
+                            if math.isfinite(ep_ev) and ep_ev > 0.0:
+                                recovered_lvp = ep_ev
+                                break
+
+            if lvp_ts > 0 and recovered_lvp > 0.0:
+                p_exit = recovered_lvp
+                status = "STALE_PRICE_FORCED_EXIT"
+                exit_src = "LAST_VALID_PRICE"
+                fallback_reason = ""
+                staleness_sec = max(0, now - lvp_ts)
+                close_reason = f"Forced Time-Stop Estimasi (Last Valid Price, stale {int(staleness_sec // 3600)}j)"
+            elif lvp_ts > 0:
+                p_exit = entry_p
+                status = "ENTRY_PRICE_FALLBACK"
+                exit_src = "ENTRY_PRICE_FALLBACK"
+                fallback_reason = "LAST_PRICE_VALUE_UNAVAILABLE"
+                staleness_sec = max(0, now - lvp_ts)
+                close_reason = "Forced Time-Stop Fallback Akuntansi (LAST_PRICE_VALUE_UNAVAILABLE)"
+            else:
+                p_exit = entry_p
+                status = "ENTRY_PRICE_FALLBACK"
+                exit_src = "ENTRY_PRICE_FALLBACK"
+                fallback_reason = "NO_VALID_PRICE_RECORDED"
+                staleness_sec = max(0, now - int(t.get("entry_ts") or now))
+                close_reason = "Forced Time-Stop Fallback Akuntansi (NO_VALID_PRICE_RECORDED)"
+
+            m_exit = (p_exit / entry_p) if entry_p > 0 else 1.0
+            s_usd_rem = init_usd * rem * m_exit
+            slip_exit = compute_effective_slippage(base_slip_pct, s_usd_rem, eff_liq, dynamic=dyn_slip)
+            sell_mult = (p_exit * (1.0 - slip_exit)) / entry_p if entry_p > 0 else (1.0 - slip_exit)
+            delta_realized = init_usd * rem * sell_mult
+            new_realized = prior_realized + delta_realized
+            new_fee_usd = round(prior_fee + gas_fee, 4)
+            new_mc = (entry_mc * m_exit) if entry_mc > 0 else 0.0
+
+            if not events_log:
+                events_log = _seed_legacy_events(t, include_exit=False)
+            _append_trade_event(events_log, now, "EXIT", p_exit, m_exit, close_reason)
+
+            conn.execute(
+                """
+                UPDATE paper_trades SET
+                    current_price=?, current_mc=?,
+                    remaining_frac=0.0, realized_usd=?, fee_usd=?,
+                    status=?, close_ts=?, close_reason=?, last_update_ts=?, events_json=?,
+                    price_staleness_sec=?, is_estimated_exit=1, exit_price_source=?, exit_fallback_reason=?
+                WHERE id=?
+                """,
+                (
+                    p_exit, new_mc,
+                    new_realized, new_fee_usd,
+                    status, now, close_reason, now, json.dumps(events_log, ensure_ascii=False),
+                    staleness_sec, exit_src, fallback_reason,
+                    trade_id,
+                ),
+            )
+            self._mark_audit_closed_tx(conn, t["address"], close_reason, now)
+            return _hydrate_paper_row(conn.execute("SELECT * FROM paper_trades WHERE id = ?", (trade_id,)).fetchone())
 
     def close_paper_trade_manual(
         self,
@@ -2083,6 +2775,8 @@ class RadarDB:
             self._sl_strikes.clear()
             self._post_tp1_strikes.clear()
             conn.execute("DELETE FROM paper_trades")
+            for kv_k in ("cb_hwm_equity", "cb_hwm_ts", "daily_loss_utc_date", "cb_streak_resume_ts", "cb_streak_after_id", "cb_audit_log_json"):
+                conn.execute("DELETE FROM settings WHERE key = ?", (kv_k,))
             conn.execute(
                 """
                 UPDATE audits SET
@@ -2277,10 +2971,21 @@ class RadarDB:
             "available_cash": round(max(0.0, start_budget + cash_delta), 2),
             "locked_usd": round(locked_usd, 2),
             "net_pnl_usd": round(total_net_pnl, 2),
+            "closed_net_pnl_usd": round(total_net_pnl - open_net_pnl, 4),
             "net_pnl_pct": round((total_net_pnl / start_budget) * 100, 1) if start_budget > 0 else 0.0,
             "total_fees_usd": round(total_fees, 2),
             "open_count": open_count,
             "closed_count": closed_total,
+            "normal_closed_count": sum(1 for _, _, tt, _ in closed_rows if tt.get("status") not in ("STALE_PRICE_FORCED_EXIT", "ENTRY_PRICE_FALLBACK")),
+            "normal_closed_net_pnl_usd": round(sum(pnl for _, _, tt, pnl in closed_rows if tt.get("status") not in ("STALE_PRICE_FORCED_EXIT", "ENTRY_PRICE_FALLBACK")), 6),
+            "stale_forced_exit_count": sum(1 for _, _, tt, _ in closed_rows if tt.get("status") == "STALE_PRICE_FORCED_EXIT"),
+            "stale_forced_exit_net_pnl_usd": round(sum(pnl for _, _, tt, pnl in closed_rows if tt.get("status") == "STALE_PRICE_FORCED_EXIT"), 6),
+            "entry_fallback_exit_count": sum(1 for _, _, tt, _ in closed_rows if tt.get("status") == "ENTRY_PRICE_FALLBACK"),
+            "entry_fallback_exit_net_pnl_usd": round(sum(pnl for _, _, tt, pnl in closed_rows if tt.get("status") == "ENTRY_PRICE_FALLBACK"), 6),
+            "fer_numerator": sum(1 for _, _, tt, pnl in closed_rows if tt.get("status") == "CLOSED_LP_DRAIN" or (float(tt.get("peak_mult") or 1.0) < 1.05 and pnl < 0.0)),
+            "fer_denominator": closed_total,
+            "fer_pct": round((sum(1 for _, _, tt, pnl in closed_rows if tt.get("status") == "CLOSED_LP_DRAIN" or (float(tt.get("peak_mult") or 1.0) < 1.05 and pnl < 0.0)) * 100.0 / closed_total), 2) if closed_total > 0 else 0.0,
+            "circuit_breaker": self.get_circuit_breaker_state(settings),
             "wins": wins,
             "losses": losses,
             "win_rate_pct": round((wins / closed_total) * 100, 1) if closed_total > 0 else 0.0,
@@ -2332,6 +3037,8 @@ class RadarDB:
             "CLOSED_BEP": "BEP / Soft BEP",
             "CLOSED_SL": "Cut Loss (SL)",
             "CLOSED_TIMESTOP": "Time-Stop",
+            "STALE_PRICE_FORCED_EXIT": "Stale Exit (Estimasi)",
+            "ENTRY_PRICE_FALLBACK": "Fallback Entry (Estimasi)",
             "CLOSED_LP_DRAIN": "LP Drain",
             "CLOSED_MANUAL": "Tutup Manual",
         }
@@ -2445,4 +3152,47 @@ class RadarDB:
             "exit_breakdown": exit_breakdown,
             "exits": exits,
             "total_trades": len(trades),
+        }
+
+    def compute_fer(self) -> dict[str, Any]:
+        """Canonical SQL False Entry Rate (FER) matching db._trade_net_pnl(t) with COUNT(DISTINCT id)."""
+        with self._lock, self._conn() as conn:
+            row = conn.execute(
+                """
+                WITH canonical_closed AS (
+                  SELECT
+                    id,
+                    status,
+                    peak_mult,
+                    (
+                      realized_usd + (
+                        initial_usd * remaining_frac *
+                        (CASE WHEN entry_price > 0 THEN current_price / entry_price ELSE 1.0 END)
+                      )
+                    ) - initial_usd - COALESCE(fee_usd, 0.0) AS canonical_net_pnl
+                  FROM paper_trades
+                  WHERE status != 'OPEN'
+                )
+                SELECT
+                  COUNT(DISTINCT CASE
+                    WHEN status = 'CLOSED_LP_DRAIN'
+                      OR (peak_mult < 1.05 AND canonical_net_pnl < 0.0)
+                    THEN id
+                  END) AS fer_numerator,
+                  COUNT(DISTINCT id) AS closed_denominator,
+                  ROUND(
+                    COUNT(DISTINCT CASE
+                      WHEN status = 'CLOSED_LP_DRAIN'
+                        OR (peak_mult < 1.05 AND canonical_net_pnl < 0.0)
+                      THEN id
+                    END) * 100.0 / NULLIF(COUNT(DISTINCT id), 0),
+                    2
+                  ) AS fer_pct
+                FROM canonical_closed
+                """
+            ).fetchone()
+        return {
+            "numerator": int(row["fer_numerator"] or 0),
+            "denominator": int(row["closed_denominator"] or 0),
+            "fer_pct": float(row["fer_pct"] or 0.0),
         }

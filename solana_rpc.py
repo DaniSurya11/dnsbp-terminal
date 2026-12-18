@@ -2,6 +2,7 @@
 
 import ipaddress
 import json
+import logging
 import math
 import threading
 import time
@@ -15,14 +16,18 @@ from net_utils import (
     is_valid_sol_address,
     normalize_helius_url,
     pinned_http_request,
+    redact_url,
 )
+
+logger = logging.getLogger("dnsbp.rpc")
+TOKEN_2022_PROGRAM_ID = "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb"
 
 
 def normalize_rpc_url(raw: str) -> str:
     return normalize_helius_url(raw)
 
 
-def _rpc_post(rpc_url: str, method: str, params: list[Any], timeout: float = 4.5) -> Optional[dict[str, Any]]:
+def _rpc_post_status(rpc_url: str, method: str, params: list[Any], timeout: float = 4.5) -> tuple[Optional[dict[str, Any]], int]:
     payload = json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params}).encode("utf-8")
     try:
         code, raw = pinned_http_request(
@@ -35,11 +40,16 @@ def _rpc_post(rpc_url: str, method: str, params: list[Any], timeout: float = 4.5
             wall_timeout=timeout,
         )
         if code != 200 or not raw:
-            return None
+            return None, int(code)
         data = json.loads(raw.decode("utf-8", errors="replace"))
-        return data if isinstance(data, dict) else None
+        return (data if isinstance(data, dict) else None), int(code)
     except Exception:
-        return None
+        return None, 0
+
+
+def _rpc_post(rpc_url: str, method: str, params: list[Any], timeout: float = 4.5) -> Optional[dict[str, Any]]:
+    data, _code = _rpc_post_status(rpc_url, method, params, timeout=timeout)
+    return data
 
 
 def parse_mint_account_info(resp: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -74,12 +84,35 @@ def parse_mint_account_info(resp: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not math.isfinite(raw_supply) or raw_supply < 0:
         return {"ok": False}
     ui_supply = raw_supply / (10 ** decimals)
+    owner = str(val.get("owner") or "")
+    is_token_2022 = owner == TOKEN_2022_PROGRAM_ID
+    risky_extensions: list[str] = []
+    exts = parsed_info.get("extensions") or []
+    if isinstance(exts, list):
+        for ext_item in exts:
+            if not isinstance(ext_item, dict):
+                continue
+            ext_name = str(ext_item.get("extension") or "")
+            st = ext_item.get("state") if isinstance(ext_item.get("state"), dict) else {}
+            if ext_name == "permanentDelegate":
+                if st.get("delegate"):
+                    risky_extensions.append("permanentDelegate")
+            elif ext_name == "transferFeeConfig":
+                nf_bps = int(((st.get("newerTransferFee") or {}).get("transferFeeBasisPoints") or 0))
+                of_bps = int(((st.get("olderTransferFee") or {}).get("transferFeeBasisPoints") or 0))
+                if nf_bps > 0 or of_bps > 0:
+                    risky_extensions.append("transferFeeConfig")
+            elif ext_name == "transferHook":
+                if st.get("programId"):
+                    risky_extensions.append("transferHook")
     return {
         "ok": True,
         "renounced_mint": mint_auth in (None, ""),
         "renounced_freeze": freeze_auth in (None, ""),
         "supply": ui_supply,
         "decimals": decimals,
+        "is_token_2022": is_token_2022,
+        "risky_extensions": risky_extensions,
     }
 
 
@@ -117,6 +150,7 @@ class SolanaRpcPreChecker:
     def __init__(self):
         self._lock = threading.Lock()
         self._cache: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._cooldown_until: float = 0.0
         self.total_checks = 0
         self.saved_gmgn_rejects = 0
 
@@ -156,6 +190,8 @@ class SolanaRpcPreChecker:
         now_m = time.monotonic()
         cache_k = f"{url}|{mint_c}"
         with self._lock:
+            if now_m < self._cooldown_until:
+                return None
             cached = self._cache.get(cache_k)
             if cached and (now_m - cached[0]) < 180.0:
                 return dict(cached[1])
@@ -163,12 +199,22 @@ class SolanaRpcPreChecker:
         if not self._valid_url(url, check_dns=True):
             return None
 
-        acc_resp = _rpc_post(url, "getAccountInfo", [mint_c, {"encoding": "jsonParsed"}])
+        acc_resp, acc_code = _rpc_post_status(url, "getAccountInfo", [mint_c, {"encoding": "jsonParsed"}])
+        if acc_code == 429:
+            with self._lock:
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + 30.0)
+            logger.warning("[RPC 429] Rate-limited pada %s — cooldown 30s", redact_url(url))
+            return None
         mint_info = parse_mint_account_info(acc_resp)
         if not mint_info.get("ok"):
             return None
 
-        top_resp = _rpc_post(url, "getTokenLargestAccounts", [mint_c])
+        top_resp, top_code = _rpc_post_status(url, "getTokenLargestAccounts", [mint_c])
+        if top_code == 429:
+            with self._lock:
+                self._cooldown_until = max(self._cooldown_until, time.monotonic() + 30.0)
+            logger.warning("[RPC 429] Rate-limited pada %s — cooldown 30s", redact_url(url))
+            return None
         top_info = parse_largest_accounts(top_resp, mint_info.get("supply", 0.0))
 
         reasons: list[str] = []
@@ -176,6 +222,8 @@ class SolanaRpcPreChecker:
             reasons.append("RPC On-Chain: Mint authority BELUM renounced")
         if not mint_info["renounced_freeze"]:
             reasons.append("RPC On-Chain: Freeze authority BELUM renounced")
+        if mint_info.get("risky_extensions"):
+            reasons.append(f"RPC On-Chain: Token-2022 ekstensi berisiko ({', '.join(mint_info['risky_extensions'])})")
         if top_info.get("ok") and top_info.get("top1_pct", 0.0) >= 62.0:
             reasons.append(f"RPC On-Chain: Akun #1/Vault pegang {top_info['top1_pct']:.1f}% supply")
 
@@ -185,6 +233,8 @@ class SolanaRpcPreChecker:
             "reasons": reasons,
             "renounced_mint": mint_info["renounced_mint"],
             "renounced_freeze": mint_info["renounced_freeze"],
+            "is_token_2022": bool(mint_info.get("is_token_2022")),
+            "risky_extensions": list(mint_info.get("risky_extensions") or []),
             "supply": mint_info["supply"],
             "top1_pct": top_info.get("top1_pct", 0.0),
             "top10_non_lp_est_pct": top_info.get("top10_non_lp_est_pct", 0.0),
@@ -194,7 +244,9 @@ class SolanaRpcPreChecker:
             if not result["passed"]:
                 self.saved_gmgn_rejects += 1
             if len(self._cache) > 300:
-                self._cache.clear()
+                self._cache = {k: v for k, v in self._cache.items() if (now_m - v[0]) < 180.0}
+                if len(self._cache) > 300:
+                    self._cache.pop(next(iter(self._cache)), None)
             self._cache[cache_k] = (now_m, dict(result))
         return result
 

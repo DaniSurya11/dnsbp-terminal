@@ -89,5 +89,13 @@ Mark-to-market profit or loss on currently open **Paper Positions** (computed pe
 _Avoid_: Floating PnL
 
 **Live Readiness**:
-A statistical gate (`>=30` closed trades, `PF >= 1.4`, positive closed return, `Max DD <= 25%`) determining whether simulated performance justifies live capital.
+A statistical gate (`>=30` closed trades in V1; expanded V2 OOS target `>=50` closed trades & `>=25` unique CAs, `PF >= 1.4`, positive closed return, `Max DD <= 25%`) determining whether simulated performance justifies live capital.
 _Avoid_: Soak test, scorecard
+
+**Circuit Breaker**:
+An automated risk guard that halts automatic **Paper Position** entries on portfolio max drawdown, incremental UTC daily loss, or consecutive losing exits while keeping open-position monitoring and exits active until manual audit-logged resume.
+_Avoid_: Global stop, kill-switch
+
+**Stale-Price Forced Exit**:
+Time-stop fallback exit when live market prices stay unavailable past the hard cap (`36h` pre-TP1 / `96h` post-TP1), tagged explicitly as an estimated close (`STALE_PRICE_FORCED_EXIT` or `ENTRY_PRICE_FALLBACK`).
+_Avoid_: Normal market close

@@ -26,6 +26,13 @@ mkdir -p "${BACKUP_DIR}"
 chmod 700 "${BACKUP_DIR}"
 
 sqlite3 "${DB_PATH}" ".timeout 15000" ".backup '${OUT_DB}'"
+# Defense-in-depth (F-22): ensure backup archive never retains plaintext secrets in SQLite settings
+sqlite3 "${OUT_DB}" "UPDATE settings SET value='\"\"' WHERE key IN ('solana_rpc_url','telegram_bot_token','discord_webhook_url');"
+REM_SEC="$(sqlite3 "${OUT_DB}" "SELECT COUNT(*) FROM settings WHERE key IN ('solana_rpc_url','telegram_bot_token','discord_webhook_url') AND value != '\"\"' AND value != '';")"
+if [[ "${REM_SEC}" != "0" ]]; then
+    echo "[$(date -u +%FT%TZ)] ERROR: Plaintext secret masih tersisa di backup (${REM_SEC})" >&2
+    exit 1
+fi
 QC="$(sqlite3 "${OUT_DB}" "PRAGMA quick_check;")"
 if [[ "${QC}" != "ok" ]]; then
     echo "[$(date -u +%FT%TZ)] ERROR: PRAGMA quick_check gagal (${QC})" >&2

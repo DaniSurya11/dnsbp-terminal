@@ -9,10 +9,15 @@ data/
 # Secrets, environment files, and private keys
 .env
 .env.*
+.secrets.env
 *.pem
 *.key
 *.crt
 *.p12
+
+# Exported archives (may contain DB/source bundles — F-23)
+*.zip
+*.tar.gz
 
 # Python caches & virtual environments
 __pycache__/

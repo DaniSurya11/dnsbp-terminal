@@ -5,7 +5,7 @@ __DOMAIN__ {
         X-Frame-Options "DENY"
         Referrer-Policy "no-referrer"
         Permissions-Policy "geolocation=(), microphone=(), camera=()"
-        Content-Security-Policy "frame-ancestors 'none'"
+        Content-Security-Policy "default-src 'self'; script-src 'self' 'unsafe-inline' https://s3.tradingview.com; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src 'self' https://fonts.gstatic.com data:; img-src 'self' data: https:; frame-src https://s.tradingview.com https://www.tradingview.com; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'"
         -Server
     }
 

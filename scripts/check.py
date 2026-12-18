@@ -182,11 +182,78 @@ def check_frontend_js_and_routes() -> None:
             res = subprocess.run([node_bin, "--check", tf.name], capture_output=True, text=True)
             if res.returncode != 0:
                 fail(f"Frontend JS syntax error:\n{res.stderr}")
+            # F-26: Lightweight Node VM unit check of fmtBarTime, pollState banner, renderPaperView, applyDeltaPacket
+            vm_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const jsCode = fs.readFileSync(process.argv[1], 'utf8');
+const els = new Map();
+function mkEl(id) {
+  return {
+    id, textContent: '', innerHTML: '', value: '', title: '',
+    style: {}, dataset: {},
+    classList: { _s: new Set(), add(c){this._s.add(c);}, remove(c){this._s.delete(c);}, toggle(c, f){ f ? this._s.add(c) : this._s.delete(c); }, contains(c){return this._s.has(c);} },
+    querySelectorAll(){ return []; }, closest(){ return null; }, getBoundingClientRect(){ return {top: 0}; },
+  };
+}
+['sseDot','feedTxt','connBanner','quotaLabel','quotaTxt','liveDot','pauseBtn','soundBtn','cntSignals','cntArmed','cntPaper','cntWatch','cntHistory','leftBody','sortWrap','globalSearch','sortBy','marqueeTrack','pkLocked','pkEquity','pkPnl','pkPnlPct','pkBestMult','eqLiveBadge'].forEach(k => els.set(k, mkEl(k)));
+const sandbox = {
+  console, Math, Date, Number, String, Boolean, Array, Object, Map, Set, JSON, RegExp, Error, Promise, parseFloat, parseInt, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
+  document: {
+    hidden: false, body: { classList: mkEl('body').classList }, documentElement: { scrollHeight: 1000, clientHeight: 800 },
+    getElementById: (id) => { if (!els.has(id)) els.set(id, mkEl(id)); return els.get(id); },
+    querySelectorAll: () => [],
+    addEventListener: () => {},
+  },
+  window: { addEventListener: () => {}, innerHeight: 800, scrollY: 0, matchMedia: () => ({ matches: true }), innerWidth: 1200 },
+  navigator: {},
+  localStorage: { _m: new Map(), getItem(k){return this._m.get(k)||null;}, setItem(k,v){this._m.set(k, String(v));} },
+  EventSource: function(){ this.close = () => {}; this.readyState = 1; },
+  fetch: async () => ({ ok: false, status: 503, json: async () => ({}) }),
+  setInterval: () => 1, clearInterval: () => {}, setTimeout: () => 1, clearTimeout: () => {}, requestAnimationFrame: () => 1,
+  confirm: () => false, prompt: () => '', alert: () => {},
+};
+sandbox.window.document = sandbox.document;
+vm.createContext(sandbox);
+const testHarness = `
+;(async function() {
+  const tStr = fmtBarTime(1734500000, false);
+  if (!tStr || !tStr.includes(':')) throw new Error('fmtBarTime failed: ' + tStr);
+  STATE = {
+    state_rev: 1, alert_seq: 0, trending_1h: [], signals: [], armed: [], watchlist: [], history: [],
+    manual_audits: {}, paper_audits: {}, logs: [], rate_limit: { used: 0, limit: 10 },
+    price_feed: { source: 'Jupiter', sol_usd: 200 },
+    circuit_breaker: { tripped: true, reasons: ['Daily loss'] },
+    settings: { post_tp1_bep_pct: 3, post_tp1_trailing_mult: 1.55, post_tp1_trailing_pct: 16, slippage_pct: 1.5, gas_fee_usd: 0.35 },
+    analytics: { by_source: [], by_score: [], by_mc_tier: [], exit_breakdown: [] },
+    paper_summary: { starting_budget: 150, available_cash: 114.65, locked_usd: 35, current_equity: 149.65, net_pnl_usd: -0.35, net_pnl_pct: -0.2, best_mult: 1.0, win_rate_pct: 0, wins: 0, losses: 1, closed_count: 85, open_count: 1, total_fees_usd: 0.35, equity_curve: [], live_readiness: { status: 'UNREADY', min_trades: 30, pf_min: 1.4, max_dd_limit: 25 } },
+    paper_trades: [{ id: 9, address: 'TOK1111111111111111111111111111111111111111', symbol: 'TOK', name: 'Token', status: 'OPEN', entry_ts: 1734500000, entry_price: 1.0, entry_mc: 1000000, current_price: 1.2, current_mc: 1200000, peak_price: 1.2, peak_mult: 1.2, initial_usd: 35, remaining_frac: 1.0, realized_usd: 0, sl_price: 0.8, tp1_price: 1.4, tp2_price: 2.0, tp3_price: 3.0, fee_usd: 0.35, trailing_stop_price: 0, events_log: [] }],
+  };
+  CLOSED_PNL_BASELINE = 0;
+  const pHtml = renderPaperView();
+  if (!pHtml.includes('cbAlertBanner') || !pHtml.includes('paperTruncNote') || !pHtml.includes('+$6.65')) {
+    throw new Error('renderPaperView missing CB banner / trunc note / live KPI!');
+  }
+  applyDeltaPacket({ state_rev: 1, rate_limit: { used: 1, limit: 10 }, price_feed: { source: 'Jupiter', sol_usd: 205 }, prices: { TOK1111111111111111111111111111111111111111: { p: 1.3, mc: 1300000 } } });
+  if (Math.abs(STATE.paper_trades[0].current_price - 1.3) > 1e-9) throw new Error('applyDeltaPacket failed');
+  POLL_FAIL_COUNT = 0;
+  await pollState(true);
+  await pollState(true);
+  const b = document.getElementById('connBanner');
+  if (b.style.display !== 'block') throw new Error('pollState failed to display connBanner after 2 errors');
+  return 'OK';
+})()
+`;
+vm.runInContext(jsCode + testHarness, sandbox).then(() => process.exit(0)).catch(err => { console.error(err); process.exit(1); });
+"""
+            vm_res = subprocess.run([node_bin, "-e", vm_script, tf.name], capture_output=True, text=True)
+            if vm_res.returncode != 0:
+                fail(f"Frontend Node VM test failed:\n{vm_res.stderr or vm_res.stdout}")
         finally:
             if os.path.exists(tf.name):
                 os.unlink(tf.name)
     else:
-        print("[CHECK 5/7] Skipping node --check (node not found on PATH)")
+        print("[CHECK 5/7] Skipping node --check & VM test (node not found on PATH)")
 
     srv_src = open(os.path.join(ROOT, "server.py"), encoding="utf-8").read()
     srv_routes = set(re.findall(r'parsed\.path\s*==\s*"(/api/[a-z0-9/_-]+)"', srv_src))

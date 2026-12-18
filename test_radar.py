@@ -31,7 +31,7 @@ from auditor import (
     passes_volume_gate,
     quick_screen_candidate,
 )
-from db import DEFAULT_SETTINGS, MASK_SENTINEL, RadarDB
+from db import DEFAULT_SETTINGS, MASK_SENTINEL, RadarDB, compute_effective_slippage
 from gmgn_client import GmgnClient, RateLimiter, parse_rate_limit_wait
 from live_prices import LivePriceFeed
 from narrative import _is_public_host, evaluate_narrative, parse_ct_watchlist
@@ -320,13 +320,27 @@ def test_anti_duplicate_lifecycle_and_legacy_purge() -> None:
         db.upsert_audit(a_arch)  # background re-scan
         assert db.get_audit(a_arch["address"])["archived"] == 1
 
-        # M5 Regression: Secret masking & preservation
-        db.update_settings({"telegram_bot_token": "12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234", "solana_rpc_url": "https://mainnet.helius-rpc.com/?api-key=secret1234"})
-        pub = db.get_public_settings()
-        assert pub["telegram_bot_token"] == MASK_SENTINEL and pub["telegram_bot_token_set"] is True
-        assert "secret1234" not in pub["solana_rpc_url"]
-        db.update_settings({"telegram_bot_token": MASK_SENTINEL, "mc_min": 300000})
-        assert db.get_settings()["telegram_bot_token"] == "12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"
+        # M5 Regression: Secret env-only resolution, masking, preservation & DB write-lock (F-22)
+        prev_tg = os.environ.get("DNSBP_TELEGRAM_BOT_TOKEN")
+        prev_rpc = os.environ.get("DNSBP_SOLANA_RPC_URL")
+        try:
+            os.environ["DNSBP_TELEGRAM_BOT_TOKEN"] = "12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"
+            os.environ["DNSBP_SOLANA_RPC_URL"] = "https://mainnet.helius-rpc.com/?api-key=secret1234"
+            pub = db.get_public_settings()
+            assert pub["telegram_bot_token"] == MASK_SENTINEL and pub["telegram_bot_token_set"] is True
+            assert pub["telegram_bot_token_source"] == "env"
+            assert "secret1234" not in pub["solana_rpc_url"] and "secret1234" not in pub["solana_rpc_url_hint"]
+            db.update_settings({"telegram_bot_token": MASK_SENTINEL, "mc_min": 300000})
+            assert db.get_settings()["telegram_bot_token"] == "12345678:ABCDEFGHIJKLMNOPQRSTUVWXYZ1234"
+        finally:
+            if prev_tg is None:
+                os.environ.pop("DNSBP_TELEGRAM_BOT_TOKEN", None)
+            else:
+                os.environ["DNSBP_TELEGRAM_BOT_TOKEN"] = prev_tg
+            if prev_rpc is None:
+                os.environ.pop("DNSBP_SOLANA_RPC_URL", None)
+            else:
+                os.environ["DNSBP_SOLANA_RPC_URL"] = prev_rpc
 
     print("[TEST 3] Anti-Duplicate Lifecycle (Entry Siap -> Paper -> Riwayat) & Legacy Purge PASSED")
 
@@ -2482,7 +2496,7 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
         u_moon = db.update_paper_trade_price(pt_moon["id"], pt_moon["tp3_price"] * 1.05, 4_000_000.0, settings=cfg_big, live_liq=100_000.0)
         assert u_moon["status"] == "CLOSED_TP3" and abs(u_moon["fee_usd"] - 0.70) < 1e-6, f"Triple-charged gas: {u_moon['fee_usd']}"
 
-        # Live VPS Fix: Profitable CLOSED_BEP (#18 Punch / #19 TWO) MUST trigger 12h Anti-Revenge Cooldown!
+        # Phase 1 F-08a (ENG-P1-04): Profitable CLOSED_BEP (#28 CLAUDIA / #29 SLEEPCAT) MUST NOT trigger 12h Anti-Revenge!
         ca_bep = "BEP1111111111111111111111111111111111111111"
         a_bep = evaluate_deep_audit(_sample_midcap_info(addr=ca_bep, sym="PUNCH"), _sample_sec(), _sample_holders(), cfg_big)
         db.upsert_audit(a_bep)
@@ -2490,7 +2504,7 @@ def test_v433_full_matt_pocock_bug_fixes() -> None:
         db.update_paper_trade_price(pt_bep["id"], pt_bep["tp1_price"] * 1.02, 1_500_000.0, settings=cfg_big, live_liq=120_000.0)
         u_bep = db.update_paper_trade_price(pt_bep["id"], pt_bep["entry_price"] * 1.02, 1_020_000.0, settings=cfg_big, live_liq=120_000.0)
         assert u_bep["status"] == "CLOSED_BEP" and db._trade_net_pnl(u_bep) > 0
-        assert db.in_revenge_cooldown(ca_bep, 12.0)[0] is True, "Positive-PnL CLOSED_BEP failed to trigger 12h Anti-Revenge!"
+        assert db.in_revenge_cooldown(ca_bep, 12.0)[0] is False, "Positive-PnL CLOSED_BEP should NOT trigger 12h Anti-Revenge (F-08a)!"
 
         # DM-4: close_paper_trade_manual executes at fresh live_price (not stale DB current_price!)
         ca_mc = "MCL1111111111111111111111111111111111111111"
@@ -3206,7 +3220,1052 @@ def test_v434_wave_a_ssot_invariants() -> None:
     print("[TEST 14] V4.3.4 Wave A SSOT Invariants (H1-H4, M8) PASSED")
 
 
+def test_secret_migration_and_env_lock() -> None:
+    """Phase 0 F-22: env-only secret resolution, migration-mode gating, write-lock HTTP 400, & script guards."""
+    import sqlite3
+    import urllib.error
+    import urllib.request
+    from server import verify_env_secrets
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = os.path.join(tmp, "sec_mig.db")
+        rdb = RadarDB(db_path)
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.execute(
+                "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
+                ("solana_rpc_url", json.dumps("https://mainnet.helius-rpc.com/?api-key=legacy1234567890")),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+        env_backup = {
+            k: os.environ.get(k)
+            for k in (
+                "DNSBP_SOLANA_RPC_URL",
+                "DNSBP_TELEGRAM_BOT_TOKEN",
+                "DNSBP_DISCORD_WEBHOOK_URL",
+                "DNSBP_SECRET_MIGRATION_MODE",
+                "DNSBP_LOCK_DB_SECRETS",
+            )
+        }
+        try:
+            for k in env_backup:
+                os.environ.pop(k, None)
+
+            # 1. Normal mode MUST NOT load plaintext secret from DB when env & migration mode are unset
+            assert rdb.find_plaintext_db_secrets() == ["solana_rpc_url"]
+            s_norm = rdb.get_settings()
+            assert s_norm["solana_rpc_url"] == "", f"Normal mode leaked SQLite secret: {s_norm['solana_rpc_url']!r}"
+
+            # 2. Migration mode explicitly permits reading legacy DB secret for copy -> env
+            os.environ["DNSBP_SECRET_MIGRATION_MODE"] = "1"
+            legacy_map = rdb.read_migration_db_secrets()
+            assert legacy_map.get("solana_rpc_url") == "https://mainnet.helius-rpc.com/?api-key=legacy1234567890"
+            assert rdb.get_settings()["solana_rpc_url"] == "https://mainnet.helius-rpc.com/?api-key=legacy1234567890"
+
+            # 3. Copy to env -> scrub DB -> verify DB clean -> disable migration mode
+            os.environ["DNSBP_SOLANA_RPC_URL"] = legacy_map["solana_rpc_url"]
+            scrubbed_cnt = rdb.scrub_db_secrets()
+            assert scrubbed_cnt >= 1
+            assert rdb.find_plaintext_db_secrets() == []
+            os.environ.pop("DNSBP_SECRET_MIGRATION_MODE", None)
+            conn2 = sqlite3.connect(db_path)
+            try:
+                rows = conn2.execute(
+                    "SELECT key, length(value), value FROM settings WHERE key IN ('solana_rpc_url','telegram_bot_token','discord_webhook_url')"
+                ).fetchall()
+            finally:
+                conn2.close()
+            assert all(r[1] == 2 and r[2] == '""' for r in rows), f"DB not scrubbed clean: {rows}"
+            assert rdb.get_settings()["solana_rpc_url"] == "https://mainnet.helius-rpc.com/?api-key=legacy1234567890"
+
+            # 4. Write lock rejects plaintext secret writes to SQLite (raises ValueError & HTTP 400 on /api/settings)
+            lock_failed = False
+            try:
+                rdb.update_settings({"discord_webhook_url": "https://discord.com/api/webhooks/1/abc"})
+            except ValueError:
+                lock_failed = True
+            assert lock_failed, "update_settings allowed writing secret when DNSBP_LOCK_DB_SECRETS is active"
+            assert rdb.find_plaintext_db_secrets() == []
+
+            eng = RadarEngine(db=rdb, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+            srv = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, engine=eng, db=rdb, auth_user="admin", auth_pass="")
+            t = threading.Thread(target=srv.serve_forever, daemon=True)
+            t.start()
+            try:
+                port = srv.server_address[1]
+                req_bad = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/settings",
+                    data=json.dumps({"solana_rpc_url": "https://mainnet.helius-rpc.com/?api-key=newkey999999999"}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                    raise AssertionError("Expected HTTP 400 when writing secret over locked /api/settings")
+                except urllib.error.HTTPError as he:
+                    assert he.code == 400, f"Expected 400, got {he.code}"
+
+                req_ok = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/settings",
+                    data=json.dumps({"solana_rpc_url": MASK_SENTINEL, "mc_min": 310000}).encode(),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req_ok, timeout=5) as resp:
+                    assert resp.status == 200
+                assert rdb.get_settings()["mc_min"] == 310000
+            finally:
+                srv.shutdown()
+                srv.server_close()
+                eng.stop()
+
+            # 5. Fail-closed verify_env_secrets helper checks malformed env or leftover plaintext DB secrets
+            os.environ["DNSBP_SOLANA_RPC_URL"] = "http://insecure-non-https.example"
+            ok_env, errs_env = verify_env_secrets(rdb, require_rpc_env=True)
+            assert not ok_env and errs_env, "verify_env_secrets must reject non-https RPC URL"
+            os.environ["DNSBP_SOLANA_RPC_URL"] = legacy_map["solana_rpc_url"]
+            ok_env2, errs_env2 = verify_env_secrets(rdb, require_rpc_env=True)
+            assert ok_env2 and not errs_env2, f"Expected valid env check, got: {errs_env2}"
+
+            # 6. Static contract check on backup_db.sh, restore_db.sh (--scrub-secrets guard), and .gitignore (*.zip)
+            base_dir = os.path.dirname(os.path.abspath(__file__))
+            bkp_sh = open(os.path.join(base_dir, "deploy", "backup_db.sh"), encoding="utf-8").read()
+            rst_sh = open(os.path.join(base_dir, "deploy", "restore_db.sh"), encoding="utf-8").read()
+            gi = open(os.path.join(base_dir, ".gitignore"), encoding="utf-8").read()
+            assert "solana_rpc_url" in bkp_sh and "telegram_bot_token" in bkp_sh and "discord_webhook_url" in bkp_sh
+            assert "--scrub-secrets" in rst_sh and "solana_rpc_url" in rst_sh
+            assert "*.zip" in gi.splitlines()
+        finally:
+            for k, v in env_backup.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            if hasattr(rdb, "close"):
+                rdb.close()
+
+    print("[TEST 0-SEC] Phase 0 F-22 Secret Management, Env Lock & Backup/Restore Guard PASSED")
+
+
+def test_phase1_safety_cb_and_accounting() -> None:
+    """Phase 1 [TEST 15]: F-08a, F-09 (CB + 5 UTC daily + race/OPEN exit), F-12 (ENG-P1-01/02/P2-06 + 9 V4.3 Acct), F-13, F-15a."""
+    import sqlite3
+    import urllib.error
+    import urllib.request
+
+    # 1. F-08a: Profitable CLOSED_BEP exempt from Anti-Revenge Cooldown; losing BEP/SL/forced stays blocked
+    with tempfile.TemporaryDirectory() as tmp:
+        t0 = 1_760_000_000
+        db = RadarDB(os.path.join(tmp, "f08a.db"), clock_fn=lambda: float(t0))
+        cfg = db.get_settings()
+        ca_win = "BEPW111111111111111111111111111111111111111"
+        ca_loss = "BEPL111111111111111111111111111111111111111"
+        ca_stale = "STAL111111111111111111111111111111111111111"
+        conn = sqlite3.connect(db.db_path)
+        try:
+            conn.execute(
+                "INSERT INTO paper_trades (address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, close_ts, close_reason, last_update_ts, fee_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.8,1.2,1.6,2.0,1,0,0,?,?,?,?)",
+                (ca_win, "BEPW", "Win BEP", "CLOSED_BEP", t0 - 3600, 1.0, 1e6, 1.03, 1.03e6, 1.45, 1.45, 35.0, 0.0, 40.61, t0 - 1200, "Win BEP", t0 - 1200, 1.05),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, close_ts, close_reason, last_update_ts, fee_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.8,1.2,1.6,2.0,0,0,0,?,?,?,?)",
+                (ca_loss, "BEPL", "Loss BEP", "CLOSED_BEP", t0 - 3600, 1.0, 1e6, 0.97, 0.97e6, 1.22, 1.22, 35.0, 0.0, 32.92, t0 - 1200, "Loss BEP", t0 - 1200, 0.70),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, close_ts, close_reason, last_update_ts, fee_usd) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,0.8,1.2,1.6,2.0,0,0,0,?,?,?,?)",
+                (ca_stale, "STAL", "Stale Loss", "STALE_PRICE_FORCED_EXIT", t0 - 140000, 1.0, 1e6, 0.90, 0.9e6, 1.02, 1.02, 35.0, 0.0, 30.0, t0 - 1200, "Stale loss", t0 - 1200, 0.70),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+        in_cd_w, _ = db.in_revenge_cooldown(ca_win, 12.0)
+        assert not in_cd_w, "Winning CLOSED_BEP wrongly triggered Anti-Revenge cooldown!"
+        in_cd_l, _ = db.in_revenge_cooldown(ca_loss, 12.0)
+        assert in_cd_l, "Losing CLOSED_BEP should trigger Anti-Revenge cooldown!"
+        in_cd_s, _ = db.in_revenge_cooldown(ca_stale, 12.0)
+        assert in_cd_s, "Losing STALE_PRICE_FORCED_EXIT should trigger cooldown!"
+        assert not db.get_revenge_cooldown_map([ca_win, ca_loss], 12.0).get(ca_win)
+
+    # 2. F-15a (ENG-P2-07) + F-12 (ENG-P1-01 + ENG-P1-02 missing liquidity) + F-13 manual overrides
+    with tempfile.TemporaryDirectory() as tmp:
+        now_box = [int(time.time())]
+        db = RadarDB(os.path.join(tmp, "f12.db"), clock_fn=lambda: float(now_box[0]))
+        cfg = db.update_settings({"min_liquidity": 30000.0, "auto_paper_trade": True, "sniper_wait_trigger": False})
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        ca_j = "JUPP111111111111111111111111111111111111111"
+        aud_j = evaluate_deep_audit(_sample_midcap_info(addr=ca_j, sym="JUPP", price=1.80, mc=1_800_000.0, liq=100_000.0), _sample_sec(), _sample_holders(), cfg)
+        aud_j["quote_ts"] = now_box[0]
+        eng.price_feed.prices[ca_j] = {"price": 2.0, "mc": 2_000_000.0, "ts": now_box[0], "source": "Jupiter"}
+        orig_fq_j = eng.price_feed.fetch_dexs_quick
+        eng.price_feed.fetch_dexs_quick = lambda _a: {"price": 1.70, "liquidity": 55_000.0, "mc": 1_700_000.0, "vol_1h": 65_000.0}
+        ok_q, lp_q, _lmc_q, lliq_q, _err_q = eng._resolve_live_entry_quote(ca_j, aud_j)
+        eng.price_feed.fetch_dexs_quick = orig_fq_j
+        assert ok_q and abs(lp_q - 2.0) < 1e-9 and lliq_q == 55_000.0, f"ENG-P2-07 overwrote Jupiter quote: {lp_q}"
+
+        # ENG-P1-01: _run_auto_audit must use live quote (not stale audit price) when entering
+        ca_auto = "AUTQ111111111111111111111111111111111111111"
+        eng.client.token_info = lambda _a: _sample_midcap_info(addr=ca_auto, sym="AUTQ", price=1.00, mc=1_000_000.0, liq=100_000.0)
+        eng.client.token_security = lambda _a: _sample_sec()
+        eng.client.token_holders = lambda _a, limit=15: _sample_holders()
+        eng.client.token_kline = lambda *_a, **_kw: []
+        eng.price_feed.prices[ca_auto] = {"price": 1.05, "mc": 1_050_000.0, "liquidity": 100_000.0, "ts": int(time.time()), "dexs_ts": int(time.time())}
+        eng.price_feed.fetch_ohlcv_15m = lambda *_a, **_kw: []
+        eng._run_auto_audit(ca_auto, "smartmoney_buy", cfg)
+        pts_auto = [t for t in db.get_open_paper_trades() if t["address"] == ca_auto]
+        assert pts_auto and pts_auto[0]["entry_price"] > 1.05, f"ENG-P1-01 did not enter off live quote 1.05: {pts_auto}"
+
+        # ENG-P1-02: DexScreener fresh pair omitting "liquidity" key -> Strike-1 blocks TP, Strike-2 exits CLOSED_LP_DRAIN
+        pt_om = pts_auto[0]
+        import live_prices as _lp_mod
+        feed = _lp_mod.LivePriceFeed()
+        ts_dexs_box = [int(time.time()) - 20]
+        feed.prices[ca_auto] = {"price": 1.05, "liquidity": 100_000.0, "dexs_ts": ts_dexs_box[0], "ts": ts_dexs_box[0]}
+        orig_gjs = _lp_mod._get_json_status
+        feed_pair_nolp = [{"baseToken": {"address": ca_auto}, "priceUsd": "1.60", "fdv": 1_600_000.0, "volume": {"h1": 50000}}]
+        def _mock_gjs(url, *_a, **_kw):
+            if "dexscreener.com" in url:
+                return feed_pair_nolp, 200
+            return {ca_auto: {"usdPrice": 1.60}}, 200
+        _lp_mod._get_json_status = _mock_gjs
+        try:
+            eng.price_feed = feed
+            up1 = feed.fetch_batch([ca_auto], force_dexs=True)
+            assert up1[ca_auto].get("dexs_lp_omitted") is True and "liquidity" not in up1[ca_auto]
+            eng._price_tick()
+            after_s1 = next(t for t in db.list_all_paper_trades(limit=20) if t["id"] == pt_om["id"])
+            assert after_s1["status"] == "OPEN" and after_s1["tp1_hit"] == 0, f"Strike-1 omitted LP booked TP: {after_s1}"
+            # Second fresh omitted-LP tick with advancing dexs_ts -> closes CLOSED_LP_DRAIN
+            feed.prices[ca_auto]["dexs_ts"] = int(time.time()) - 5
+            up2 = feed.fetch_batch([ca_auto], force_dexs=True)
+            eng.price_feed.prices[ca_auto]["dexs_ts"] = up2[ca_auto]["dexs_ts"] + 1
+            eng._price_tick()
+            after_s2 = next(t for t in db.list_all_paper_trades(limit=20) if t["id"] == pt_om["id"])
+            assert after_s2["status"] == "CLOSED_LP_DRAIN", f"Strike-2 omitted LP did not exit CLOSED_LP_DRAIN: {after_s2}"
+        finally:
+            _lp_mod._get_json_status = orig_gjs
+
+        # F-13: close_manual_paper_trade refreshes stale price cache & open_manual_paper_trade rejects EXPIRED > 30m
+        ca_man = "MANP111111111111111111111111111111111111111"
+        aud_m = evaluate_deep_audit(_sample_midcap_info(addr=ca_man, sym="MANP", price=1.0, mc=1_000_000.0, liq=90_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(aud_m)
+        pt_m = db.open_paper_trade(aud_m, cfg, live_price=1.0, live_mc=1_000_000.0, live_liq=90_000.0, is_auto=False)
+        assert pt_m is not None
+        eng.price_feed.prices[ca_man] = {"price": 0.90, "mc": 900_000.0, "ts": int(time.time()) - 7200}
+        ref_called = [0]
+        def _ref_m(_addr):
+            ref_called[0] += 1
+            return {"price": 1.25, "mc": 1_250_000.0, "liquidity": 95_000.0}
+        eng.price_feed.fetch_dexs_quick = _ref_m
+        ok_cm, pay_cm = eng.close_manual_paper_trade(int(pt_m["id"]))
+        assert ok_cm and ref_called[0] == 1 and abs(pay_cm["trade"]["current_price"] - 1.25) < 1e-6, f"Manual close used stale cache: {pay_cm}"
+
+        ca_exp = "EXPD111111111111111111111111111111111111111"
+        aud_e = evaluate_deep_audit(_sample_midcap_info(addr=ca_exp, sym="EXPD", price=1.0, mc=1_000_000.0, liq=90_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(aud_e)
+        db.expire_audit(ca_exp, "Kedaluwarsa lama")
+        conn_e = sqlite3.connect(db.db_path)
+        try:
+            conn_e.execute("UPDATE audits SET updated_ts = ? WHERE address = ?", (now_box[0] - 2400, ca_exp))
+            conn_e.commit()
+        finally:
+            conn_e.close()
+        ok_om, pay_om = eng.open_manual_paper_trade(ca_exp)
+        assert not ok_om and "30 menit" in pay_om["error"], f"Manual open allowed >30m EXPIRED: {pay_om}"
+
+    # 3. V4.3 Forced Exit Accounting Integrity — All 9 Mandatory Tests (#1..#9) + Restart & <36h & 503 Lifecycle
+    with tempfile.TemporaryDirectory() as tmp:
+        now_box = [1_760_200_000]
+        db_a = RadarDB(os.path.join(tmp, "acct.db"), clock_fn=lambda: float(now_box[0]))
+        cfg_a = db_a.update_settings({"paper_starting_budget": 150.0, "slippage_pct": 1.5, "dynamic_slippage": True, "gas_fee_usd": 0.35, "time_stop_hours": 12.0})
+        conn_a = sqlite3.connect(db_a.db_path)
+        try:
+            base_cols = "(id, address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, last_update_ts, fee_usd, entry_liq, last_valid_price, last_valid_price_ts, events_json)"
+            t_old = now_box[0] - 37 * 3600
+            t0_v = now_box[0] - 36 * 3600
+            # id=1 Case A normal
+            conn_a.execute(f"INSERT INTO paper_trades {base_cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (1, "CA01"*11, "C1", "C1", "OPEN", t_old, 0.0010, 1e6, 0.0020, 2e6, 0.0020, 2.0, 35.0, 1.0, 0.0, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, t0_v, 0.35, 100000.0, 0.0020, t0_v, "[]"))
+            # id=2 Case B corrupted cur_p=0, last_valid_price=0, only ENTRY event
+            ev_b = json.dumps([{"ts": t_old, "type": "ENTRY", "price": 0.0010, "mult": 1.0, "text": "ENTRY"}])
+            conn_a.execute(f"INSERT INTO paper_trades {base_cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (2, "CA02"*11, "C2", "C2", "OPEN", t_old, 0.0010, 1e6, 0.0, 0.0, 0.0010, 1.0, 35.0, 1.0, 0.0, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, t0_v, 0.35, 100000.0, 0.0, t0_v, ev_b))
+            # id=3 Case C never received valid price
+            conn_a.execute(f"INSERT INTO paper_trades {base_cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (3, "CA03"*11, "C3", "C3", "OPEN", t_old, 0.0015, 1e6, 0.0015, 1e6, 0.0015, 1.0, 35.0, 1.0, 0.0, 0.0012, 0.0021, 0.003, 0.0045, 0, 0, 0, t_old, 0.35, 100000.0, 0.0, 0, "[]"))
+            # id=4 Case A corrupted cur_p=0 recovered from last_valid_price=0.0025
+            conn_a.execute(f"INSERT INTO paper_trades {base_cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (4, "CA04"*11, "C4", "C4", "OPEN", t_old, 0.0010, 1e6, 0.0, 0.0, 0.0025, 2.5, 40.0, 1.0, 0.0, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, t0_v, 0.35, 100000.0, 0.0025, t0_v, "[]"))
+            # id=5 Case A post-TP1 (rem=0.50, prior_realized=25.0)
+            conn_a.execute(f"INSERT INTO paper_trades {base_cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (5, "CA05"*11, "C5", "C5", "OPEN", t_old, 0.0010, 1e6, 0.0015, 1.5e6, 0.0015, 1.5, 35.0, 0.50, 25.0, 0.00103, 0.0014, 0.002, 0.003, 1, 0, 0, t0_v, 0.70, 100000.0, 0.0015, t0_v, "[]"))
+            conn_a.commit()
+        finally:
+            conn_a.close()
+
+        # Test #1 & #4 (id=1)
+        r1 = db_a.close_stale_forced_exit(1, cfg_a)
+        assert r1 and r1["status"] == "STALE_PRICE_FORCED_EXIT" and r1["exit_price_source"] == "LAST_VALID_PRICE"
+        assert r1["is_estimated_exit"] == 1 and abs(r1["current_price"] - 0.0020) < 1e-9 and r1["realized_usd"] > 65.0
+        s1_exp = compute_effective_slippage(1.5, 35.0 * 1.0 * 2.0, 100000.0, dynamic=True)
+        assert abs(r1["realized_usd"] - (35.0 * 1.0 * (0.0020 * (1.0 - s1_exp) / 0.0010))) < 1e-6
+
+        # Test #2 (id=2 Case B)
+        r2 = db_a.close_stale_forced_exit(2, cfg_a)
+        assert r2 and r2["status"] == "ENTRY_PRICE_FALLBACK" and r2["exit_fallback_reason"] == "LAST_PRICE_VALUE_UNAVAILABLE"
+        assert abs(r2["current_price"] - 0.0010) < 1e-9 and r2["last_valid_price"] == 0.0 and r2["is_estimated_exit"] == 1
+
+        # Test #3 (id=3 Case C)
+        r3 = db_a.close_stale_forced_exit(3, cfg_a)
+        assert r3 and r3["status"] == "ENTRY_PRICE_FALLBACK" and r3["exit_fallback_reason"] == "NO_VALID_PRICE_RECORDED"
+        assert r3["last_valid_price_ts"] == 0 and r3["price_staleness_sec"] >= 37 * 3600
+
+        # Test #4 (id=4 recovered cur_p=0 & id=5 post-TP1 V4.1)
+        r4 = db_a.close_stale_forced_exit(4, cfg_a)
+        assert r4 and r4["status"] == "STALE_PRICE_FORCED_EXIT" and abs(r4["current_price"] - 0.0025) < 1e-9
+        s4_exp = compute_effective_slippage(1.5, 40.0 * 1.0 * 2.5, 100000.0, dynamic=True)
+        assert abs(r4["realized_usd"] - (40.0 * 1.0 * (0.0025 * (1.0 - s4_exp) / 0.0010))) < 1e-6
+
+        r5 = db_a.close_stale_forced_exit(5, cfg_a)
+        assert r5 and r5["status"] == "STALE_PRICE_FORCED_EXIT" and abs(r5["current_price"] - 0.0015) < 1e-9
+        s5_exp = compute_effective_slippage(1.5, 35.0 * 0.50 * 1.5, 100000.0, dynamic=True)
+        exp_delta5 = 35.0 * 0.50 * (0.0015 * (1.0 - s5_exp) / 0.0010)
+        assert abs((r5["realized_usd"] - 25.0) - exp_delta5) < 1e-6
+
+        # Test #8 (idempotency 2nd call) & Test #9 (fee_usd exact 1x gas_fee) & Test #5 (manual _trade_net_pnl)
+        assert db_a.close_stale_forced_exit(5, cfg_a) is None
+        assert abs(r1["fee_usd"] - 0.70) < 1e-6 and abs(r5["fee_usd"] - 1.05) < 1e-6
+        for row_chk in (r1, r2, r3, r4, r5):
+            assert row_chk["remaining_frac"] == 0.0
+            manual_net = row_chk["realized_usd"] - row_chk["initial_usd"] - row_chk["fee_usd"]
+            assert abs(db_a._trade_net_pnl(row_chk) - manual_net) < 1e-9
+
+    # Test #6 (V4.2 exact raw fixture) & Test #7 (FER SQL vs Python parity)
+    with tempfile.TemporaryDirectory() as tmp:
+        db_sum = RadarDB(os.path.join(tmp, "sum.db"), clock_fn=lambda: 1_760_300_000.0)
+        cfg_s = db_sum.update_settings({"paper_starting_budget": 150.0})
+        conn_s = sqlite3.connect(db_sum.db_path)
+        try:
+            cols = "(id, address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, close_ts, last_update_ts, fee_usd)"
+            ts_base = 1_760_290_000
+            rows_seed = [
+                (1, "S1"*22, "S1", "S1", "CLOSED_TP3", ts_base - 5000, 0.0010, 1e6, 0.0030, 3e6, 0.0030, 3.0, 35.0, 0.0, 46.05, 0.0008, 0.0014, 0.002, 0.003, 1, 1, 1, ts_base - 1000, ts_base - 1000, 1.05),
+                (2, "S2"*22, "S2", "S2", "CLOSED_SL", ts_base - 5000, 0.0010, 1e6, 0.0008, 8e5, 0.00102, 1.02, 35.0, 0.0, 30.70, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, ts_base - 900, ts_base - 900, 0.70),
+                (3, "S3"*22, "S3", "S3", "STALE_PRICE_FORCED_EXIT", ts_base - 5000, 0.0010, 1e6, 0.0012, 1.2e6, 0.0012, 1.2, 35.0, 0.0, 38.70, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, ts_base - 800, ts_base - 800, 0.70),
+                (4, "S4"*22, "S4", "S4", "ENTRY_PRICE_FALLBACK", ts_base - 5000, 0.0010, 1e6, 0.0010, 1e6, 0.0010, 1.0, 35.0, 0.0, 34.475, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, ts_base - 700, ts_base - 700, 0.70),
+                (5, "S5"*22, "S5", "S5", "OPEN", ts_base - 500, 0.0010, 1e6, 0.00095, 9.5e5, 0.0010, 1.0, 35.0, 1.0, 0.0, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, 0, ts_base, 0.35),
+            ]
+            for rw in rows_seed:
+                conn_s.execute(f"INSERT INTO paper_trades {cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rw)
+            conn_s.commit()
+        finally:
+            conn_s.close()
+        summ = db_sum.paper_summary(cfg_s)
+        all_t = db_sum.list_all_paper_trades(limit=None)
+        closed_u = [t for t in all_t if t["status"] != "OPEN"]
+        canon_closed = sum(db_sum._trade_net_pnl(t) for t in closed_u)
+        exp_fees = sum(float(t["fee_usd"]) for t in all_t)
+        assert summ["closed_count"] == 4
+        assert summ["normal_closed_count"] + summ["stale_forced_exit_count"] + summ["entry_fallback_exit_count"] == 4
+        bucket_sum = summ["normal_closed_net_pnl_usd"] + summ["stale_forced_exit_net_pnl_usd"] + summ["entry_fallback_exit_net_pnl_usd"]
+        assert abs(bucket_sum - canon_closed) < 1e-4 and abs(canon_closed - 6.775) < 1e-6
+        assert abs(summ["total_fees_usd"] - exp_fees) < 1e-6 and abs(summ["total_fees_usd"] - 3.50) < 1e-6
+        assert abs(summ["net_pnl_usd"] - 4.675) < 0.015 and abs((summ["current_equity"] - summ["starting_budget"]) - summ["net_pnl_usd"]) < 0.02
+
+        # Test #7 FER parity (SQL vs Python _trade_net_pnl; OPEN excluded; double-match LP_DRAIN + peak<1.05 counted 1x)
+        conn_s2 = sqlite3.connect(db_sum.db_path)
+        try:
+            conn_s2.execute(f"INSERT INTO paper_trades {cols} VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (6, "S6"*22, "S6", "S6", "CLOSED_LP_DRAIN", ts_base - 4000, 0.0010, 1e6, 0.0002, 2e5, 0.00101, 1.01, 35.0, 0.0, 5.0, 0.0008, 0.0014, 0.002, 0.003, 0, 0, 0, ts_base - 500, ts_base - 500, 0.70))
+            conn_s2.commit()
+        finally:
+            conn_s2.close()
+        fer_info = db_sum.compute_fer()
+        py_fer_ids = {t["id"] for t in db_sum.list_all_paper_trades(limit=None) if t["status"] != "OPEN" and (t["status"] == "CLOSED_LP_DRAIN" or (float(t.get("peak_mult") or 1.0) < 1.05 and db_sum._trade_net_pnl(t) < 0.0))}
+        assert fer_info["denominator"] == 5 and fer_info["numerator"] == len(py_fer_ids) == 3, f"FER mismatch: {fer_info} vs {py_fer_ids}"
+
+    # 4. F-09 Circuit Breaker: Persistent HWM, 5 UTC Daily Loss tests, Streak, Single Atomic Gate, OPEN Active, 503/Restart/Race
+    with tempfile.TemporaryDirectory() as tmp:
+        # Day 1 = 2026-10-15 00:00:00 UTC (epoch divisible by 86400)
+        day1_00 = (1_792_022_400 // 86400) * 86400
+        clk = [float(day1_00 + 3600)]  # Day1 01:00 UTC
+        db_cb = RadarDB(os.path.join(tmp, "cb.db"), clock_fn=lambda: clk[0])
+        cfg_cb = db_cb.update_settings({
+            "paper_starting_budget": 150.0,
+            "cb_max_drawdown_pct": 25.0,
+            "cb_daily_loss_usd": 25.0,
+            "cb_max_loss_streak": 4,
+            "cb_streak_pause_hours": 12.0,
+            "scout_size_usd": 35.0,
+            "max_open_paper": 4,
+            "equal_risk_sizing": False,
+        })
+        # Test Daily #1: Yesterday's old OPEN position (-$8.00 loss incurred yesterday) rolled over at 00:00 UTC -> today's Daily PnL == $0.00
+        ca_yest = "YEST111111111111111111111111111111111111111"
+        conn_cb = sqlite3.connect(db_cb.db_path)
+        try:
+            conn_cb.execute(
+                "INSERT INTO paper_trades (id, address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, last_update_ts, fee_usd, entry_liq) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (10, ca_yest, "YEST", "Yest", "OPEN", day1_00 - 7200, 1.0, 1e6, 0.78142857, 7.8e5, 1.0, 1.0, 35.0, 1.0, 0.0, 0.50, 1.4, 2.0, 3.0, 0, 0, 0, int(clk[0]), 0.35, 100000.0),
+            )
+            conn_cb.commit()
+        finally:
+            conn_cb.close()
+        cb1 = db_cb.get_circuit_breaker_state(cfg_cb)
+        assert abs(cb1["daily_pnl_utc"]) < 0.02 and not cb1["daily_tripped"], f"Old loss dragged into Day1: {cb1}"
+
+        # Test Daily #2: Same yesterday position drops further today to -$16 -> today's contribution == -$8.00
+        db_cb.update_paper_trade_price(10, 0.55285714, 5.5e5, live_liq=100_000.0, settings=cfg_cb)
+        cb2 = db_cb.get_circuit_breaker_state(cfg_cb)
+        assert abs(cb2["daily_pnl_utc"] - (-8.0)) < 0.05 and not cb2["daily_tripped"], f"Daily delta wrong: {cb2}"
+
+        # Test Daily #3: Open new position today losing -$18 -> total -$26 <= -$25 -> TRIP!
+        ca_new = "NEWD111111111111111111111111111111111111111"
+        conn_cb2 = sqlite3.connect(db_cb.db_path)
+        try:
+            conn_cb2.execute(
+                "INSERT INTO paper_trades (id, address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, last_update_ts, fee_usd, entry_liq) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (11, ca_new, "NEWD", "New", "OPEN", day1_00 + 3600, 1.0, 1e6, 0.49571429, 4.95e5, 1.0, 1.0, 35.0, 1.0, 0.0, 0.20, 1.4, 2.0, 3.0, 0, 0, 0, int(clk[0]), 0.35, 100000.0),
+            )
+            conn_cb2.commit()
+        finally:
+            conn_cb2.close()
+        cb3 = db_cb.get_circuit_breaker_state(cfg_cb)
+        assert cb3["daily_tripped"] and cb3["tripped"], f"Expected Daily Loss TRIP around -$26: {cb3}"
+
+        # Atomic auto-entry blocked (both direct open_paper_trade & _run_auto_audit/_sniper_tick); OPEN monitoring still closes TP/SL!
+        ca_blk = "CBBK111111111111111111111111111111111111111"
+        aud_blk = evaluate_deep_audit(_sample_midcap_info(addr=ca_blk, sym="CBBK", price=1.0, mc=1_000_000.0, liq=100_000.0), _sample_sec(), _sample_holders(), cfg_cb)
+        db_cb.upsert_audit(aud_blk)
+        assert db_cb.open_paper_trade(aud_blk, cfg_cb, live_price=1.0, live_mc=1_000_000.0, live_liq=100_000.0, is_auto=True) is None
+        assert "Circuit Breaker" in db_cb.last_paper_error
+        # While CB is tripped, OPEN trade #11 hits TP1 at 1.45 -> STILL monitored & TP1 books!
+        upd_open = db_cb.update_paper_trade_price(11, 1.45, 1_450_000.0, live_liq=100_000.0, settings=cfg_cb)
+        assert upd_open and upd_open["tp1_hit"] == 1 and upd_open["realized_usd"] > 20.0, "CB blocked OPEN trade management!"
+
+        # Test Daily #4: Old position #10 closes today for net -$10.50 -> only -$2.50 delta realized today (no double count of yesterday's -$8)
+        db_cb.close_paper_trade_manual(10, settings=cfg_cb, live_liq=100_000.0, live_price=0.7205, live_mc=720_500.0)
+        cb4 = db_cb.get_circuit_breaker_state(cfg_cb)
+        # Verify #10 close contributes approx -(actual_loss - 8.0), NOT -(actual_loss)
+        row10 = next(t for t in db_cb.list_all_paper_trades(limit=20) if t["id"] == 10)
+        net10 = db_cb._trade_net_pnl(row10)
+        net11 = db_cb._trade_net_pnl(next(t for t in db_cb.list_all_paper_trades(limit=20) if t["id"] == 11))
+        assert abs(cb4["daily_pnl_utc"] - ((net10 - (-8.0)) + net11)) < 0.05
+
+        # Test Daily #5: Manual resume at 14:00 UTC same day MUST NOT clear Daily Loss; resets only at 00:00:05 UTC next day!
+        clk[0] = float(day1_00 + 14 * 3600)
+        # Ensure daily loss is tripped today by closing #11 + realizing a Day-1 loss on #12
+        db_cb.close_paper_trade_manual(11, settings=cfg_cb, live_liq=100_000.0, live_price=0.45, live_mc=450_000.0)
+        ca_d5 = "DAY5111111111111111111111111111111111111111"
+        conn_cb3 = sqlite3.connect(db_cb.db_path)
+        try:
+            conn_cb3.execute(
+                "INSERT INTO paper_trades (id, address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, close_ts, last_update_ts, fee_usd) VALUES (12,?,'D5','D5','CLOSED_SL',?,1.0,1e6,0.1,1e5,1.0,1.0,35.0,0.0,5.0,0.8,1.4,2.0,3.0,0,0,0,?,?,0.70)",
+                (ca_d5, day1_00 + 7200, int(clk[0]) - 60, int(clk[0]) - 60),
+            )
+            conn_cb3.commit()
+        finally:
+            conn_cb3.close()
+        assert db_cb.get_circuit_breaker_state(cfg_cb)["daily_tripped"]
+        db_cb.resume_circuit_breaker(reason="Operator check 14:00 UTC", mode="all")
+        assert db_cb.get_circuit_breaker_state(cfg_cb)["daily_tripped"], "Manual resume wrongly erased same-day UTC Daily Loss!"
+        assert db_cb.open_paper_trade(aud_blk, cfg_cb, live_price=1.0, live_mc=1_000_000.0, live_liq=100_000.0, is_auto=True) is None
+        clk[0] = float(day1_00 + 86400 + 5)  # 00:00:05 UTC Day 2!
+        cb_day2 = db_cb.get_circuit_breaker_state(cfg_cb)
+        assert not cb_day2["daily_tripped"] and abs(cb_day2["daily_pnl_utc"]) < 1e-6, f"Daily loss failed UTC midnight reset: {cb_day2}"
+
+        # HWM survives restart & 2-thread race cannot double-open past max_open or CB limit
+        db_cb2 = RadarDB(db_cb.db_path, clock_fn=lambda: clk[0])
+        assert abs(db_cb2.get_circuit_breaker_state(cfg_cb)["hwm_equity"] - db_cb.get_circuit_breaker_state(cfg_cb)["hwm_equity"]) < 1e-6
+        db_cb2.update_settings({"max_open_paper": 1})
+        cfg_race = db_cb2.get_settings()
+        ca_r1 = "RC11111111111111111111111111111111111111111"
+        ca_r2 = "RC222222222222222222222222222222222222222"
+        a_r1 = evaluate_deep_audit(_sample_midcap_info(addr=ca_r1, sym="RC1", price=1.0, mc=1e6, liq=100_000.0), _sample_sec(), _sample_holders(), cfg_race)
+        a_r2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_r2, sym="RC2", price=1.0, mc=1e6, liq=100_000.0), _sample_sec(), _sample_holders(), cfg_race)
+        db_cb2.upsert_audit(a_r1); db_cb2.upsert_audit(a_r2)
+        res_race: list[Any] = []
+        bar = threading.Barrier(2)
+        def _race_w(aud_x):
+            bar.wait(timeout=3)
+            res_race.append(db_cb2.open_paper_trade(aud_x, cfg_race, live_price=1.0, live_mc=1e6, live_liq=100_000.0, is_auto=True))
+        t1 = threading.Thread(target=_race_w, args=(a_r1,)); t2 = threading.Thread(target=_race_w, args=(a_r2,))
+        t1.start(); t2.start(); t1.join(5); t2.join(5)
+        assert sum(1 for x in res_race if x is not None) == 1, f"Atomic race gate allowed >1 open: {res_race}"
+
+        # Forced Exit via _lifecycle_tick: <36h must stay OPEN when feed=503/{}, >=36h closes Case A across restart!
+        db_f = RadarDB(os.path.join(tmp, "lc_forced.db"))
+        cfg_f = db_f.update_settings({"paper_starting_budget": 150.0, "time_stop_hours": 12.0})
+        ca_lc1 = "LCF1111111111111111111111111111111111111111"
+        ca_lc2 = "LCF2222222222222222222222222222222222222222"
+        a_lc1 = evaluate_deep_audit(_sample_midcap_info(addr=ca_lc1, sym="LCF1", price=0.001, mc=1e6, liq=100_000.0), _sample_sec(), _sample_holders(), cfg_f)
+        a_lc2 = evaluate_deep_audit(_sample_midcap_info(addr=ca_lc2, sym="LCF2", price=0.001, mc=1e6, liq=100_000.0), _sample_sec(), _sample_holders(), cfg_f)
+        db_f.upsert_audit(a_lc1); db_f.upsert_audit(a_lc2)
+        p1 = db_f.open_paper_trade(a_lc1, cfg_f, live_price=0.001, live_mc=1e6, live_liq=100_000.0, is_auto=False)
+        p2 = db_f.open_paper_trade(a_lc2, cfg_f, live_price=0.001, live_mc=1e6, live_liq=100_000.0, is_auto=False)
+        assert p1 and p2
+        now_w = int(time.time())
+        db_f.update_paper_trade_price(int(p1["id"]), 0.0012, 1.2e6, live_liq=100_000.0, settings=cfg_f)
+        db_f.update_paper_trade_price(int(p2["id"]), 0.0012, 1.2e6, live_liq=100_000.0, settings=cfg_f)
+        conn_f = sqlite3.connect(db_f.db_path)
+        try:
+            conn_f.execute("UPDATE paper_trades SET entry_ts = ? WHERE id = ?", (now_w - 20 * 3600, p1["id"]))
+            conn_f.execute("UPDATE paper_trades SET entry_ts = ?, current_price = 0.0 WHERE id = ?", (now_w - 37 * 3600, p2["id"]))
+            conn_f.commit()
+        finally:
+            conn_f.close()
+        # Simulate worker restart with empty RAM price cache
+        db_f_re = RadarDB(db_f.db_path)
+        eng_f = RadarEngine(db=db_f_re, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        eng_f._lifecycle_tick([], [], db_f_re.get_open_paper_trades(), {}, cfg_f, armed_list=[])
+        rows_after = {r["id"]: r for r in db_f_re.list_all_paper_trades(limit=10)}
+        assert rows_after[p1["id"]]["status"] == "OPEN", "<36h trade forced-closed early!"
+        assert rows_after[p2["id"]]["status"] == "STALE_PRICE_FORCED_EXIT" and abs(rows_after[p2["id"]]["current_price"] - 0.0012) < 1e-9
+
+        # HTTP POST /api/paper/circuit-breaker/resume validation (400 empty reason -> 200 valid reason) + _sniper_tick CB gate
+        db_cb_http = RadarDB(os.path.join(tmp, "cb_http.db"))
+        cfg_ch = db_cb_http.update_settings({"cb_daily_loss_usd": 100.0, "cb_max_drawdown_pct": 10.0, "paper_starting_budget": 150.0})
+        conn_ch = sqlite3.connect(db_cb_http.db_path)
+        try:
+            t_ch = int(time.time())
+            conn_ch.execute(
+                "INSERT INTO paper_trades (id, address, symbol, name, status, entry_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, tp1_hit, tp2_hit, tp3_hit, close_ts, last_update_ts, fee_usd) VALUES (1,'CBHT111111111111111111111111111111111111111','CBH','CBH','CLOSED_SL',?,1.0,1e6,0.5,5e5,1.0,1.0,35.0,0.0,10.0,0.8,1.4,2.0,3.0,0,0,0,?,?,0.70)",
+                (t_ch - 3600, t_ch - 60, t_ch - 60),
+            )
+            conn_ch.commit()
+        finally:
+            conn_ch.close()
+        assert db_cb_http.get_circuit_breaker_state(cfg_ch)["dd_tripped"]
+        eng_ch = RadarEngine(db=db_cb_http, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        srv_ch = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, engine=eng_ch, db=db_cb_http, auth_user="admin", auth_pass="")
+        t_ch_srv = threading.Thread(target=srv_ch.serve_forever, daemon=True)
+        t_ch_srv.start()
+        try:
+            port_ch = srv_ch.server_address[1]
+            req_e = urllib.request.Request(
+                f"http://127.0.0.1:{port_ch}/api/paper/circuit-breaker/resume",
+                data=json.dumps({"reason": "", "mode": "dd"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(req_e, timeout=5)
+                raise AssertionError("Expected HTTP 400 on empty CB resume reason")
+            except urllib.error.HTTPError as he:
+                assert he.code == 400
+            req_ok_cb = urllib.request.Request(
+                f"http://127.0.0.1:{port_ch}/api/paper/circuit-breaker/resume",
+                data=json.dumps({"reason": "DD anchor reset approved", "mode": "dd"}).encode(),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req_ok_cb, timeout=5) as resp_cb:
+                assert resp_cb.status == 200
+                body_cb = json.loads(resp_cb.read().decode("utf-8"))
+                assert body_cb["ok"] and not body_cb["circuit_breaker"]["dd_tripped"]
+        finally:
+            srv_ch.shutdown()
+            srv_ch.server_close()
+            eng_ch.stop()
+
+    print("[TEST 15] V4.3.4 Phase 1 CB, Daily UTC, 9 Accounting V4.3 & P0 Fixes PASSED")
+
+
+def test_phase2_runtime_data_and_sqlite_resilience() -> None:
+    """Phase 2 [TEST 16]: F-14, F-15b, F-16 (5xx/RPC429/Token-2022/redact), F-17, F-18 (persisted strikes), F-19 (headless watchdog/stop), F-20 (heap/CAS), F-21 (safe JSON/peak_ts/WAL)."""
+    import sqlite3
+    import live_prices as _lp_mod
+    import solana_rpc as _rpc_mod
+    from live_prices import LivePriceFeed
+    from net_utils import is_valid_sol_address
+    from solana_rpc import SolanaRpcPreChecker, parse_mint_account_info
+
+    # 1. F-16 NET-P1-05: 5xx multi-chunk abort + zero secret in URL redaction + Token-2022 & RPC 429 cooldown
+    feed = LivePriceFeed()
+    orig_gjs = _lp_mod._get_json_status
+    jup_calls = [0]
+    ds_calls = [0]
+    def _mock_503(url, *_a, **_kw):
+        if "jup.ag" in url:
+            jup_calls[0] += 1
+        elif "dexscreener.com" in url:
+            ds_calls[0] += 1
+        return None, 503
+    _lp_mod._get_json_status = _mock_503
+    try:
+        cas120 = []
+        alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+        for i in range(120):
+            prefix = f"{alphabet[i // 50]}{alphabet[i % 50]}"
+            addr_i = prefix + "1" * 42
+            assert is_valid_sol_address(addr_i)
+            cas120.append(addr_i)
+        feed.fetch_batch(cas120, force_dexs=True)
+        assert jup_calls[0] == 1 and ds_calls[0] == 1, f"503 chunk 1 failed to abort remaining chunks: jup={jup_calls[0]} ds={ds_calls[0]}"
+    finally:
+        _lp_mod._get_json_status = orig_gjs
+
+    from net_utils import redact_url
+    red_u = redact_url("https://mainnet.helius-rpc.com/?api-key=SUPERSECRET999")
+    assert "SUPERSECRET999" not in red_u and "api-key=" in red_u
+
+    # Token-2022 PermanentDelegate + RPC 429 cooldown
+    t22_resp = {
+        "result": {
+            "value": {
+                "owner": "TokenzQdBNbLqP5VEhdkAS6EPFLC1PHnBqCXEpPxuEb",
+                "data": {
+                    "parsed": {
+                        "type": "mint",
+                        "info": {
+                            "mintAuthority": None,
+                            "freezeAuthority": None,
+                            "decimals": 6,
+                            "supply": "1000000000",
+                            "extensions": [{"extension": "permanentDelegate", "state": {"delegate": "SomeBadWallet"}}],
+                        },
+                    }
+                },
+            }
+        }
+    }
+    pm = parse_mint_account_info(t22_resp)
+    assert pm["ok"] and pm["is_token_2022"] and "permanentDelegate" in pm["risky_extensions"]
+
+    rpc = SolanaRpcPreChecker()
+    orig_rpc_post = _rpc_mod._rpc_post_status
+    orig_dns = _rpc_mod.is_public_host
+    _rpc_mod.is_public_host = lambda _h: True
+    rpc_calls = [0]
+    def _mock_rpc_429(*_a, **_kw):
+        rpc_calls[0] += 1
+        return None, 429
+    _rpc_mod._rpc_post_status = _mock_rpc_429
+    try:
+        assert rpc.check_token("https://mainnet.helius-rpc.com/?api-key=k1234", "RPK1111111111111111111111111111111111111111") is None
+        assert rpc.check_token("https://mainnet.helius-rpc.com/?api-key=k1234", "RPK2111111111111111111111111111111111111111") is None
+        assert rpc_calls[0] == 1, f"RPC 429 cooldown did not stop 2nd call: {rpc_calls[0]}"
+    finally:
+        _rpc_mod._rpc_post_status = orig_rpc_post
+        _rpc_mod.is_public_host = orig_dns
+
+    # 2. F-17: None bundler/dev_hold gives +0 bonus (-18 vs explicit 0.0); _fetch_hot_searches does NOT fake cre_cnt=0
+    info_zero = _sample_midcap_info(mc=1_800_000.0, liq=150_000.0)
+    info_none = _sample_midcap_info(mc=1_800_000.0, liq=150_000.0)
+    info_none["stat"].pop("top_bundler_trader_percentage", None)
+    info_none["stat"].pop("dev_team_hold_rate", None)
+    h_mod = _sample_holders()
+    for hi in range(3):
+        h_mod["list"][hi]["is_transfer"] = True
+        h_mod["list"][hi]["amount_percentage"] = 0.02
+    aud_zero = evaluate_deep_audit(info_zero, _sample_sec(lp_burned=0.92), h_mod, DEFAULT_SETTINGS)
+    aud_none = evaluate_deep_audit(info_none, _sample_sec(lp_burned=0.92), h_mod, DEFAULT_SETTINGS)
+    assert (aud_zero["safety_score"] - aud_none["safety_score"]) == 18, (
+        f"Expected -18 safety diff for missing bundler/dev metrics, got {aud_zero['safety_score']} vs {aud_none['safety_score']}"
+    )
+
+    with tempfile.TemporaryDirectory() as tmp:
+        db = RadarDB(os.path.join(tmp, "p2.db"))
+        cfg = db.get_settings()
+        eng = RadarEngine(db=db, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+
+        # F-14: 0-quota DexScreener pre-filter skips dead vol_1h tokens without spending GMGN token_info call
+        ca_dead = "DEAD111111111111111111111111111111111111111"
+        gmgn_ti_calls = [0]
+        def _count_ti(_a):
+            gmgn_ti_calls[0] += 1
+            return None
+        eng.client.token_info = _count_ti
+        eng.price_feed.prices[ca_dead] = {"price": 1.0, "mc": 500_000.0, "liquidity": 50_000.0, "vol_1h": 400.0, "ts": int(time.time()), "dexs_ts": int(time.time())}
+        eng._run_auto_audit(ca_dead, "trending:24h:midcap", cfg)
+        assert gmgn_ti_calls[0] == 0, f"Dead DexS cache burned GMGN token_info call: {gmgn_ti_calls[0]}"
+
+        # F-17 hot_search omits cre_cnt -> passes None (not 0) and passes real cre_cnt when provided (80 -> rejected!)
+        enq_cands = []
+        orig_enq = eng._enqueue_candidate
+        eng._enqueue_candidate = lambda addr, tag, cand, s, **kw: enq_cands.append((addr, cand)) or True
+        ca_hs1 = "HS11111111111111111111111111111111111111111"
+        ca_hs2 = "HS22222222222222222222222222222222222222222"
+        eng.client.market_hot_searches = lambda *_a, **_kw: [{"tokens": [
+            {"address": ca_hs1, "symbol": "HS1", "price": 1.0, "market_cap": 600_000, "liquidity": 60_000, "volume_1h": 30_000, "holder_count": 1000},
+            {"address": ca_hs2, "symbol": "HS2", "price": 1.0, "market_cap": 600_000, "liquidity": 60_000, "volume_1h": 30_000, "holder_count": 1000, "creator_created_count": 80},
+        ]}]
+        eng._fetch_hot_searches("1h", 250_000, 15_000_000, cfg)
+        eng._enqueue_candidate = orig_enq
+        assert enq_cands[0][1]["creator_created_count"] is None
+        assert enq_cands[1][1]["creator_created_count"] == 80
+
+        # F-15b: _sniper_tick refuses 3-hour stale stored_k15 when Gecko OHLCV returns []
+        ca_sn = "SN15111111111111111111111111111111111111111"
+        aud_sn = evaluate_deep_audit(
+            _sample_midcap_info(addr=ca_sn, sym="SN15", price=1.0, mc=1_000_000.0, liq=100_000.0),
+            _sample_sec(), _sample_holders(), cfg,
+            kline_15m_data=_make_candles_15m("up", base=0.9, n=48),
+        )
+        aud_sn["verdict"] = "SCOUT_PASS"; aud_sn["entry_stage"] = "ARMED"; aud_sn["quote_ts"] = int(time.time()) - 3 * 3600
+        db.upsert_audit(aud_sn)
+        conn_sn = sqlite3.connect(db.db_path)
+        try:
+            conn_sn.execute("UPDATE audits SET quote_ts = ?, updated_ts = ? WHERE address = ?", (int(time.time()) - 3 * 3600, int(time.time()) - 3 * 3600, ca_sn))
+            conn_sn.commit()
+        finally:
+            conn_sn.close()
+        eng.price_feed.prices[ca_sn] = {"price": 1.03, "mc": 1_030_000.0, "liquidity": 100_000.0, "chg_5m": 2.5, "buys_5m": 15, "sells_5m": 5, "vol_5m": 6000.0, "ts": int(time.time()), "dexs_ts": int(time.time())}
+        eng.price_feed.fetch_ohlcv_5m = lambda *_a, **_kw: _make_candles_15m("up", base=1.0, n=18)
+        eng.price_feed.fetch_ohlcv_15m = lambda *_a, **_kw: []
+        eng._sniper_tick([db.get_audit(ca_sn)], {ca_sn: 1_000_000.0}, cfg)
+        assert db.get_audit(ca_sn)["entry_stage"] == "ARMED", "F-15b triggered sniper entry from 3h stale stored_k15!"
+
+        # F-20 ENG-P2-01: Heap exact sequence check prevents stale re-pop after pop & lower re-enqueue
+        ca_qa = "QAAA111111111111111111111111111111111111111"
+        ca_qb = "QBBB111111111111111111111111111111111111111"
+        eng._enqueue_candidate(ca_qa, "dexs:midcap", None, cfg, base_prio=50.0, open_addrs=set())
+        eng._enqueue_candidate(ca_qa, "kol_buy:x", None, cfg, base_prio=90.0, open_addrs=set())
+        pop1 = eng._pop_highest_priority()
+        assert pop1 and pop1[0] == ca_qa
+        eng._enqueue_candidate(ca_qa, "dexs:midcap", None, cfg, base_prio=40.0, open_addrs=set())
+        eng._enqueue_candidate(ca_qb, "dexs:midcap", None, cfg, base_prio=45.0, open_addrs=set())
+        pop2 = eng._pop_highest_priority()
+        assert pop2 and pop2[0] == ca_qb, f"ENG-P2-01 popped stale upgraded entry {pop2} before QBBB(45)!"
+
+        # F-20 ENG-P2-02: Concurrent manual_audit upgrade prevents slow _run_auto_audit from expiring SCOUT_PASS via CAS guard
+        ca_cas = "CASS111111111111111111111111111111111111111"
+        aud_w0 = evaluate_deep_audit(_sample_midcap_info(addr=ca_cas, sym="CAS", price=1.0, mc=1e6, vol_1h=10_000.0, vol_5m=300.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(aud_w0)
+        def _slow_dead_info(a):
+            aud_sp = evaluate_deep_audit(_sample_midcap_info(addr=ca_cas, sym="CAS", price=1.0, mc=1e6, liq=120_000.0, vol_1h=70_000.0, vol_5m=6_000.0), _sample_sec(), _sample_holders(), cfg)
+            db.upsert_audit(aud_sp)
+            conn_c = sqlite3.connect(db.db_path)
+            try:
+                conn_c.execute("UPDATE audits SET updated_ts = updated_ts + 10 WHERE address = ?", (ca_cas,))
+                conn_c.commit()
+            finally:
+                conn_c.close()
+            return _sample_midcap_info(addr=ca_cas, sym="CAS", price=1.0, mc=1e6, liq=5_000.0, vol_1h=500.0)
+        eng.client.token_info = _slow_dead_info
+        eng._run_auto_audit(ca_cas, "trending:6h:midcap", cfg)
+        assert db.get_audit(ca_cas)["verdict"] == "SCOUT_PASS", "ENG-P2-02 slow auto audit clobbered newer SCOUT_PASS!"
+
+        # F-21 corrupt JSON resilience + peak_ts + entry_audit_json + WAL checkpoint + F-18 persisted SL strike across restart
+        ca_fk = "JSON111111111111111111111111111111111111111"
+        aud_fk = evaluate_deep_audit(_sample_midcap_info(addr=ca_fk, sym="JOK", price=1.0, mc=1e6, liq=90_000.0), _sample_sec(), _sample_holders(), cfg)
+        db.upsert_audit(aud_fk)
+        conn_j = sqlite3.connect(db.db_path)
+        try:
+            conn_j.execute("UPDATE audits SET detail_json = 'broken{json', reasons_json = '{bad' WHERE address = ?", (ca_fk,))
+            conn_j.commit()
+        finally:
+            conn_j.close()
+        bad_row = db.get_audit(ca_fk)
+        assert bad_row and bad_row["detail"] == {} and bad_row["reasons"] == []
+
+        # F-18 persisted SL strike + peak_ts + entry_audit_json
+        clk_r = [1_760_500_000.0]
+        db_s = RadarDB(os.path.join(tmp, "strikes.db"), clock_fn=lambda: clk_r[0], mono_fn=lambda: clk_r[0])
+        cfg_s = db_s.update_settings({"equal_risk_sizing": False})
+        ca_st = "STRK111111111111111111111111111111111111111"
+        aud_st = evaluate_deep_audit(_sample_midcap_info(addr=ca_st, sym="STRK", price=1.0, mc=1e6, liq=100_000.0), _sample_sec(), _sample_holders(), cfg_s)
+        db_s.upsert_audit(aud_st)
+        pt_s = db_s.open_paper_trade(aud_st, cfg_s, live_price=1.0, live_mc=1e6, live_liq=100_000.0)
+        assert pt_s and int(pt_s.get("peak_ts") or 0) == int(clk_r[0])
+        ej = json.loads(pt_s.get("entry_audit_json") or "{}")
+        assert ej.get("score") == aud_st["score"] and "holders" in ej
+
+        # Strike-1 below SL -> restart DB/Engine -> 1 tick >=6s later MUST immediately close CLOSED_SL!
+        sl_p = float(pt_s["sl_price"])
+        u_s1 = db_s.update_paper_trade_price(int(pt_s["id"]), sl_p * 0.98, 700_000.0, live_liq=100_000.0, settings=cfg_s, sl_min_confirm_sec=6.0)
+        assert u_s1 and u_s1["status"] == "OPEN" and int(u_s1.get("sl_strike_ts") or 0) == int(clk_r[0])
+        clk_r[0] += 8.0
+        db_s_re = RadarDB(db_s.db_path, clock_fn=lambda: clk_r[0], mono_fn=lambda: clk_r[0])
+        u_s2 = db_s_re.update_paper_trade_price(int(pt_s["id"]), sl_p * 0.97, 690_000.0, live_liq=100_000.0, settings=cfg_s, sl_min_confirm_sec=6.0)
+        assert u_s2 and u_s2["status"] == "CLOSED_SL", f"F-18 lost Strike-1 across DB restart: {u_s2}"
+        assert isinstance(db_s_re.wal_checkpoint_passive(), tuple)
+
+        # F-19 Headless watchdog starts & joins cleanly in stop()
+        eng_w = RadarEngine(db=db_s_re, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        eng_w._tick = lambda: None
+        eng_w._price_tick = lambda: None
+        eng_w.start()
+        try:
+            assert eng_w._watchdog_thread is not None and eng_w._watchdog_thread.is_alive()
+            assert eng_w.health_status()["ok"]
+        finally:
+            t_stop0 = time.monotonic()
+            eng_w.stop()
+            assert (time.monotonic() - t_stop0) < 5.0 and not eng_w.running
+        eng.stop()
+
+    print("[TEST 16] V4.3.4 Phase 2 Runtime, Network 5xx/RPC, F-17, F-18 Strikes, F-19 Watchdog, F-20 Heap/CAS & F-21 PASSED")
+
+
+def test_phase3_strategy_ssot_and_experiments() -> None:
+    import glob
+    from auditor import (
+        check_mature_cto_exemption,
+        compute_position_size_usd,
+        compute_post_tp1_trailing_trigger,
+        compute_soft_bep_trigger_pct,
+        evaluate_kill_switches,
+    )
+    from narrative import matches_ct_watchlist, parse_ct_watchlist
+
+    cfg_base = dict(DEFAULT_SETTINGS)
+
+    # 1. F-25a SSOT: kill switches, CT matching, Soft BEP & trailing trigger shared math
+    ct_set = parse_ct_watchlist("$LAURA, So11111111111111111111111111111111111111112")
+    assert matches_ct_watchlist(ct_set, "ANY1111111111111111111111111111111111111111", "$laura") is True
+    assert matches_ct_watchlist(ct_set, "So11111111111111111111111111111111111111112", "OTHER") is True
+    assert compute_soft_bep_trigger_pct(20.0, 1.15) == 9.7
+    assert abs(compute_post_tp1_trailing_trigger(1.55, 1.15, adaptive=False) - 1.55) < 1e-9
+    assert abs(compute_post_tp1_trailing_trigger(1.55, 1.15, adaptive=True) - 1.22) < 1e-9
+    assert abs(compute_post_tp1_trailing_trigger(1.55, 1.40, adaptive=True) - 1.46) < 1e-9
+
+    # 2. Exp A (F-03, F-04, F-05): Early CTO (LAURA/ASSTRA) & CEX transfer_in (PINO) & discovery priority
+    eng_exp = RadarEngine(db=RadarDB(os.path.join(tempfile.gettempdir(), f"p3_prio_{int(time.time()*1000)}.db")), client=GmgnClient())
+    try:
+        p_24h = eng_exp._compute_priority("trending:24h:midcap", {"mc": 4_000_000, "smart": 10, "kol": 1, "visiting": 20})
+        p_1h_early = eng_exp._compute_priority("trending:1h:midcap", {"mc": 450_000, "smart": 10, "kol": 1, "visiting": 20})
+        assert p_1h_early > p_24h + 10.0, f"F-03 failed to prioritize emerging <$1M over 24h trending: {p_1h_early} vs {p_24h}"
+    finally:
+        try:
+            os.remove(eng_exp.db.db_path)
+        except OSError:
+            pass
+
+    # F-04: Early CTO exemption (e.g. LAURA/ASSTRA style $450K MC, 750 holders, $45k LP, 0.05% dev, cre_cnt=80, rug=85%, cto_flag=True)
+    laura_info = _sample_midcap_info(addr="LAUR111111111111111111111111111111111111111", sym="LAURA", mc=450_000.0, liq=45_000.0, holders=750)
+    laura_info["stat"]["creator_created_count"] = 80
+    laura_info["stat"]["dev_team_hold_rate"] = 0.0005
+    laura_info["dev"]["rug_ratio"] = 0.85
+    laura_info["dev"]["cto_flag"] = True
+    aud_l_base = evaluate_deep_audit(laura_info, _sample_sec(lp_burned=0.98), _sample_holders(), cfg_base)
+    assert aud_l_base["verdict"] == "REJECTED"
+    cfg_exp_a = dict(cfg_base, cto_early_exemption=True, cex_transfer_in_exemption=True)
+    aud_l_exp = evaluate_deep_audit(laura_info, _sample_sec(lp_burned=0.98), _sample_holders(), cfg_exp_a)
+    assert aud_l_exp["verdict"] != "REJECTED" and aud_l_exp["detail"]["cto_early_exempt"] is True
+    # Safety check: if dev holds >= 0.5%, early CTO MUST still reject!
+    laura_bad_dev = _sample_midcap_info(addr="LAUB111111111111111111111111111111111111111", sym="LAUB", mc=450_000.0, liq=45_000.0, holders=750)
+    laura_bad_dev["stat"]["creator_created_count"] = 80
+    laura_bad_dev["stat"]["dev_team_hold_rate"] = 0.005
+    laura_bad_dev["dev"]["cto_flag"] = True
+    assert evaluate_deep_audit(laura_bad_dev, _sample_sec(lp_burned=0.98), _sample_holders(), cfg_exp_a)["verdict"] == "REJECTED"
+
+    # F-05: CEX transfer_in context (PINO style: CEX present, 1400 holders, bundler 9%, 7/14 transfer_in)
+    pino_info = _sample_midcap_info(addr="PINO111111111111111111111111111111111111111", sym="PINO", mc=950_000.0, liq=90_000.0, holders=1400)
+    h_pino = _sample_holders(with_cex=True)
+    for row_h in h_pino["list"][2:9]:
+        row_h["transfer_in"] = True
+    aud_p_base = evaluate_deep_audit(pino_info, _sample_sec(), h_pino, cfg_base)
+    aud_p_exp = evaluate_deep_audit(pino_info, _sample_sec(), h_pino, cfg_exp_a)
+    assert aud_p_base["verdict"] == "REJECTED" and aud_p_exp["verdict"] != "REJECTED" and aud_p_exp["detail"]["cex_ti_exempt"] is True
+
+    # 3. Exp B (F-06, F-07): Scoring dedup + stale decay & Watchlist cap 60 + 1x grace extension
+    stale_info = _sample_midcap_info(addr="STAL111111111111111111111111111111111111111", sym="STAL", vol_1h=40_000.0)
+    stale_info["creation_timestamp"] = int(time.time()) - 30 * 3600
+    h_acc = _sample_holders(with_cex=True)
+    for row_h in h_acc["list"][2:8]:
+        row_h["buy_volume_cur"] = 2500.0
+        row_h["sell_volume_cur"] = 200.0
+    aud_s_base = evaluate_deep_audit(stale_info, _sample_sec(), h_acc, cfg_base)
+    aud_s_expb = evaluate_deep_audit(stale_info, _sample_sec(), h_acc, dict(cfg_base, scoring_v2_clean=True))
+    assert aud_s_expb["fuel_score"] < aud_s_base["fuel_score"], f"Exp B failed to remove double-count + stale decay: {aud_s_expb['fuel_score']} vs {aud_s_base['fuel_score']}"
+
+    with tempfile.TemporaryDirectory() as tmp3:
+        db3 = RadarDB(os.path.join(tmp3, "p3.db"))
+        eng3 = RadarEngine(db=db3, client=GmgnClient())
+        try:
+            # Watchlist 1x grace extension when vol_5m >= $1K & buys > sells, capped by hard TTL
+            cfg_wl = dict(cfg_base, watchlist_expire_mins=45.0, watchlist_grace_mins=15.0, max_active_watchlist=3)
+            now3 = int(time.time())
+            a_g = evaluate_deep_audit(_sample_midcap_info(addr="GRAC111111111111111111111111111111111111111", sym="GRAC", vol_1h=10_000.0, vol_5m=300.0), _sample_sec(), _sample_holders(), cfg_wl)
+            a_g["verdict"] = "WATCHLIST"; db3.upsert_audit(a_g)
+            c3 = sqlite3.connect(db3.db_path)
+            try:
+                c3.execute("UPDATE audits SET updated_ts = ? WHERE address = ?", (now3 - 50 * 60, a_g["address"]))
+                c3.commit()
+            finally:
+                c3.close()
+            eng3.price_feed.prices[a_g["address"]] = {
+                "price": 1.0, "mc": 1_000_000.0, "liquidity": 80_000.0,
+                "vol_1h": 2_500.0, "vol_5m": 1_200.0, "buys_5m": 12, "sells_5m": 4,
+                "ts": now3, "dexs_ts": now3,
+            }
+            eng3._lifecycle_tick(db3.list_audits("WATCHLIST"), [], [], {a_g["address"]: 1_000_000.0}, cfg_wl)
+            assert db3.get_audit(a_g["address"])["verdict"] == "WATCHLIST", "1x grace failed on active 5m flow!"
+            # Second tick with grace ALREADY used expires when still below watch vol floor
+            eng3._lifecycle_tick(db3.list_audits("WATCHLIST"), [], [], {a_g["address"]: 1_000_000.0}, cfg_wl)
+            assert db3.get_audit(a_g["address"])["verdict"] == "EXPIRED", "Grace exceeded 1x limit!"
+
+            # Watchlist capacity cap evicts lowest score non-CT row cleanly
+            for idx_w, sc_w in enumerate((62, 64, 71, 74)):
+                ca_w = f"WCAP{idx_w}" + "1" * 38
+                aw = evaluate_deep_audit(_sample_midcap_info(addr=ca_w, sym=f"WC{idx_w}", vol_1h=10_000.0, vol_5m=300.0), _sample_sec(), _sample_holders(), cfg_wl)
+                aw["verdict"] = "WATCHLIST"; aw["score"] = sc_w
+                db3.upsert_audit(aw)
+            eng3._lifecycle_tick(db3.list_audits("WATCHLIST"), [], [], {}, cfg_wl)
+            assert len(db3.list_audits("WATCHLIST")) == 3
+            assert db3.get_audit("WCAP0" + "1" * 38)["verdict"] == "EXPIRED"
+
+            # 4. Exp C (F-02, F-08b, F-10, F-11)
+            cfg_c = dict(
+                cfg_base,
+                soft_bep_mode="net_plus3",
+                adaptive_post_tp1_trailing=True,
+                fee_aware_sizing=True,
+                lp_exposure_cap_pct=0.12,
+                progressive_loss_cooldown=True,
+                ca_max_loss_entries=2,
+            )
+            sz_lp = compute_position_size_usd(35.0, 20.0, 20.0, True, round_trip_cost_pct=4.0, liq_usd=25_000.0, lp_cap_pct=0.12)
+            assert abs(sz_lp - 30.0) < 0.01  # $25k * 0.12% = $30 < $35
+            # F-10a/b + F-02 slippage telemetry
+            a_c3 = evaluate_deep_audit(_sample_midcap_info(addr="EXPC111111111111111111111111111111111111111", sym="EXPC", price=0.0010, mc=500_000.0, liq=50_000.0), _sample_sec(), _sample_holders(), cfg_c)
+            db3.upsert_audit(a_c3)
+            pt_c3 = db3.open_paper_trade(a_c3, cfg_c, live_price=0.0010, live_mc=500_000.0, live_liq=50_000.0)
+            assert pt_c3 and "slip_pct" in pt_c3["events_log"][0] and "slip_usd" in pt_c3["events_log"][0]
+            # Net Soft BEP (+3%) instead of -3%
+            u_sb3 = db3.update_paper_trade_price(pt_c3["id"], pt_c3["entry_price"] * 1.22, 610_000.0, live_liq=50_000.0, settings=cfg_c)
+            assert u_sb3 and abs(u_sb3["sl_price"] - pt_c3["entry_price"] * 1.03) < 1e-9, f"F-10b failed: {u_sb3}"
+            # Adaptive post-TP1 trailing arms at 1.46x (< legacy 1.55x!)
+            u_tp1_c = db3.update_paper_trade_price(pt_c3["id"], pt_c3["entry_price"] * 1.41, 705_000.0, live_liq=55_000.0, settings=cfg_c)
+            assert u_tp1_c["tp1_hit"] == 1 and u_tp1_c["trailing_stop_price"] == 0.0
+            u_trl_c = db3.update_paper_trade_price(pt_c3["id"], pt_c3["entry_price"] * 1.47, 735_000.0, live_liq=55_000.0, settings=cfg_c)
+            assert u_trl_c["trailing_stop_price"] > 0.0 and "slip_pct" in u_trl_c["events_log"][2]
+
+            # F-08b progressive cooldown & per-CA 2-loss cap (JOB stops at 2x, TWO profitable recovery preserved!)
+            ca_job = "JOB2111111111111111111111111111111111111111"
+            now_j = int(time.time())
+            cj = sqlite3.connect(db3.db_path)
+            try:
+                for idx_j in range(2):
+                    cj.execute(
+                        "INSERT INTO paper_trades (address, symbol, name, status, entry_ts, close_ts, entry_price, entry_mc, current_price, current_mc, peak_price, peak_mult, initial_usd, remaining_frac, realized_usd, sl_price, tp1_price, tp2_price, tp3_price, last_update_ts, fee_usd) "
+                        "VALUES (?, 'JOB', 'Job', 'CLOSED_SL', ?, ?, 1.0, 1e6, 0.8, 8e5, 1.0, 1.0, 35.0, 0.0, 26.0, 0.8, 1.4, 2.0, 3.0, ?, 0.7)",
+                        (ca_job, now_j - (40 - idx_j * 10) * 3600, now_j - 30 * 3600, now_j - 30 * 3600),
+                    )
+                cj.commit()
+            finally:
+                cj.close()
+            # 30h elapsed -> legacy 12h would allow re-entry, progressive 48h & 2-loss 72h cap BLOCKS it!
+            assert db3.in_revenge_cooldown(ca_job, 12.0, progressive=False, max_loss_entries=0)[0] is False
+            assert db3.in_revenge_cooldown(ca_job, 12.0, progressive=True, max_loss_entries=2)[0] is True
+        finally:
+            eng3.stop()
+
+    # 5. F-01 stays DEFERRED: zero live wallet signing modules
+    py_files = [os.path.basename(p).lower() for p in glob.glob(os.path.join(os.path.dirname(__file__), "*.py"))]
+    assert not any(k in fn for fn in py_files for k in ("wallet", "signer", "jito"))
+
+    print("[TEST 16.5] V4.3.4 Phase 3 SSOT (F-25a), Exp A/B/C & F-01 DEFERRED PASSED")
+
+
+def test_phase4_http_security_ui_and_docs() -> None:
+    import http.client
+    from threading import Thread
+    from server import RadarHandler, RadarHTTPServer
+
+    # 1. F-25b Sniper Wait message distinguishes Higher-Low vs buy dominance
+    a_w = evaluate_deep_audit(_sample_midcap_info(), _sample_sec(), _sample_holders(), DEFAULT_SETTINGS)
+    now_s = int(time.time())
+    flat_5m = [
+        {"ts": float(now_s - i * 300), "open": 0.99, "high": 1.00, "low": 0.985, "close": 0.995, "volume": 5000.0}
+        for i in range(10, 1, -1)
+    ] + [{"ts": float(now_s - 300), "open": 0.995, "high": 1.00, "low": 0.960, "close": 0.998, "volume": 5000.0}]
+    act_hl, note_hl = evaluate_sniper_trigger(a_w, 0.998, 998_000.0, 90_000.0, 0.4, 14, 5, 5000.0, flat_5m, DEFAULT_SETTINGS, kline_15m=a_w["detail"]["kline_15m"])
+    assert act_hl == "WAIT" and "Higher-Low" in note_hl and "dominasi beli" not in note_hl, f"F-25b message inaccurate: {note_hl}"
+
+    # 2. F-23 Caddyfile CSP hardened
+    caddy_tpl = open(os.path.join(os.path.dirname(__file__), "deploy", "Caddyfile.template"), encoding="utf-8").read()
+    assert "script-src 'self'" in caddy_tpl and "object-src 'none'" in caddy_tpl and "frame-ancestors 'none'" in caddy_tpl
+
+    # 3. F-23 + F-26 HTTP Contracts (float ID 400, settings validation 400, exponential auth lockout, CB resume)
+    with tempfile.TemporaryDirectory() as tmp4:
+        db4 = RadarDB(os.path.join(tmp4, "p4.db"))
+        eng4 = RadarEngine(db=db4, client=GmgnClient(max_calls_per_min=10, priority_extra=4))
+        httpd = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, eng4, db4, auth_user="admin", auth_pass="supersecret42")
+        port = httpd.server_address[1]
+        t_srv = Thread(target=httpd.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            import base64
+            good_auth = "Basic " + base64.b64encode(b"admin:supersecret42").decode()
+            bad_auth = "Basic " + base64.b64encode(b"admin:wrong").decode()
+            hdrs_ok = {
+                "Authorization": good_auth,
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{port}",
+                "Host": f"127.0.0.1:{port}",
+                "X-DNSBP-Req": "1",
+            }
+
+            def _req(method: str, path: str, body_obj: Optional[dict[str, Any]] = None, hdrs: Optional[dict[str, str]] = None) -> tuple[int, dict[str, Any]]:
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    raw_b = json.dumps(body_obj).encode("utf-8") if body_obj is not None else b""
+                    conn.request(method, path, body=raw_b, headers=hdrs or hdrs_ok)
+                    resp = conn.getresponse()
+                    data = json.loads(resp.read().decode("utf-8") or "{}")
+                    return resp.status, data
+                finally:
+                    conn.close()
+
+            # /api/state exposes circuit_breaker dict
+            st, js_st = _req("GET", "/api/state")
+            assert st == 200 and "circuit_breaker" in js_st
+
+            # Float id=1.9 -> HTTP 400 on /api/paper/close
+            st_fl, _ = _req("POST", "/api/paper/close", {"id": 1.9})
+            assert st_fl == 400, f"Expected 400 for float ID 1.9, got {st_fl}"
+
+            # Invalid mc_min >= mc_max & budget <= 0 -> HTTP 400 on /api/settings
+            st_mc, _ = _req("POST", "/api/settings", {"mc_min": 5_000_000, "mc_max": 1_000_000})
+            assert st_mc == 400, f"Expected 400 for mc_min >= mc_max, got {st_mc}"
+            st_bg, _ = _req("POST", "/api/settings", {"paper_starting_budget": 0})
+            assert st_bg == 400, f"Expected 400 for budget=0, got {st_bg}"
+
+            # CB resume validation + valid round-trip
+            st_cbr0, _ = _req("POST", "/api/paper/circuit-breaker/resume", {"reason": ""})
+            st_cbr1, js_cbr1 = _req("POST", "/api/paper/circuit-breaker/resume", {"mode": "all", "reason": "Audit OK"})
+            assert st_cbr0 == 400 and st_cbr1 == 200 and js_cbr1.get("ok") is True
+
+            # Exponential auth lockout: stage 0 = 30s -> fast-forward unlock -> stage 1 = 60s!
+            bad_h = {"Authorization": bad_auth}
+            for _ in range(5):
+                sb, _ = _req("GET", "/api/state", hdrs=bad_h)
+                assert sb == 401
+            with httpd._auth_lock:
+                ip_k = next(iter(httpd._auth_fails.keys()))
+                e0 = httpd._auth_fails[ip_k]
+                dur0 = e0[1] - e0[2]
+                assert 25.0 <= dur0 <= 35.0 and e0[3] == 1, f"Expected 30s stage 1 lockout, got {e0}"
+                httpd._auth_fails[ip_k] = (0, e0[2] - 1.0, e0[2], e0[3])  # expire lock while preserving stage=1
+            for _ in range(5):
+                sb2, _ = _req("GET", "/api/state", hdrs=bad_h)
+                assert sb2 == 401
+            with httpd._auth_lock:
+                e1 = httpd._auth_fails[ip_k]
+                dur1 = e1[1] - e1[2]
+                assert 55.0 <= dur1 <= 65.0 and e1[3] == 2, f"Expected 60s stage 2 backoff, got {e1}"
+
+            # During active lockout, requests return 429; clearing lockout restores 404 for unknown route
+            st_blk, _ = _req("GET", "/api/state")
+            assert st_blk == 429
+            with httpd._auth_lock:
+                httpd._auth_fails.clear()
+            st_404, _ = _req("GET", "/api/nonexistent-route")
+            assert st_404 == 404
+        finally:
+            httpd.shutdown()
+            httpd.server_close()
+            eng4.stop()
+
+    print("[TEST 17] V4.3.4 Phase 4 Security (Float ID, Settings 400, Exp Lockout, CSP), UI/F-25b & HTTP Contracts PASSED")
+
+
 if __name__ == "__main__":
+    test_secret_migration_and_env_lock()
     test_circuit_breaker_and_limiter()
     test_auditor_v4_midcap_guards()
     test_anti_duplicate_lifecycle_and_legacy_purge()
@@ -3221,4 +4280,8 @@ if __name__ == "__main__":
     test_v433_full_matt_pocock_bug_fixes()
     test_v434_superpowers_zero_bug_regressions()
     test_v434_wave_a_ssot_invariants()
-    print(f"\nALL 14 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")
+    test_phase1_safety_cb_and_accounting()
+    test_phase2_runtime_data_and_sqlite_resilience()
+    test_phase3_strategy_ssot_and_experiments()
+    test_phase4_http_security_ui_and_docs()
+    print(f"\nALL 16 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")

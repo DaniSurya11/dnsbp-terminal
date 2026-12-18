@@ -83,13 +83,195 @@ def compute_position_size_usd(
     eff_sl_pct: float,
     ref_sl_pct: float = 20.0,
     equal_risk: bool = True,
+    *,
+    round_trip_cost_pct: float = 0.0,
+    liq_usd: float = 0.0,
+    lp_cap_pct: float = 0.0,
 ) -> float:
-    """V4.2 Equal-Risk Position Sizing: scale position size inversely to SL width, clamped [0.75x, 1.35x]."""
+    """Equal-Risk Position Sizing (clamped [0.75x, 1.35x]) with optional cost-aware denominator & LP cap."""
     base = max(1.0, float(base_usd))
     if (not equal_risk) or eff_sl_pct <= 0.0 or ref_sl_pct <= 0.0:
-        return round(base, 2)
-    ratio = max(0.75, min(1.35, ref_sl_pct / eff_sl_pct))
-    return round(base * ratio, 2)
+        size = base
+    else:
+        rt_cost = max(0.0, float(round_trip_cost_pct))
+        eff_denom = eff_sl_pct + rt_cost
+        ref_denom = ref_sl_pct + rt_cost
+        ratio = max(0.75, min(1.35, ref_denom / eff_denom)) if eff_denom > 0 else 1.0
+        size = base * ratio
+    if float(lp_cap_pct) > 0.0 and float(liq_usd) > 0.0:
+        lp_cap_usd = max(25.0, float(liq_usd) * (float(lp_cap_pct) / 100.0))
+        size = min(size, lp_cap_usd)
+    return round(size, 2)
+
+
+def compute_soft_bep_trigger_pct(soft_bep_pct: float, tp1_mult: float) -> float:
+    """SSOT: keep Soft BEP trigger strictly reachable below adaptive/resistance TP1."""
+    eff = max(0.0, float(soft_bep_pct))
+    tp1_gain_pct = max(0.0, (float(tp1_mult) - 1.0) * 100.0) if float(tp1_mult) > 1.0 else 0.0
+    if eff > 0.0 and tp1_gain_pct > 0.0 and eff >= tp1_gain_pct:
+        eff = round(max(6.0, tp1_gain_pct * 0.65), 1)
+    return eff
+
+
+def compute_post_tp1_trailing_trigger(
+    base_mult: float,
+    tp1_ratio: float,
+    *,
+    adaptive: bool = False,
+) -> float:
+    """SSOT for post-TP1 trailing activation multiplier (adaptive vs legacy fixed floor)."""
+    base_m = max(0.0, float(base_mult))
+    if base_m <= 0.0:
+        return 0.0
+    if adaptive:
+        floor_m = max(float(tp1_ratio) + 0.06, 1.22) if float(tp1_ratio) > 1.0 else 1.22
+        return min(base_m, floor_m)
+    return max(base_m, float(tp1_ratio) + 0.05) if float(tp1_ratio) > 1.0 else base_m
+
+
+def check_mature_cto_exemption(
+    holders: int,
+    liq: float,
+    dev_hold_pct: float,
+    *,
+    bundler_pct: float = 0.0,
+    lp_safe_pct: float = 0.0,
+    cto_flag: bool = False,
+    dexscr_upd: bool = False,
+    bundler_top15_cnt: int = 0,
+    early_cto_enabled: bool = False,
+) -> tuple[bool, bool]:
+    """Return (is_exempt, is_early_cto_exemption) for mature mid-caps & clean CTO tokens."""
+    mature_mid = holders >= 1500 and liq >= 100_000 and dev_hold_pct < 1.0
+    early_cto = bool(
+        early_cto_enabled
+        and holders >= 600
+        and liq >= 30_000
+        and dev_hold_pct <= 0.1
+        and lp_safe_pct >= 95.0
+        and (cto_flag or dexscr_upd)
+        and bundler_pct < 15.0
+        and bundler_top15_cnt < 4
+    )
+    return (mature_mid or early_cto), (early_cto and not mature_mid)
+
+
+def evaluate_kill_switches(
+    *,
+    stage: str,
+    mc: float,
+    liq: float,
+    vol_1h: Optional[float],
+    bundler_pct: float,
+    bot_pct: float,
+    top10_pct: float,
+    dev_hold_pct: float,
+    rug_ratio_pct: float,
+    cre_cnt: int,
+    del_post: int,
+    renames: int,
+    holders: int,
+    settings: dict[str, Any],
+    vol_is_avg: bool = False,
+    holders_missing: bool = True,
+    lp_safe_pct: float = 0.0,
+    cto_flag: bool = False,
+    dexscr_upd: bool = False,
+    bundler_top15_cnt: int = 0,
+) -> tuple[list[str], list[str], dict[str, bool]]:
+    """Single Source of Truth kill-switch evaluation shared by quick_screen, _run_auto_audit, and evaluate_deep_audit."""
+    red_flags: list[str] = []
+    yellow_flags: list[str] = []
+
+    mc_min = ffloat(settings.get("mc_min", 250000))
+    mc_max = ffloat(settings.get("mc_max", 15000000))
+    min_liq = ffloat(settings.get("min_liquidity", 30000))
+    max_bnd = ffloat(settings.get("max_bundler_pct", 25.0))
+    max_t10 = ffloat(settings.get("max_top10_pct", 24.0))
+    max_bot = ffloat(settings.get("max_bot_pct", 70.0))
+    max_dev = ffloat(settings.get("max_dev_hold_pct", 3.0))
+    min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
+
+    max_ratio = max_mc_lp_for(mc, liq) + (3.0 if stage == "quick" else 0.0)
+    if stage == "quick":
+        if mc > 0 and not (mc_min <= mc <= mc_max):
+            return [f"MC di luar rentang Mid-Cap (${mc:,.0f})"], [], {"mature_mid": False, "early_cto_used": False, "exempt_cre_rug": False}
+        if liq > 0 and liq < (min_liq * 0.90):
+            red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f})")
+        if liq > 0 and mc > 0 and (mc / liq) > max_ratio:
+            red_flags.append(f"Rasio MC/LP ekstrem ({mc/liq:.1f}x > {max_ratio:.0f}x)")
+        if vol_1h is not None:
+            floor_v = (min_watch_vol * 0.4) if vol_is_avg else min_watch_vol
+            if vol_1h < floor_v:
+                red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${min_watch_vol:,.0f})")
+    else:
+        if liq < min_liq:
+            red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f} — rawan rug)")
+        elif liq > 0 and mc > 0 and (mc / liq) > max_ratio:
+            red_flags.append(f"Rasio MC/LP bahaya ({mc/liq:.1f}x > {max_ratio:.0f}x — illiquid)")
+        if min_watch_vol > 0 and vol_1h is not None and vol_1h < min_watch_vol:
+            red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${min_watch_vol:,.0f} — pasar tidak aktif)")
+
+    if bundler_pct >= max_bnd:
+        red_flags.append(f"Bundler {bundler_pct:.1f}% melanggar batas < {max_bnd:.0f}%")
+    if bot_pct >= max_bot:
+        red_flags.append(f"Bot {bot_pct:.1f}% terlalu tinggi (>= {max_bot:.0f}%)")
+
+    if stage == "full" and (not holders_missing):
+        if top10_pct > max_t10:
+            red_flags.append(f"Top 10 non-LP terlalu terkonsentrasi ({top10_pct:.1f}% > {max_t10:.0f}%)")
+        elif top10_pct > max(0.0, max_t10 * 0.85):
+            yellow_flags.append(f"Top 10 non-LP agak padat ({top10_pct:.1f}%)")
+    else:
+        t10_raw_cap = max(58.0, max_t10 + 34.0)
+        if top10_pct > t10_raw_cap:
+            red_flags.append(f"Top 10 holder terlalu padat ({top10_pct:.1f}% > {t10_raw_cap:.0f}%)")
+        elif stage == "full" and top10_pct > max_t10:
+            yellow_flags.append(f"Top 10 mentah (termasuk LP/CEX) {top10_pct:.1f}% — menunggu audit Top 15 non-LP")
+
+    dev_limit = max(5.0, max_dev) if stage == "quick" else max_dev
+    if dev_hold_pct >= dev_limit:
+        red_flags.append(f"Dev masih pegang {dev_hold_pct:.2f}% (batas < {dev_limit:.1f}%)")
+
+    early_cto_enabled = bool(settings.get("cto_early_exemption", False))
+    eff_lp_safe = lp_safe_pct if stage == "full" else (100.0 if (stage != "quick" and early_cto_enabled and cto_flag) else 0.0)
+    is_exempt, early_cto_used = check_mature_cto_exemption(
+        holders, liq, dev_hold_pct,
+        bundler_pct=bundler_pct, lp_safe_pct=eff_lp_safe,
+        cto_flag=cto_flag, dexscr_upd=dexscr_upd,
+        bundler_top15_cnt=bundler_top15_cnt,
+        early_cto_enabled=early_cto_enabled,
+    )
+    if rug_ratio_pct >= 70.0:
+        if is_exempt:
+            yellow_flags.append(f"Deployer awal punya rug_ratio {rug_ratio_pct:.0f}% (namun token sudah mapan/CTO, dev hold {dev_hold_pct:.2f}%)")
+        else:
+            red_flags.append(f"Riwayat dev rug_ratio ekstrem ({rug_ratio_pct:.0f}%)")
+    elif stage == "full" and rug_ratio_pct >= 40.0:
+        yellow_flags.append(f"Riwayat dev rug_ratio waspada ({rug_ratio_pct:.0f}%)")
+
+    if cre_cnt >= 50:
+        if is_exempt:
+            yellow_flags.append(f"Deployer awal pernah buat {cre_cnt} token (cek CTO/komunitas)")
+        else:
+            red_flags.append(f"Dev mass-deployer ({cre_cnt} token pernah dibuat)")
+
+    if del_post >= 2:
+        if is_exempt:
+            yellow_flags.append(f"Akun X pernah hapus {del_post} post lama")
+        else:
+            red_flags.append(f"Akun X hapus {del_post} post token lama (serial farmer)")
+
+    if renames >= 3:
+        red_flags.append(f"Akun X sudah ganti nama {renames}x")
+    elif stage == "full" and renames >= 1:
+        yellow_flags.append(f"Riwayat X pernah ganti nama {renames}x (cek tanggal)")
+
+    return red_flags, yellow_flags, {
+        "mature_mid": is_exempt,
+        "early_cto_used": early_cto_used,
+        "exempt_cre_rug": bool(is_exempt and (cre_cnt >= 50 or rug_ratio_pct >= 70.0)),
+    }
 
 
 def build_trade_plan(
@@ -173,10 +355,7 @@ def build_trade_plan(
             tp3_m = round(tp2_m + 0.20, 4)
 
     # Keep effective Soft BEP strictly reachable below TP1 when adaptive TP lowers TP1
-    eff_soft_bep_pct = soft_bep_pct
-    tp1_gain_pct = max(0.0, (tp1_m - 1.0) * 100.0)
-    if eff_soft_bep_pct > 0.0 and tp1_gain_pct > 0.0 and eff_soft_bep_pct >= tp1_gain_pct:
-        eff_soft_bep_pct = round(max(6.0, tp1_gain_pct * 0.65), 1)
+    eff_soft_bep_pct = compute_soft_bep_trigger_pct(soft_bep_pct, tp1_m)
 
     scout_usd = compute_position_size_usd(base_scout_usd, eff_sl_pct, ref_sl_pct=sl_pct_num, equal_risk=equal_risk)
 
@@ -283,56 +462,29 @@ def max_mc_lp_for(mc: float, liq: float, mode: str = MODE_MIDCAP) -> float:
 
 def quick_screen_candidate(cand: dict[str, Any], settings: dict[str, Any]) -> tuple[bool, list[str]]:
     """Stage 1 zero-API-cost kill-switch on raw Mid-Cap radar rows before spending GMGN audit calls."""
-    reasons: list[str] = []
-    mc = ffloat(cand.get("mc"))
-    liq = ffloat(cand.get("liq"))
-    holders = fint(cand.get("holders"))
-    bnd = ffloat(cand.get("bundler"))
-    t10 = ffloat(cand.get("top10"))
-    dev = ffloat(cand.get("dev_hold"))
-    vol_1h = ffloat(cand.get("vol_1h"))
-    cre_cnt = fint(cand.get("creator_created_count"))
-    del_cnt = fint(cand.get("twitter_del_post_token_count"))
-    ren_cnt = fint(cand.get("twitter_rename_count"))
-    rug_ratio = pct_val(cand.get("rug_ratio"))
-
-    mc_min = ffloat(settings.get("mc_min", 250000))
-    mc_max = ffloat(settings.get("mc_max", 15000000))
-    min_liq = ffloat(settings.get("min_liquidity", 30000))
-    max_bnd = ffloat(settings.get("max_bundler_pct", 25.0))
-    max_t10 = ffloat(settings.get("max_top10_pct", 24.0))
-    max_dev = ffloat(settings.get("max_dev_hold_pct", 3.0))
-    min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
-    max_ratio = max_mc_lp_for(mc, liq) + 3.0
-
-    if mc > 0 and not (mc_min <= mc <= mc_max):
-        return False, [f"MC di luar rentang Mid-Cap (${mc:,.0f})"]
-    if liq > 0 and liq < (min_liq * 0.90):
-        reasons.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f})")
-    if liq > 0 and mc > 0 and (mc / liq) > max_ratio:
-        reasons.append(f"Rasio MC/LP ekstrem ({mc/liq:.1f}x > {max_ratio:.0f}x)")
-    if "vol_1h" in cand and cand.get("vol_1h") is not None:
-        floor_v = (min_watch_vol * 0.4) if cand.get("vol_is_avg") else min_watch_vol
-        if vol_1h < floor_v:
-            reasons.append(f"Volume 1j mati (${vol_1h:,.0f} < ${min_watch_vol:,.0f})")
-    if bnd >= max_bnd:
-        reasons.append(f"Bundler {bnd:.1f}% >= {max_bnd:.0f}%")
-    if t10 > max(58.0, max_t10 + 34.0):
-        reasons.append(f"Top 10 terlalu padat ({t10:.1f}%)")
-    if dev >= max(5.0, max_dev):
-        reasons.append(f"Dev masih pegang besar ({dev:.1f}%)")
-
-    mature_mid = holders >= 1500 and liq >= 100_000 and dev < 1.0
-    if rug_ratio >= 70.0 and not mature_mid:
-        reasons.append(f"Riwayat dev rug_ratio ekstrem ({rug_ratio:.0f}%)")
-    if cre_cnt >= 50 and not mature_mid:
-        reasons.append(f"Dev spam deployer ({cre_cnt} token dibuat)")
-    if del_cnt >= 2 and not mature_mid:
-        reasons.append(f"X hapus {del_cnt} post token lama (serial farmer)")
-    if ren_cnt >= 3:
-        reasons.append(f"X ganti nama {ren_cnt}x")
-
-    return (len(reasons) == 0), reasons
+    cre_cnt = fint(cand.get("creator_created_count")) if cand.get("creator_created_count") is not None else 0
+    has_vol = "vol_1h" in cand and cand.get("vol_1h") is not None
+    reds, _, _ = evaluate_kill_switches(
+        stage="quick",
+        mc=ffloat(cand.get("mc")),
+        liq=ffloat(cand.get("liq")),
+        vol_1h=ffloat(cand.get("vol_1h")) if has_vol else None,
+        bundler_pct=ffloat(cand.get("bundler")),
+        bot_pct=0.0,
+        top10_pct=ffloat(cand.get("top10")),
+        dev_hold_pct=ffloat(cand.get("dev_hold")),
+        rug_ratio_pct=pct_val(cand.get("rug_ratio")),
+        cre_cnt=cre_cnt,
+        del_post=fint(cand.get("twitter_del_post_token_count")),
+        renames=fint(cand.get("twitter_rename_count")),
+        holders=fint(cand.get("holders")),
+        settings=settings,
+        vol_is_avg=bool(cand.get("vol_is_avg")),
+        holders_missing=True,
+        cto_flag=bool(cand.get("cto_flag")),
+        dexscr_upd=bool(cand.get("dexscr_update_link")),
+    )
+    return (len(reds) == 0), reds
 
 
 def analyze_top15_holders(holders_data: Optional[dict[str, Any]]) -> dict[str, Any]:
@@ -823,7 +975,9 @@ def evaluate_sniper_trigger(
 
     if not last_green:
         return "WAIT", f"Menunggu candle 5m hijau (saat ini merah {live_chg_5m:+.1f}%, Buy {buys_5m}/Sell {sells_5m})"
-    return "WAIT", f"Menunggu dominasi beli 5m (Buy {buys_5m} vs Sell {sells_5m}, 5m {live_chg_5m:+.1f}%)"
+    if not buy_dominant:
+        return "WAIT", f"Menunggu dominasi beli 5m (Buy {buys_5m} vs Sell {sells_5m}, 5m {live_chg_5m:+.1f}%)"
+    return "WAIT", f"Menunggu Higher-Low atau dorongan 5m >= +1.2% (saat ini {live_chg_5m:+.1f}%, Buy {buys_5m} vs Sell {sells_5m})"
 
 
 def evaluate_deep_audit(
@@ -887,6 +1041,8 @@ def evaluate_deep_audit(
     buys_1h = fint(price_obj.get("buys_1h"))
     sells_1h = fint(price_obj.get("sells_1h"))
 
+    has_bundler_metric = stat_obj.get("top_bundler_trader_percentage") is not None
+    has_dev_metric = (stat_obj.get("dev_team_hold_rate") is not None) or (stat_obj.get("creator_hold_rate") is not None)
     bundler_pct = pct_val(stat_obj.get("top_bundler_trader_percentage"))
     bot_pct = pct_val(stat_obj.get("top_bot_degen_percentage") or stat_obj.get("bot_degen_rate"))
     top10_stat = pct_val(stat_obj.get("top_10_holder_rate") or dev_obj.get("top_10_holder_rate"))
@@ -1012,41 +1168,32 @@ def evaluate_deep_audit(
     if quote_sym.upper() != "SOL":
         yellow_flags.append(f"Pair {quote_sym} (bukan SOL — wajib swap via aggregator)")
 
-    # Dead-volume filter: keep Watchlist clean from $100-$1,500 zombie coins!
-    if min_watch_vol_1h > 0 and vol_1h < min_watch_vol_1h:
-        red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${min_watch_vol_1h:,.0f} — pasar tidak aktif)")
-
-    mature_mid = holders >= 1500 and liq >= 100_000 and dev_hold_pct < 1.0
-
-    if bundler_pct >= max_bnd:
-        red_flags.append(f"Bundler {bundler_pct:.1f}% melanggar batas < {max_bnd:.0f}%")
-    if bot_pct >= max_bot:
-        red_flags.append(f"Bot {bot_pct:.1f}% terlalu tinggi (>= {max_bot:.0f}%)")
-    if dev_hold_pct >= max_dev:
-        red_flags.append(f"Dev masih pegang {dev_hold_pct:.2f}% (batas < {max_dev:.1f}%)")
-    if rug_ratio_pct >= 70.0:
-        if mature_mid:
-            yellow_flags.append(f"Deployer awal punya rug_ratio {rug_ratio_pct:.0f}% (namun token sudah mapan/CTO, dev hold {dev_hold_pct:.2f}%)")
-        else:
-            red_flags.append(f"Riwayat dev rug_ratio ekstrem ({rug_ratio_pct:.0f}%)")
-    elif rug_ratio_pct >= 40.0:
-        yellow_flags.append(f"Riwayat dev rug_ratio waspada ({rug_ratio_pct:.0f}%)")
-    if cre_cnt >= 50:
-        if mature_mid:
-            yellow_flags.append(f"Deployer awal pernah buat {cre_cnt} token (cek CTO/komunitas)")
-        else:
-            red_flags.append(f"Dev mass-deployer ({cre_cnt} token pernah dibuat)")
-    if del_post >= 2:
-        if mature_mid:
-            yellow_flags.append(f"Akun X pernah hapus {del_post} post lama")
-        else:
-            red_flags.append(f"Akun X hapus {del_post} post token lama (serial farmer)")
+    # Core kill-switch checks delegated to SSOT evaluate_kill_switches
+    ks_reds, ks_yellows, ks_meta = evaluate_kill_switches(
+        stage="full",
+        mc=mc,
+        liq=liq,
+        vol_1h=vol_1h if min_watch_vol_1h > 0 else None,
+        bundler_pct=bundler_pct,
+        bot_pct=bot_pct,
+        top10_pct=top10_effective,
+        dev_hold_pct=dev_hold_pct,
+        rug_ratio_pct=rug_ratio_pct,
+        cre_cnt=cre_cnt,
+        del_post=del_post,
+        renames=renames,
+        holders=holders,
+        settings=settings,
+        holders_missing=holders_missing,
+        lp_safe_pct=lp_safe_pct,
+        cto_flag=cto_flag,
+        dexscr_upd=dexscr_upd,
+        bundler_top15_cnt=h_audit["bundler_top15_cnt"],
+    )
+    red_flags.extend(ks_reds)
+    yellow_flags.extend(ks_yellows)
     if img_dup >= 3:
         yellow_flags.append(f"Ada {img_dup} token lain berlogo serupa (wajar pada Mid-Cap viral yang dikloning)")
-    if renames >= 3:
-        red_flags.append(f"Akun X sudah ganti nama {renames}x")
-    elif renames >= 1:
-        yellow_flags.append(f"Riwayat X pernah ganti nama {renames}x (cek tanggal)")
     if not twitter_url and not website_url:
         yellow_flags.append("Belum ada X maupun Website resmi")
 
@@ -1057,23 +1204,21 @@ def evaluate_deep_audit(
         red_flags.append(f"Ada 1 dompet pribadi pegang {h_audit['max_non_lp_pct']:.1f}% (>= 8%)")
     elif h_audit["max_non_lp_pct"] >= 5.0:
         yellow_flags.append(f"Whale terbesar pegang {h_audit['max_non_lp_pct']:.1f}%")
-    if not holders_missing:
-        if top10_effective > max_t10:
-            red_flags.append(f"Top 10 non-LP terlalu terkonsentrasi ({top10_effective:.1f}% > {max_t10:.0f}%)")
-        elif top10_effective > max(0.0, max_t10 * 0.85):
-            yellow_flags.append(f"Top 10 non-LP agak padat ({top10_effective:.1f}%)")
-    else:
-        # Raw GMGN top10_stat includes LP vaults & CEX wallets: only hard-reject extreme > max(58%, max_t10+34%)
-        t10_raw_cap = max(58.0, max_t10 + 34.0)
-        if top10_effective > t10_raw_cap:
-            red_flags.append(f"Top 10 holder terlalu padat ({top10_effective:.1f}% > {t10_raw_cap:.0f}%)")
-        elif top10_effective > max_t10:
-            yellow_flags.append(f"Top 10 mentah (termasuk LP/CEX) {top10_effective:.1f}% — menunggu audit Top 15 non-LP")
 
     ti_cnt = h_audit["transfer_in_cnt"]
     ti_pct = h_audit["transfer_in_pct"]
+    cex_ti_exempt = bool(
+        bool(settings.get("cex_transfer_in_exemption", False))
+        and len(h_audit["cex_holders"]) >= 1
+        and holders >= 1200
+        and bundler_pct < 15.0
+        and h_audit["bundler_top15_cnt"] < 4
+    )
     if ti_pct >= 12.0 or (ti_cnt >= 6 and ti_pct >= 8.0):
-        red_flags.append(f"Dompet transfer_in mencurigakan: {ti_cnt}/14 ({ti_pct:.1f}%)")
+        if cex_ti_exempt:
+            yellow_flags.append(f"Waspada transfer_in {ti_cnt}/14 ({ti_pct:.1f}%) pada token ber-CEX (cek histori)")
+        else:
+            red_flags.append(f"Dompet transfer_in mencurigakan: {ti_cnt}/14 ({ti_pct:.1f}%)")
     elif ti_cnt >= 3 or ti_pct >= 6.0:
         yellow_flags.append(f"Ada {ti_cnt} dompet transfer_in ({ti_pct:.1f}%)")
     if h_audit["bundler_top15_cnt"] >= 5:
@@ -1297,17 +1442,18 @@ def evaluate_deep_audit(
         safety_score += 20
     elif lp_safe_pct >= 90.0 and renounced_mint and renounced_freeze:
         safety_score += 12
-    if bundler_pct < 12.0:
-        safety_score += 14
-    elif bundler_pct < 20.0:
-        safety_score += 7
+    if has_bundler_metric:
+        if bundler_pct < 12.0:
+            safety_score += 14
+        elif bundler_pct < 20.0:
+            safety_score += 7
     if top10_effective <= 20.0:
         safety_score += 10
     if (not holders_missing) and h_audit["transfer_in_cnt"] <= 2 and h_audit["transfer_in_pct"] < 5.0:
         safety_score += 8
     if mc_lp_ratio <= 10.0 and liq >= min_liq:
         safety_score += 6
-    if dev_hold_pct <= 0.5:
+    if has_dev_metric and dev_hold_pct <= 0.5:
         safety_score += 4
     safety_score -= len(red_flags) * 35
     if exit_liq_risk:
@@ -1345,18 +1491,33 @@ def evaluate_deep_audit(
         fuel_score += 10
     elif vol_5m >= eff_min_vol_5m:
         fuel_score += 5
-    if buy_vol_1h > sell_vol_1h and (vol_1h >= min_vol_1h or adaptive_vol_pass):
-        fuel_score += 6
-    if sm_accumulating:
-        fuel_score += 6
-    if buy_velocity_1h >= 1.35 and vol_1h >= max(min_watch_vol_1h, min_vol_1h * 0.6):
-        fuel_score += 4
+    scoring_v2 = bool(settings.get("scoring_v2_clean", False))
+    if scoring_v2:
+        # Exp B (F-06): Single mutually-exclusive buy-pressure tier (eliminates 3x double counting) + stale-age decay
+        strong_flow = sm_accumulating and (buy_velocity_1h >= 1.35) and (vol_1h >= min_vol_1h or adaptive_vol_pass)
+        pos_flow = (sm_accumulating or (buy_vol_1h > sell_vol_1h and buy_velocity_1h >= 1.15)) and (vol_1h >= max(min_watch_vol_1h, min_vol_1h * 0.6))
+        if strong_flow:
+            fuel_score += 12
+        elif pos_flow:
+            fuel_score += 7
+    else:
+        if buy_vol_1h > sell_vol_1h and (vol_1h >= min_vol_1h or adaptive_vol_pass):
+            fuel_score += 6
+        if sm_accumulating:
+            fuel_score += 6
+        if buy_velocity_1h >= 1.35 and vol_1h >= max(min_watch_vol_1h, min_vol_1h * 0.6):
+            fuel_score += 4
     if dexscr_upd or cto_flag or fee_locked:
         fuel_score += 5
     if holders >= 2000:
         fuel_score += 7
     if trend_12h == "UPTREND":
         fuel_score += 6
+    if scoring_v2 and age_hours is not None:
+        if age_hours >= 24.0 and vol_1h < 80_000.0:
+            fuel_score -= 10
+        elif age_hours >= 12.0 and vol_1h < 50_000.0:
+            fuel_score -= 6
     fuel_score += fint(narr.get("score_delta", 0))
     if kol_dumped_warn:
         fuel_score -= 8
@@ -1492,6 +1653,9 @@ def evaluate_deep_audit(
             "adaptive_vol_pass": adaptive_vol_pass,
             "overextended_guard": overextended_guard,
             "near_resistance_guard": near_resistance_guard,
+            "cto_early_exempt": bool(ks_meta.get("early_cto_used")),
+            "cex_ti_exempt": bool(cex_ti_exempt),
+            "scoring_v2": bool(scoring_v2),
             "sl_source": plan.get("sl_source", "FIXED"),
             "vol_6h": round(vol_6h, 2),
             "vol_24h": round(vol_24h, 2),

@@ -1080,6 +1080,7 @@
   </div>
   <div id="scrollSpringBar" class="scroll-spring-bar" aria-hidden="true"></div>
 </header>
+<div id="connBanner" style="display:none;background:#7f1d1d;color:#fecaca;padding:6px 14px;font-size:12px;text-align:center;border-bottom:1px solid rgba(239,68,68,.45);"></div>
 
 <div class="meta-ribbon">
   <div class="meta-inner">
@@ -1207,6 +1208,7 @@ let SSE_SRC = null;
 let SSE_RETRY_TM = null;
 let SSE_RETRY_MS = 2000;
 let INIT_LOAD_FAILED = false;
+let POLL_FAIL_COUNT = 0;
 const EXPANDED_PAPER_IDS = new Set();
 let EQ_CURVE_POINTS = [];
 let EQ_CURVE_META = null;
@@ -2498,29 +2500,53 @@ function renderPaperView() {
       )
     : allTrades;
   const s = STATE.settings || {};
-  const pnlCls = (sum.net_pnl_usd || 0) >= 0 ? 'up' : 'dn';
-  const availCash = sum.available_cash !== undefined ? sum.available_cash : (sum.starting_budget || 0);
+  const startB = Number(sum.starting_budget || 150);
+  let liveLocked = 0, liveOpenPnl = 0, hasOpenTrade = false;
+  let liveBestMult = Number(sum.best_mult || 1);
+  for (const t of allTrades) {
+    if (t.status === 'OPEN') {
+      hasOpenTrade = true;
+      const m = t.entry_price > 0 ? (t.current_price / t.entry_price) : 1;
+      const remVal = t.initial_usd * t.remaining_frac * m;
+      liveOpenPnl += (t.realized_usd + remVal) - t.initial_usd - Number(t.fee_usd || 0);
+      liveLocked += remVal;
+      liveBestMult = Math.max(liveBestMult, Number(t.peak_mult || 1), m);
+    }
+  }
+  const liveNetPnl = hasOpenTrade ? (CLOSED_PNL_BASELINE + liveOpenPnl) : Number(sum.net_pnl_usd || 0);
+  const liveEq = startB + liveNetPnl;
+  const livePnlPct = startB > 0 ? (liveNetPnl / startB) * 100 : Number(sum.net_pnl_pct || 0);
+  const pnlCls = liveNetPnl >= 0 ? 'up' : 'dn';
+  const availCash = sum.available_cash !== undefined ? sum.available_cash : startB;
+  const effLocked = hasOpenTrade ? liveLocked : Number(sum.locked_usd || 0);
   const pt1Bep = Number(s.post_tp1_bep_pct ?? 3);
   const pt1TrlM = Number(s.post_tp1_trailing_mult ?? 1.55);
   const pt1TrlP = Number(s.post_tp1_trailing_pct ?? 16);
+  const cb = STATE.circuit_breaker || {};
+  const cbBanner = cb.tripped ? `
+    <div id="cbAlertBanner" class="paper-bar" style="background:rgba(220,38,38,.12);border:1px solid rgba(239,68,68,.4);margin-bottom:8px;">
+      <span style="font-size:12px;color:#fca5a5;"><b>Circuit Breaker Auto-Entry Aktif:</b> ${esc((cb.reasons || []).join(' · ') || 'Batas risiko tercapai')} (OPEN posisi tetap dipantau 24/7)</span>
+      <button class="btn-soft-red" onclick="resumeCircuitBreaker()">Resume Auto-Entry</button>
+    </div>` : '';
 
   let html = `
     <div class="paper-stack">
+    ${cbBanner}
     <div class="paper-kpis">
       <div class="pkpi">
         <div class="kl">Kas Tersedia</div>
         <div class="kv num" id="pkCash">$${Number(availCash).toFixed(2)}</div>
-        <div class="muted num" id="pkLocked" style="font-size:10.5px;margin-top:2px;">Terkunci $${Number(sum.locked_usd||0).toFixed(2)}</div>
+        <div class="muted num" id="pkLocked" style="font-size:10.5px;margin-top:2px;">Terkunci $${Number(effLocked).toFixed(2)}</div>
       </div>
       <div class="pkpi">
         <div class="kl">Ekuitas Live</div>
-        <div class="kv num ${pnlCls}" id="pkEquity">$${Number(sum.current_equity||0).toFixed(2)}</div>
-        <div class="muted num" style="font-size:10.5px;margin-top:2px;">Modal ${fmtUsd(sum.starting_budget)}</div>
+        <div class="kv num ${pnlCls}" id="pkEquity">$${Number(liveEq).toFixed(2)}</div>
+        <div class="muted num" style="font-size:10.5px;margin-top:2px;">Modal ${fmtUsd(startB)}</div>
       </div>
       <div class="pkpi">
         <div class="kl">Total Net PnL</div>
-        <div class="kv num ${pnlCls}" id="pkPnl">${fmtSignedUsd(sum.net_pnl_usd)}</div>
-        <div class="muted num" id="pkPnlPct" style="font-size:10.5px;margin-top:2px;">${sum.net_pnl_pct>=0?'+':''}${Number(sum.net_pnl_pct||0).toFixed(1)}%</div>
+        <div class="kv num ${pnlCls}" id="pkPnl">${fmtSignedUsd(liveNetPnl)}</div>
+        <div class="muted num" id="pkPnlPct" style="font-size:10.5px;margin-top:2px;">${livePnlPct>=0?'+':''}${Number(livePnlPct).toFixed(1)}%</div>
       </div>
       <div class="pkpi">
         <div class="kl">Win Rate</div>
@@ -2529,7 +2555,7 @@ function renderPaperView() {
       </div>
       <div class="pkpi">
         <div class="kl">Peak / Total Fee</div>
-        <div class="kv num up" id="pkBestMult">${sum.best_mult}x</div>
+        <div class="kv num up" id="pkBestMult">${Number(liveBestMult).toFixed(2)}x</div>
         <div class="muted num" style="font-size:10.5px;margin-top:2px;">Fee $${Number(sum.total_fees_usd||0).toFixed(2)}</div>
       </div>
     </div>
@@ -2645,8 +2671,14 @@ function renderPaperView() {
         </div>`);
     }
 
+    const visibleClosed = allTrades.filter(t => t.status !== 'OPEN').length;
+    const totalClosed = Number(sum.closed_count || 0);
+    const truncNote = (totalClosed > visibleClosed)
+      ? `<div class="muted" id="paperTruncNote" style="font-size:11px;padding:6px 12px 2px;">Menampilkan ${visibleClosed} histori closed terbaru dari ${totalClosed} total closed trades (KPI dihitung penuh).</div>`
+      : '';
     html += `
       <div class="panel-table">
+        ${truncNote}
         <div class="desktop-table-wrap">
           <div class="table-scroll">
             <table>
@@ -4075,17 +4107,34 @@ async function pollState(force = false) {
         if (r.ok) {
           STATE = await r.json();
           INIT_LOAD_FAILED = false;
+          POLL_FAIL_COUNT = 0;
+          const cbBan = document.getElementById('connBanner');
+          if (cbBan) { cbBan.style.display = 'none'; cbBan.textContent = ''; }
           const dot = document.getElementById('sseDot');
           if (dot && SSE_SRC) dot.style.background = 'var(--green)';
           renderAll();
-        } else if (!STATE) {
-          INIT_LOAD_FAILED = true;
-          const dot = document.getElementById('sseDot');
-          const ft = document.getElementById('feedTxt');
-          if (dot) dot.style.background = 'var(--red)';
-          if (ft) ft.textContent = `Err HTTP ${r.status}`;
+        } else {
+          POLL_FAIL_COUNT++;
+          const cbBan = document.getElementById('connBanner');
+          if (cbBan && POLL_FAIL_COUNT >= 2) {
+            cbBan.style.display = 'block';
+            cbBan.textContent = `Koneksi server tertunda (HTTP ${r.status}, ${POLL_FAIL_COUNT}x gagal sync) — mencoba ulang otomatis…`;
+          }
+          if (!STATE) {
+            INIT_LOAD_FAILED = true;
+            const dot = document.getElementById('sseDot');
+            const ft = document.getElementById('feedTxt');
+            if (dot) dot.style.background = 'var(--red)';
+            if (ft) ft.textContent = `Err HTTP ${r.status}`;
+          }
         }
       } catch (e) {
+        POLL_FAIL_COUNT++;
+        const cbBan = document.getElementById('connBanner');
+        if (cbBan && POLL_FAIL_COUNT >= 2) {
+          cbBan.style.display = 'block';
+          cbBan.textContent = `Koneksi server terputus (${POLL_FAIL_COUNT}x gagal sync) — mencoba ulang otomatis…`;
+        }
         if (!STATE) {
           INIT_LOAD_FAILED = true;
           const dot = document.getElementById('sseDot');
@@ -4368,6 +4417,23 @@ async function resetPaper() {
     await pollState(true);
   } catch (e) { showToast('Gagal mereset simulasi'); }
   finally { ACTION_INFLIGHT.delete('resetp'); }
+}
+
+async function resumeCircuitBreaker() {
+  if (ACTION_INFLIGHT.has('cbres')) return;
+  const reason = (prompt('Alasan manual resume Circuit Breaker (misal: DD sudah dievaluasi):', 'Manual review approved') || '').trim();
+  if (!reason) return;
+  ACTION_INFLIGHT.add('cbres');
+  try {
+    const r = await postJson('/api/paper/circuit-breaker/resume', { mode: 'all', reason });
+    const d = await safeJson(r);
+    if (r.ok && d.ok) {
+      showToast('Circuit Breaker auto-entry di-resume.');
+      LAST_LEFT_KEY = '';
+      await pollState(true);
+    } else showToast(d.error || 'Gagal resume Circuit Breaker');
+  } catch (e) { showToast('Gagal resume Circuit Breaker'); }
+  finally { ACTION_INFLIGHT.delete('cbres'); }
 }
 
 let LAST_SETTINGS_TRIGGER = null;

@@ -11,4 +11,4 @@ Invoke pinned `gmgn-cli@1.7.4` via `subprocess.run(..., shell=False)` under a gl
 
 ## Consequences
 - **Benefits:** Sustains 24/7 scanning with zero IP bans while delivering 2.5s live pricing and free 15m/5m charts.
-- **Trade-offs:** Subprocess overhead per GMGN call, sensitivity to upstream CLI schema changes (mitigated by version pinning), and mandatory IPv4-first DNS handling (`NODE_OPTIONS` + `net_utils.resolve_public_ips`).
+- **Trade-offs:** Subprocess overhead per GMGN call, sensitivity to upstream CLI schema changes (mitigated by pinned installation + runtime `GmgnClient.check_cli_version()` check + health status hints), and mandatory IPv4-first DNS handling (`NODE_OPTIONS` + `net_utils.resolve_public_ips` + proxy HTTP `5xx` short-circuit cooldowns).
