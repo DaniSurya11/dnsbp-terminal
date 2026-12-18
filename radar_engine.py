@@ -2297,7 +2297,6 @@ class RadarEngine:
         bundler_pct = pct_val(stat_obj.get("top_bundler_trader_percentage"))
         bot_pct = pct_val(stat_obj.get("top_bot_degen_percentage") or stat_obj.get("bot_degen_rate"))
         top10_stat = pct_val(stat_obj.get("top_10_holder_rate") or dev_obj.get("top_10_holder_rate"))
-        max_t10 = ffloat(settings.get("max_top10_pct", 24.0))
         dev_hold = max(pct_val(stat_obj.get("dev_team_hold_rate")), pct_val(stat_obj.get("creator_hold_rate")))
         rug_ratio = pct_val(dev_obj.get("rug_ratio") or stat_obj.get("creator_rug_ratio") or info.get("rug_ratio"))
         cre_cnt = fint(stat_obj.get("creator_created_count"))

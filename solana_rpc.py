@@ -93,13 +93,16 @@ def parse_mint_account_info(resp: Optional[dict[str, Any]]) -> dict[str, Any]:
             if not isinstance(ext_item, dict):
                 continue
             ext_name = str(ext_item.get("extension") or "")
-            st = ext_item.get("state") if isinstance(ext_item.get("state"), dict) else {}
+            st_raw = ext_item.get("state")
+            st: dict[str, Any] = st_raw if isinstance(st_raw, dict) else {}
             if ext_name == "permanentDelegate":
                 if st.get("delegate"):
                     risky_extensions.append("permanentDelegate")
             elif ext_name == "transferFeeConfig":
-                nf_bps = int(((st.get("newerTransferFee") or {}).get("transferFeeBasisPoints") or 0))
-                of_bps = int(((st.get("olderTransferFee") or {}).get("transferFeeBasisPoints") or 0))
+                nf = st.get("newerTransferFee")
+                of = st.get("olderTransferFee")
+                nf_bps = int(nf.get("transferFeeBasisPoints") or 0) if isinstance(nf, dict) else 0
+                of_bps = int(of.get("transferFeeBasisPoints") or 0) if isinstance(of, dict) else 0
                 if nf_bps > 0 or of_bps > 0:
                     risky_extensions.append("transferFeeConfig")
             elif ext_name == "transferHook":

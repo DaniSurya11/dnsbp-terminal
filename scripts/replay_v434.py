@@ -11,7 +11,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
     sys.path.insert(0, ROOT)
 
-from db import RadarDB
+from db import RadarDB  # noqa: E402
 
 
 def sha256_file(path: str) -> str:

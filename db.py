@@ -2301,7 +2301,7 @@ class RadarDB:
                 and entry_p > 0
                 and mult >= (1.0 + eff_soft_bep_pct / 100.0)
             ):
-                sb_mode = str(settings.get("soft_bep_mode") or "legacy_minus3").strip()
+                sb_mode = str(cfg.get("soft_bep_mode") or "legacy_minus3").strip()
                 if sb_mode == "net_plus3":
                     soft_sl = entry_p * bep_floor_mult
                     sb_lbl = f"BEP bersih ({(bep_floor_mult - 1.0)*100:+.1f}%)"
@@ -2354,7 +2354,7 @@ class RadarDB:
                 elif post_tp1_trl_mult > 0.0:
                     eff_pt1_trig = compute_post_tp1_trailing_trigger(
                         post_tp1_trl_mult, tp1_ratio,
-                        adaptive=bool(settings.get("adaptive_post_tp1_trailing", False)),
+                        adaptive=bool(cfg.get("adaptive_post_tp1_trailing", False)),
                     )
                     if mult >= eff_pt1_trig:
                         trailing_p = max(sl_price, price * (1.0 - post_tp1_trl_pct))
