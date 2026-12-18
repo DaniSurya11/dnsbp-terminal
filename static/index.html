@@ -1105,6 +1105,9 @@
         <button class="seg-tab" data-tab="watchlist" onclick="switchTab('watchlist')">
           Watchlist <span id="cntWatch" class="seg-cnt yellow">0</span>
         </button>
+        <button class="seg-tab" data-tab="early" onclick="switchTab('early')" title="Early Discovery ($80K–$250K): kandidat muda terpantau pre-pump">
+          Early <span id="cntEarly" class="seg-cnt">0</span>
+        </button>
         <button class="seg-tab" data-tab="paper" onclick="switchTab('paper')">
           Paper <span id="cntPaper" class="seg-cnt">0</span>
         </button>
@@ -1392,6 +1395,7 @@ function verdictBadge(v, stage, archived = false) {
   if (v === 'ENTERED') return '<span class="pill-tag pill-green">DI PAPER</span>';
   if (v === 'SCOUT_PASS' && stage === 'ARMED') return '<span class="pill-tag pill-yellow">SIAP BIDIK</span>';
   if (v === 'SCOUT_PASS') return '<span class="pill-tag pill-green">ENTRY SIAP</span>';
+  if (v === 'EARLY_DISCOVERY') return '<span class="pill-tag pill-indigo">EARLY DISCOVERY</span>';
   if (v === 'WATCHLIST') return '<span class="pill-tag pill-yellow">WATCHLIST</span>';
   if (v === 'EXPIRED') return '<span class="pill-tag pill-muted">RIWAYAT</span>';
   return '<span class="pill-tag pill-red">DICORET</span>';
@@ -1523,6 +1527,7 @@ function getTabList(tab) {
   if (tab === 'signals') return STATE.signals || [];
   if (tab === 'armed') return STATE.armed || [];
   if (tab === 'watchlist') return STATE.watchlist || [];
+  if (tab === 'early') return STATE.early_discovery || [];
   if (tab === 'history') return STATE.history || [];
   return null;
 }
@@ -1561,6 +1566,7 @@ function findAudit(addr) {
       ...(STATE.signals || []),
       ...(STATE.armed || []),
       ...(STATE.watchlist || []),
+      ...(STATE.early_discovery || []),
     ];
     const activeHit = activePools.find(x => x.address === addr);
     if (man && (MANUAL_INSPECT_MODE || man.verdict === 'REJECTED')) {
@@ -2099,6 +2105,7 @@ function renderTokenTable(list, mode) {
       signals: `Belum ada sinyal Mid-Cap (${band}) yang lolos 5 lapis & belum masuk Paper saat ini.`,
       armed: 'Antrean Siap Bidik kosong. Koin Mid-Cap yang lolos 5 lapis saat masih pullback akan dipantau otomatis tiap 22 detik menunggu candle 5m hijau.',
       watchlist: 'Watchlist kosong. Koin Mid-Cap aman yang sedang menunggu volume/arus beli/bensin akan muncul di sini dan dipantau otomatis tiap 30 detik.',
+      early: 'Early Discovery ($80K–$250K) kosong. Aktifkan Early Discovery V2.1 di Pengaturan untuk memantau kandidat dini secara terpisah sebelum masuk Watchlist.',
       history: 'Riwayat kosong. Token kedaluwarsa, Batal Bidik, posisi Paper selesai, atau yang kamu arsipkan (×) akan muncul di sini.',
     };
     return `<div class="panel-table"><div class="empty-box"><b>Kosong</b><span>${msgMap[mode] || 'Belum ada token di daftar ini.'}</span></div></div>`;
@@ -2119,7 +2126,7 @@ function renderTokenTable(list, mode) {
       ? (a.expired_reason || (a.reasons && a.reasons[0]) || 'Diarsipkan manual').slice(0, 58)
       : (mode === 'armed'
           ? (d.sniper_note || d.timing_note || 'Memantau pantulan candle 5m…').slice(0, 58)
-          : (mode === 'watchlist' && (a.reasons && a.reasons[0])
+          : ((mode === 'watchlist' || mode === 'early') && (a.reasons && a.reasons[0])
               ? a.reasons[0].slice(0, 56)
               : (a.name || a.source_tag || '')));
 
@@ -2135,6 +2142,8 @@ function renderTokenTable(list, mode) {
       statusPills = `${armTiming} ${liveStatusBadge('ARMED')}`;
     } else if (mode === 'watchlist') {
       statusPills = `${holdTagBadge(a.hold_tag || d.hold_tag)}`;
+    } else if (mode === 'early') {
+      statusPills = `${d.scoring_v2 ? '<span class="pill-tag pill-indigo">V2</span> ' : ''}${holdTagBadge(a.hold_tag || d.hold_tag)}`;
     }
 
     const deltaHtml = mode === 'history'
@@ -2755,6 +2764,23 @@ function renderPaperView() {
         ${exitRows ? `<table><thead><tr><th style="padding:5px 8px;">Alasan Close</th><th class="r" style="padding:5px 8px;">Jml</th><th class="r" style="padding:5px 8px;">Realized PnL</th></tr></thead><tbody>${exitRows}</tbody></table>` : '<div class="muted" style="font-size:12px;">Belum ada posisi tertutup…</div>'}
         </div>
       </div>
+      ${(() => {
+        const dm = STATE.discovery_metrics || {};
+        const bv = dm.by_scoring_version || {};
+        const vRows = ['v2', 'v1'].map(ver => {
+          const b = bv[ver] || {};
+          return `<tr><td style="padding:5px 8px;font-weight:700;">${ver.toUpperCase()}</td><td class="r num" style="padding:5px 8px;">${b.count || 0}</td><td class="r num" style="padding:5px 8px;">${fmtUsd(b.avg_discovery_mc || 0)}</td><td class="r num" style="padding:5px 8px;">${Number(b.pre_pump_1_5x_rate_pct || 0).toFixed(1)}% (${b.pre_pump_1_5x_count || 0})</td><td class="r num up" style="padding:5px 8px;">${Number(b.pre_pump_2x_rate_pct || 0).toFixed(1)}% (${b.pre_pump_2x_count || 0})</td></tr>`;
+        }).join('');
+        const topP = (dm.top_pre_pump || []).slice(0, 4).map(x => `<span class="pill-tag pill-green" style="font-size:10px;">${esc(x.symbol)} ${Number(x.pre_pump_peak_mult || 1).toFixed(2)}x @ ${fmtUsd(x.discovery_mc)}</span>`).join(' ');
+        return `
+        <div class="ana-card" style="grid-column:1 / -1;">
+          <h3><span>Pre-Pump Discovery & Scoring V2 Telemetri</span><span class="muted mono" style="font-size:11px;font-weight:500;">${dm.total_discovered || 0} Discovered · Early ${dm.early_discovered_count || 0} (Grad ${dm.graduated_from_early_count || 0}) · >=1.5x ${dm.pre_pump_1_5x_count || 0} (${Number(dm.pre_pump_1_5x_rate_pct || 0).toFixed(1)}%) · >=2x ${dm.pre_pump_2x_count || 0} (${Number(dm.pre_pump_2x_rate_pct || 0).toFixed(1)}%)</span></h3>
+          <div class="table-scroll">
+            <table><thead><tr><th style="padding:5px 8px;">Scoring</th><th class="r" style="padding:5px 8px;">Kandidat</th><th class="r" style="padding:5px 8px;">Avg MC Awal</th><th class="r" style="padding:5px 8px;">Pre-Pump &ge;1.5x</th><th class="r" style="padding:5px 8px;">Pre-Pump &ge;2x</th></tr></thead><tbody>${vRows}</tbody></table>
+          </div>
+          ${topP ? `<div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:8px;">${topP}</div>` : ''}
+        </div>`;
+      })()}
     </div>
     </div>`;
 
@@ -2810,6 +2836,7 @@ function renderLeft() {
   else if (ACTIVE_TAB === 'signals') el.innerHTML = renderTokenTable(STATE.signals, 'signals');
   else if (ACTIVE_TAB === 'armed') el.innerHTML = renderTokenTable(STATE.armed, 'armed');
   else if (ACTIVE_TAB === 'watchlist') el.innerHTML = renderTokenTable(STATE.watchlist, 'watchlist');
+  else if (ACTIVE_TAB === 'early') el.innerHTML = renderTokenTable(STATE.early_discovery, 'early');
   else el.innerHTML = renderTokenTable(STATE.history, 'history');
   if (window.observeFramerReveals) window.observeFramerReveals(el);
 }
@@ -3695,6 +3722,8 @@ function renderAll() {
   document.getElementById('cntArmed').textContent = (STATE.armed || []).length;
   document.getElementById('cntPaper').textContent = (STATE.paper_summary || {}).open_count || 0;
   document.getElementById('cntWatch').textContent = (STATE.watchlist || []).length;
+  const ceEl = document.getElementById('cntEarly');
+  if (ceEl) ceEl.textContent = (STATE.early_discovery || []).length;
   document.getElementById('cntHistory').textContent = (STATE.history || []).length;
 
   if (LAST_ALERT_SEQ !== -1 && STATE.alert_seq > LAST_ALERT_SEQ && STATE.last_alert) {
@@ -3816,6 +3845,7 @@ function applyDeltaPacket(pkt) {
   addPool(STATE.signals);
   addPool(STATE.armed);
   addPool(STATE.watchlist);
+  addPool(STATE.early_discovery);
   if (MANUAL_INSPECT_MODE) addPool(manualList, true);
   addPool(manualList.filter(a => a && a.verdict === 'REJECTED'), true);
   addPool(STATE.history);
@@ -4450,6 +4480,8 @@ function renderSettingsForm(s) {
     ['mc_min', 'MC Minimum Mid-Cap ($)', 'number'],
     ['mc_max', 'MC Maksimum Mid-Cap ($)', 'number'],
     ['min_liquidity', 'LP Minimum ($)', 'number'],
+    ['early_mc_min', 'MC Min Early Discovery ($)', 'number'],
+    ['early_min_liquidity', 'LP Min Early Discovery ($)', 'number'],
     ['max_bundler_pct', 'Maks Bundler (%)', 'number'],
     ['max_top10_pct', 'Maks Top 10 Non-LP (%)', 'number'],
     ['max_bot_pct', 'Maks Bot (%)', 'number'],
@@ -4509,6 +4541,9 @@ function renderSettingsForm(s) {
     <label class="check-row"><input id="set_sniper_wait_trigger" type="checkbox" ${s.sniper_wait_trigger ? 'checked' : ''} /> 2-Tahap Rebound: tahan sinyal merah/pullback/jauh dari Support di Siap Bidik sampai pantulan 5m hijau</label>
     <label class="check-row"><input id="set_dynamic_slippage" type="checkbox" ${s.dynamic_slippage !== false ? 'checked' : ''} /> Slippage Dinamis Realistis: tambah estimasi price impact LP tipis & panic exit (SL / LP-Drain)</label>
     <label class="check-row"><input id="set_skip_falling_knife_paper" type="checkbox" ${s.skip_falling_knife_paper !== false ? 'checked' : ''} /> Skip Pisau Jatuh: cegah auto-entry Paper Trade saat timing status masih PISAU JATUH</label>
+    <label class="check-row"><input id="set_early_discovery_enabled" type="checkbox" ${s.early_discovery_enabled ? 'checked' : ''} /> Discovery V2.1 Early ($80K–$250K): pantau kandidat dini di tab Early (0 auto Paper sebelum graduasi)</label>
+    <label class="check-row"><input id="set_adaptive_vol_by_phase" type="checkbox" ${s.adaptive_vol_by_phase ? 'checked' : ''} /> Volume Gate Adaptif Usia & Fase: sesuaikan kebutuhan volume untuk token muda vs basi</label>
+    <label class="check-row"><input id="set_scoring_v2_clean" type="checkbox" ${s.scoring_v2_clean ? 'checked' : ''} /> Scoring V2 Clean: seimbangkan bobot breakout dini & rekam telemetri V1 vs V2</label>
     <label class="check-row"><input id="set_auto_paper_trade" type="checkbox" ${s.auto_paper_trade ? 'checked' : ''} /> Buka Paper Trade otomatis saat sinyal masuk Entry Siap</label>`;
   document.getElementById('settingsForm').innerHTML = inputsHtml + ctHtml + checksHtml;
 }
@@ -4526,7 +4561,7 @@ async function saveSettings() {
   const msgEl = document.getElementById('settingsMsg');
   const setErr = txt => { msgEl.style.color = 'var(--red)'; msgEl.textContent = txt; };
   const keys = [
-    'mc_min','mc_max','min_liquidity','max_bundler_pct','max_top10_pct','max_bot_pct','max_dev_hold_pct',
+    'mc_min','mc_max','min_liquidity','early_mc_min','early_min_liquidity','max_bundler_pct','max_top10_pct','max_bot_pct','max_dev_hold_pct',
     'min_vol_1h','adaptive_min_vol_1h','min_vol_5m','min_watchlist_vol_1h','velocity_spike_mult',
     'paper_starting_budget','scout_size_usd','max_open_paper',
     'sl_pct','min_sl_pct','max_sl_pct','max_dist_support_pct','min_room_resistance_pct',
@@ -4556,6 +4591,8 @@ async function saveSettings() {
     ['mc_min', 50000, 50000000, 'MC Minimum harus di antara $50.000 sampai $50M.'],
     ['mc_max', 100000, 500000000, 'MC Maksimum harus di antara $100.000 sampai $500M.'],
     ['min_liquidity', 5000, 50000000, 'LP Minimum harus di antara $5.000 sampai $50M.'],
+    ['early_mc_min', 20000, 500000, 'MC Min Early Discovery harus $20.000–$500.000.'],
+    ['early_min_liquidity', 5000, 100000, 'LP Min Early Discovery harus $5.000–$100.000.'],
     ['max_bundler_pct', 1, 99, 'Maks Bundler harus 1%–99%.'],
     ['max_top10_pct', 5, 99, 'Maks Top 10 Non-LP harus 5%–99%.'],
     ['max_bot_pct', 5, 99, 'Maks Bot harus 5%–99%.'],
@@ -4600,6 +4637,10 @@ async function saveSettings() {
     setErr('MC Minimum harus lebih kecil dari MC Maksimum.');
     return;
   }
+  if (payload.early_mc_min !== undefined && payload.mc_min !== undefined && payload.early_mc_min >= payload.mc_min) {
+    setErr('MC Min Early Discovery harus lebih kecil dari MC Minimum Confirmed Watchlist.');
+    return;
+  }
   if (payload.min_sl_pct !== undefined && payload.max_sl_pct !== undefined && payload.min_sl_pct > payload.max_sl_pct) {
     setErr('Min Dynamic Support SL harus lebih kecil atau sama dengan Maks Dynamic Support SL.');
     return;
@@ -4632,6 +4673,9 @@ async function saveSettings() {
   payload.sniper_wait_trigger = !!document.getElementById('set_sniper_wait_trigger')?.checked;
   payload.dynamic_slippage = !!document.getElementById('set_dynamic_slippage')?.checked;
   payload.skip_falling_knife_paper = !!document.getElementById('set_skip_falling_knife_paper')?.checked;
+  payload.early_discovery_enabled = !!document.getElementById('set_early_discovery_enabled')?.checked;
+  payload.adaptive_vol_by_phase = !!document.getElementById('set_adaptive_vol_by_phase')?.checked;
+  payload.scoring_v2_clean = !!document.getElementById('set_scoring_v2_clean')?.checked;
   payload.auto_paper_trade = !!document.getElementById('set_auto_paper_trade')?.checked;
   ACTION_INFLIGHT.add('settings');
   try {

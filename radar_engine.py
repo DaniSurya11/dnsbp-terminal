@@ -52,6 +52,12 @@ SKIP_BASE_TOKENS = {
 }
 
 _HOT_INTERVALS = ("1h", "6h", "24h")
+_TREND_INTERVALS_V21 = ("1h", "6h", "1h", "24h")
+_DEXS_DISC_ENDPOINTS = (
+    ("https://api.dexscreener.com/token-boosts/latest/v1", "dexs:latest"),
+    ("https://api.dexscreener.com/token-profiles/latest/v1", "dexs:profile"),
+    ("https://api.dexscreener.com/token-boosts/top/v1", "dexs:midcap"),
+)
 
 
 def _dexs_fresh(live: Optional[dict[str, Any]], max_age_sec: int = 180) -> bool:
@@ -111,11 +117,13 @@ class RadarEngine:
         # Scheduling timestamps (monotonic — initialized to -1e9 so freshly booted OS/VPS runs immediately!)
         self._last_midcap_tr_at = -1e9
         self._midcap_tr_toggle = False
+        self._midcap_tr_idx = 0
         self._last_hot_at = -1e9
         self._hot_idx = 0
         self._last_sm_at = -1e9
         self._last_kol_at = -1e9
         self._last_dexs_disc_at = -1e9
+        self._dexs_feed_idx = 0
         self._last_sniper_at = -1e9
         self._last_reversal_at = -1e9
         self._last_lifecycle_at = -1e9
@@ -979,6 +987,7 @@ class RadarEngine:
         watch_all = self.db.list_audits("WATCHLIST", limit=120)
         wl_limit = max(20, fint(settings.get("max_active_watchlist", 60)))
         watch = self._get_watchlist_prioritized(settings, limit=wl_limit, preloaded=watch_all)
+        early_all = self.db.list_audits("EARLY_DISCOVERY", limit=60)
         opens = self.db.get_open_paper_trades()
 
         addr_supply: dict[str, float] = {}
@@ -1001,7 +1010,7 @@ class RadarEngine:
             addrs.append(t["address"])
             if t["entry_price"] > 0 and t["entry_mc"] > 0:
                 addr_supply[t["address"]] = t["entry_mc"] / t["entry_price"]
-        for a in armed + triggered + watch + manuals:
+        for a in armed + triggered + watch + early_all + manuals:
             addrs.append(a["address"])
             if a.get("supply", 0) > 0:
                 addr_supply[a["address"]] = a["supply"]
@@ -1018,7 +1027,7 @@ class RadarEngine:
         with self._state_lock:
             self._supply_map.update(addr_supply)
             self._active_tracked = set(addrs)
-            pre_peak_gens = {a["address"]: self._peak_gen.get(a["address"], 0) for a in (armed + triggered + watch)}
+            pre_peak_gens = {a["address"]: self._peak_gen.get(a["address"], 0) for a in (armed + triggered + watch + early_all)}
 
         if not addrs:
             return
@@ -1027,7 +1036,7 @@ class RadarEngine:
         if not updates:
             return
 
-        for a in armed + triggered + watch:
+        for a in armed + triggered + watch + early_all:
             addr_a = a["address"]
             u = updates.get(addr_a)
             if u and u.get("price", 0) > 0:
@@ -1155,7 +1164,7 @@ class RadarEngine:
 
         if now_m - self._last_lifecycle_at >= 30.0:
             self._last_lifecycle_at = now_m
-            self._lifecycle_tick(watch_all, triggered, opens, addr_supply, settings, armed_list=armed)
+            self._lifecycle_tick(watch_all, triggered, opens, addr_supply, settings, armed_list=armed, early_list=early_all)
 
         # V4.2 Non-blocking Free 15m Reversal Detector for DOWNTREND Watchlist tokens (0 GMGN quota, every 10m!)
         if watch and (now_m - self._last_reversal_at >= 600.0):
@@ -1336,6 +1345,7 @@ class RadarEngine:
         addr_supply: dict[str, float],
         settings: dict[str, Any],
         armed_list: Optional[list[dict[str, Any]]] = None,
+        early_list: Optional[list[dict[str, Any]]] = None,
     ) -> None:
         now = int(time.time())
         open_addrs = {t["address"] for t in open_trades}
@@ -1540,6 +1550,48 @@ class RadarEngine:
                         self._wakeup_hist[addr] = (now_m, attempts + 1)
                     tag_w = "Adaptive" if (adapt_wake and not std_wake) else "Bangun"
                     self.log("ok", f"Watchlist {tag_w}: {sym} (Vol 1h ${live_v1h:,.0f}, 5m ${live_v5:,.0f}, LP ${live_liq:,.0f}) -> antrean re-audit!")
+
+        # Discovery V2.1: Monitor EARLY_DISCOVERY cohort separately -> graduate on MC climb or expire below floor/TTL
+        early_items = early_list if early_list is not None else self.db.list_audits("EARLY_DISCOVERY", limit=60)
+        early_mc_min_lc = ffloat(settings.get("early_mc_min", 80000))
+        min_liq_lc = ffloat(settings.get("min_liquidity", 30000))
+        early_ttl_sec = max(3600.0, watch_exp_sec * 1.33)
+        for a in early_items:
+            addr = a["address"]
+            if addr in open_addrs:
+                continue
+            sym = a.get("symbol", "?")
+            live = self.price_feed.get(addr) or {}
+            ds_ok_ed = _dexs_fresh(live, 240)
+            age_ed = now - int(a.get("updated_ts") or now)
+            live_p = ffloat(live.get("price"))
+            sup = addr_supply.get(addr, 0.0)
+            live_mc = (live_p * sup) if (live_p > 0 and sup > 0) else ffloat(live.get("mc") or a.get("mc"))
+            live_liq = ffloat(live.get("liquidity")) if (ds_ok_ed and "liquidity" in live) else ffloat(a.get("liquidity"))
+            live_v5 = ffloat(live.get("vol_5m")) if (ds_ok_ed and "vol_5m" in live) else ffloat(a.get("vol_5m"))
+            row_uts = int(a.get("updated_ts") or 0)
+            if live_mc > 0 and live_mc < early_mc_min_lc * 0.65:
+                if self.db.expire_audit(addr, f"Early Discovery kedaluwarsa: MC jatuh ke ${live_mc:,.0f}", expected_verdict="EARLY_DISCOVERY", expected_updated_ts=row_uts):
+                    self._mark_watch_passive(addr, 1800.0)
+                    self._bump_state_rev()
+                continue
+            if live_mc > 0 and live_mc >= mc_min and (live_liq <= 0.0 or live_liq >= min_liq_lc):
+                ewk_key = f"ewk:{addr}"
+                with self._queue_lock:
+                    last_ew, ew_att = self._wakeup_hist.get(ewk_key, (-1e9, 0))
+                    if (now_m - last_ew) >= 7200.0:
+                        ew_att = 0
+                    can_ew = (ew_att < 3) and ((now_m - last_ew) >= 300.0)
+                if can_ew and self._enqueue_candidate(addr, "early:wakeup", None, settings, base_prio=48.0, open_addrs=open_addrs):
+                    with self._queue_lock:
+                        self._wakeup_hist[ewk_key] = (now_m, ew_att + 1)
+                    self.log("ok", f"🌱 EARLY GRADUATION {sym}: MC naik ke ${live_mc:,.0f} -> antrean Watchlist/Sniper!")
+                continue
+            if age_ed >= early_ttl_sec and live_v5 < 300.0:
+                if self.db.expire_audit(addr, f"Early Discovery kedaluwarsa ({int(early_ttl_sec/60)}m volume sepi)", expected_verdict="EARLY_DISCOVERY", expected_updated_ts=row_uts):
+                    self._mark_watch_passive(addr, 1800.0)
+                    self._bump_state_rev()
+                continue
 
         for a in triggered_list:
             addr = a["address"]
@@ -1752,13 +1804,19 @@ class RadarEngine:
         settings = self.db.get_settings()
         mc_min = fint(settings.get("mc_min", 250000))
         mc_max = fint(settings.get("mc_max", 15000000))
+        early_on = bool(settings.get("early_discovery_enabled", False))
+        eff_hot_mc_min = min(mc_min, fint(settings.get("early_mc_min", 80000))) if early_on else mc_min
 
-        # 1. GMGN Mid-Cap Trending 6h / 24h (server-filtered) + Marquee Ribbon
+        # 1. GMGN Mid-Cap Trending 1h/6h/24h (V2.1 rotates 1h twice per 24h cycle) + Marquee Ribbon
         with self._state_lock:
             run_tr = (now_m - self._last_midcap_tr_at) >= 75.0
             if run_tr:
-                self._midcap_tr_toggle = not self._midcap_tr_toggle
-                tr_interval = "6h" if self._midcap_tr_toggle else "24h"
+                if early_on:
+                    tr_interval = _TREND_INTERVALS_V21[self._midcap_tr_idx % len(_TREND_INTERVALS_V21)]
+                    self._midcap_tr_idx += 1
+                else:
+                    self._midcap_tr_toggle = not self._midcap_tr_toggle
+                    tr_interval = "6h" if self._midcap_tr_toggle else "24h"
                 self._last_midcap_tr_at = now_m
             else:
                 tr_interval = ""
@@ -1778,7 +1836,7 @@ class RadarEngine:
             else:
                 h_int = ""
         if run_hot:
-            self._fetch_hot_searches(h_int, mc_min, mc_max, settings)
+            self._fetch_hot_searches(h_int, eff_hot_mc_min, mc_max, settings)
         with self._state_lock:
             self._radar_hb = time.monotonic()
 
@@ -1818,6 +1876,8 @@ class RadarEngine:
             p += 42.0
         elif "kol_buy" in s:
             p += 30.0
+        elif "dexs:latest" in s or "dexs:profile" in s:
+            p += 28.0
         elif "smartmoney_buy" in s:
             p += 24.0
         elif "hot_search" in s:
@@ -1826,11 +1886,15 @@ class RadarEngine:
             p += 18.0
         elif "dexs" in s:
             p += 14.0
+        if "trending:1h" in s or ":1h:" in s:
+            p += 8.0
         if "trending:24h" in s or ":24h:" in s:
             p -= 6.0
         if cand:
             mc_v = ffloat(cand.get("mc") or cand.get("market_cap"))
-            if 0.0 < mc_v <= 1_000_000.0:
+            if 0.0 < mc_v <= 500_000.0:
+                p += 14.0
+            elif 500_000.0 < mc_v <= 1_000_000.0:
                 p += 10.0
             elif 1_000_000.0 < mc_v <= 2_500_000.0:
                 p += 4.0
@@ -1942,14 +2006,17 @@ class RadarEngine:
             return is_new or upgraded
 
     def _fetch_midcap_trending(self, interval: str, settings: dict[str, Any]) -> bool:
+        early_on = bool(settings.get("early_discovery_enabled", False))
         mc_min = ffloat(settings.get("mc_min", 250000))
+        eff_mc_min = min(mc_min, ffloat(settings.get("early_mc_min", 80000))) if early_on else mc_min
         mc_max = ffloat(settings.get("mc_max", 15000000))
         min_liq = ffloat(settings.get("min_liquidity", 30000))
+        eff_min_liq = min(min_liq, ffloat(settings.get("early_min_liquidity", 15000))) if early_on else min_liq
         raw = self.client.market_trending(
             interval,
-            mc_min=int(mc_min),
+            mc_min=int(eff_mc_min),
             mc_max=int(mc_max),
-            min_liq=int(min_liq),
+            min_liq=int(eff_min_liq),
             filters=["renounced", "frozen", "has_social"],
             limit=60,
         )
@@ -1960,15 +2027,18 @@ class RadarEngine:
         open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
         items: list[dict[str, Any]] = []
         added = 0
+        now_tr = time.time()
         for t in rank[:60]:
             a = t.get("address")
             if not a:
                 continue
             mc = ffloat(t.get("market_cap"))
-            if not (mc_min <= mc <= mc_max):
+            if not (eff_mc_min <= mc <= mc_max):
                 continue
             liq = ffloat(t.get("liquidity"))
             bnd = pct_val(t.get("bundler_rate"))
+            cts = fint(t.get("creation_timestamp") or t.get("open_timestamp"))
+            age_h_tr = max(0.0, (now_tr - cts) / 3600.0) if cts > 0 else None
             if len(items) < 10:
                 items.append({
                     "rank": len(items) + 1,
@@ -2003,7 +2073,9 @@ class RadarEngine:
                 "twitter_del_post_token_count": fint(t.get("twitter_del_post_token_count")),
                 "twitter_rename_count": fint(t.get("twitter_rename_count")),
                 "vol_1h": v_est,
+                "vol_5m": ffloat(t.get("volume_5m")) if t.get("volume_5m") is not None else None,
                 "vol_is_avg": (v1_raw <= 0 and interval == "24h"),
+                "age_hours": age_h_tr,
                 "visiting": fint(t.get("visiting_count")),
                 "smart": fint(t.get("smart_degen_count")),
                 "kol": fint(t.get("renowned_count")),
@@ -2024,7 +2096,10 @@ class RadarEngine:
         return True
 
     def _fetch_hot_searches(self, interval: str, mc_min: int, mc_max: int, settings: dict[str, Any]) -> None:
-        min_liq = max(10000, fint(settings.get("min_liquidity", 30000)))
+        early_on = bool(settings.get("early_discovery_enabled", False))
+        base_liq = fint(settings.get("min_liquidity", 30000))
+        eff_liq = min(base_liq, fint(settings.get("early_min_liquidity", 15000))) if early_on else base_liq
+        min_liq = max(5000, eff_liq)
         raw = self.client.market_hot_searches(interval, mc_min=mc_min, mc_max=mc_max, min_liq=min_liq)
         if not isinstance(raw, list) or not raw:
             return
@@ -2032,11 +2107,14 @@ class RadarEngine:
         vol_div = 24.0 if interval == "24h" else (6.0 if interval == "6h" else 1.0)
         open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
         added = 0
+        now_hot = time.time()
         for t in toks:
             addr = t.get("address")
             mc_hot = ffloat(t.get("market_cap"))
             if not addr or mc_hot <= 0:
                 continue
+            cts_hot = fint(t.get("creation_timestamp") or t.get("open_timestamp"))
+            age_h_hot = max(0.0, (now_hot - cts_hot) / 3600.0) if cts_hot > 0 else None
             v1_raw = ffloat(t.get("volume_1h"))
             v_est = v1_raw if v1_raw > 0 else (ffloat(t.get("volume")) / vol_div if t.get("volume") is not None else None)
             cand = {
@@ -2056,7 +2134,9 @@ class RadarEngine:
                 "twitter_del_post_token_count": fint(t.get("twitter_del_post_token_count")),
                 "twitter_rename_count": fint(t.get("twitter_rename_count")),
                 "vol_1h": v_est,
+                "vol_5m": ffloat(t.get("volume_5m")) if t.get("volume_5m") is not None else None,
                 "vol_is_avg": (v1_raw <= 0 and interval == "24h"),
+                "age_hours": age_h_hot,
                 "visiting": fint(t.get("visiting_count")),
                 "smart": fint(t.get("smart_degen_count")),
                 "kol": fint(t.get("renowned_count")),
@@ -2074,6 +2154,7 @@ class RadarEngine:
             return
         txs = raw.get("list") or []
         mc_min = ffloat(settings.get("mc_min", 250000))
+        eff_mc_min = min(mc_min, ffloat(settings.get("early_mc_min", 80000))) if bool(settings.get("early_discovery_enabled", False)) else mc_min
         mc_max = ffloat(settings.get("mc_max", 15000000))
         open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
         buys_seen = 0
@@ -2091,14 +2172,21 @@ class RadarEngine:
             price_usd = ffloat(tx.get("price_usd"))
             amt_usd = ffloat(tx.get("amount_usd"))
             mc = (price_usd * supply) if (price_usd > 0 and supply > 0) else ffloat(tok.get("market_cap") or tx.get("market_cap"))
-            if mc_min <= mc <= mc_max and amt_usd >= 200.0:
+            if eff_mc_min <= mc <= mc_max and amt_usd >= 200.0:
                 mi = tx.get("maker_info") or {}
                 who = mi.get("twitter_username") or mode_track.upper()
                 self._enqueue_candidate(addr, f"{mode_track}_buy:{who}", None, settings, open_addrs=open_addrs)
 
     def _fetch_dexs_midcap_boosts(self, settings: dict[str, Any]) -> None:
-        """FREE DexScreener Top Boosted Solana Mid-Cap discovery (0 GMGN quota, 429-aware)."""
-        boosts = self.price_feed.fetch_dexs_json("https://api.dexscreener.com/token-boosts/top/v1", timeout=6)
+        """FREE DexScreener Boosts Latest/Profiles/Top Solana discovery (0 GMGN quota, 429-aware)."""
+        early_on = bool(settings.get("early_discovery_enabled", False))
+        if early_on:
+            with self._state_lock:
+                ep_url, ep_tag = _DEXS_DISC_ENDPOINTS[self._dexs_feed_idx % len(_DEXS_DISC_ENDPOINTS)]
+                self._dexs_feed_idx += 1
+        else:
+            ep_url, ep_tag = "https://api.dexscreener.com/token-boosts/top/v1", "dexs:midcap"
+        boosts = self.price_feed.fetch_dexs_json(ep_url, timeout=6)
         if not isinstance(boosts, list):
             return
         sol_addrs = []
@@ -2115,8 +2203,10 @@ class RadarEngine:
         if not isinstance(pairs, list):
             return
         mc_min = ffloat(settings.get("mc_min", 250000))
+        eff_mc_min = min(mc_min, ffloat(settings.get("early_mc_min", 80000))) if early_on else mc_min
         mc_max = ffloat(settings.get("mc_max", 15000000))
         min_liq = ffloat(settings.get("min_liquidity", 30000))
+        eff_min_liq = min(min_liq, ffloat(settings.get("early_min_liquidity", 15000))) if early_on else min_liq
         min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
 
         best: dict[str, dict[str, Any]] = {}
@@ -2133,22 +2223,33 @@ class RadarEngine:
 
         open_addrs = {t["address"] for t in self.db.get_open_paper_trades()}
         added = 0
+        now_ds = time.time()
         for ca, p in best.items():
             mc = ffloat(p.get("marketCap") or p.get("fdv"))
             liq = ffloat((p.get("liquidity") or {}).get("usd"))
-            v1h = ffloat((p.get("volume") or {}).get("h1"))
-            if not (mc_min <= mc <= mc_max) or liq < min_liq or v1h < min_watch_vol:
+            vol_d = p.get("volume") or {}
+            v1h = ffloat(vol_d.get("h1"))
+            v5m = ffloat(vol_d.get("m5"))
+            min_v1h_cand = min(min_watch_vol, 2000.0) if (early_on and mc < mc_min) else min_watch_vol
+            if not (eff_mc_min <= mc <= mc_max) or liq < eff_min_liq or v1h < min_v1h_cand:
                 continue
+            created_ms = ffloat(p.get("pairCreatedAt"))
+            age_h = max(0.0, (now_ds - created_ms / 1000.0) / 3600.0) if created_ms > 1_000_000_000_000 else None
+            tx_m5 = (p.get("txns") or {}).get("m5") or {}
             cand = {
                 "symbol": (p.get("baseToken") or {}).get("symbol") or "?",
                 "mc": mc,
                 "liq": liq,
                 "vol_1h": v1h,
+                "vol_5m": v5m,
+                "age_hours": age_h,
+                "buys_5m": fint(tx_m5.get("buys")),
+                "sells_5m": fint(tx_m5.get("sells")),
             }
-            if self._enqueue_candidate(ca, "dexs:midcap", cand, settings, base_prio=14.0, open_addrs=open_addrs):
+            if self._enqueue_candidate(ca, ep_tag, cand, settings, base_prio=14.0, open_addrs=open_addrs):
                 added += 1
         if added:
-            self.log("info", f"DexScreener Mid-Cap (Gratis): +{added} kandidat masuk antrean.")
+            self.log("info", f"DexScreener {ep_tag} (Gratis): +{added} kandidat masuk antrean.")
 
     def _run_auto_audit(self, addr: str, src_tag: str, settings: dict[str, Any]) -> None:
         self._mark_audited(addr, time.monotonic())
@@ -2174,10 +2275,18 @@ class RadarEngine:
         if (not is_active_wake) and self.db.has_recent_closed_paper(addr, within_sec=600):
             return
 
-        # Zero-quota passive skip: if token is ALREADY in WATCHLIST (not an active wakeup) and fresh live DexScreener
+        # Zero-quota passive skip: if token is ALREADY in WATCHLIST / EARLY_DISCOVERY (not an active wakeup) and fresh live DexScreener
         # ALREADY proves healthy LP, MC bounds & MC/LP ratio while volume is still below any passing gate -> extend
         # passive cooldown without burning GMGN/RPC! (Fail-open NEVER allowed: missing/zero/illiquid LP or MC runs full check!)
-        if (not is_active_wake) and pre_existing and pre_existing.get("verdict") == "WATCHLIST":
+        early_on_r = bool(settings.get("early_discovery_enabled", False))
+        mc_min = ffloat(settings.get("mc_min", 250000))
+        eff_mc_min_r = min(mc_min, ffloat(settings.get("early_mc_min", 80000))) if early_on_r else mc_min
+        mc_max = ffloat(settings.get("mc_max", 15000000))
+        min_liq = ffloat(settings.get("min_liquidity", 30000))
+        eff_min_liq_r = min(min_liq, ffloat(settings.get("early_min_liquidity", 15000))) if early_on_r else min_liq
+        min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
+
+        if (not is_active_wake) and pre_existing and pre_existing.get("verdict") in ("WATCHLIST", "EARLY_DISCOVERY"):
             live_chk = self.price_feed.get(addr) or {}
             if _dexs_fresh(live_chk, 240) and ("vol_1h" in live_chk) and ("vol_5m" in live_chk) and ("liquidity" in live_chk):
                 lv1 = ffloat(live_chk.get("vol_1h"))
@@ -2190,9 +2299,10 @@ class RadarEngine:
                     if ffloat(pre_existing.get("price")) > 0 else 0.0
                 )
                 lmc = (lv_p * sup_chk) if (lv_p > 0.0 and sup_chk > 0.0) else ffloat(live_chk.get("mc"))
-                min_liq_chk = ffloat(settings.get("min_liquidity", 30000))
-                mc_min_chk = ffloat(settings.get("mc_min", 250000))
-                mc_max_chk = ffloat(settings.get("mc_max", 15000000))
+                is_early_prev = early_on_r and pre_existing.get("verdict") == "EARLY_DISCOVERY"
+                min_liq_chk = eff_min_liq_r if is_early_prev else min_liq
+                mc_min_chk = eff_mc_min_r if is_early_prev else mc_min
+                mc_max_chk = mc_min if is_early_prev else mc_max
                 min_v1_chk = ffloat(settings.get("min_vol_1h", 25000))
                 min_v5_chk = ffloat(settings.get("min_vol_5m", 2000))
                 adapt_v1_chk = ffloat(settings.get("adaptive_min_vol_1h", 15000))
@@ -2212,21 +2322,19 @@ class RadarEngine:
                     self._mark_watch_passive(addr, 1800.0)
                     return
 
-        mc_min = ffloat(settings.get("mc_min", 250000))
-        mc_max = ffloat(settings.get("mc_max", 15000000))
-        min_liq = ffloat(settings.get("min_liquidity", 30000))
-        min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
-
         # F-14: Zero-quota DexScreener cache pre-filter for unseen candidates (never hides WATCHLIST rugs!)
         live_pre0 = self.price_feed.get(addr) or {}
         if pre_existing is None and _dexs_fresh(live_pre0, 120) and not is_active_wake:
             lv1_0 = ffloat(live_pre0.get("vol_1h"))
-            if "vol_1h" in live_pre0 and min_watch_vol > 0 and lv1_0 < min_watch_vol * 0.5:
+            lv_mc0 = ffloat(live_pre0.get("mc"))
+            min_wv0 = min(min_watch_vol, 2000.0) if (early_on_r and 0 < lv_mc0 < mc_min) else min_watch_vol
+            min_lp0 = eff_min_liq_r if (early_on_r and 0 < lv_mc0 < mc_min) else min_liq
+            if "vol_1h" in live_pre0 and min_wv0 > 0 and lv1_0 < min_wv0 * 0.5:
                 self._mark_watch_passive(addr, 1800.0)
                 with self._state_lock:
                     self._session_filtered += 1
                 return
-            if "liquidity" in live_pre0 and ffloat(live_pre0.get("liquidity")) < min_liq * 0.7:
+            if "liquidity" in live_pre0 and ffloat(live_pre0.get("liquidity")) < min_lp0 * 0.7:
                 self._mark_watch_passive(addr, 1800.0)
                 with self._state_lock:
                     self._session_filtered += 1
@@ -2236,11 +2344,14 @@ class RadarEngine:
         if any(k in src_tag for k in ("kol_buy", "smartmoney_buy")):
             ds_q = self.price_feed.fetch_dexs_quick(addr)
             if ds_q:
-                if ds_q["mc"] > 0 and not (mc_min * 0.85 <= ds_q["mc"] <= mc_max * 1.15):
+                dq_mc = ffloat(ds_q.get("mc"))
+                is_early_dq = early_on_r and 0 < dq_mc < mc_min
+                if dq_mc > 0 and not (eff_mc_min_r * 0.85 <= dq_mc <= mc_max * 1.15):
                     return
-                if ("liquidity" in ds_q) and ffloat(ds_q["liquidity"]) < min_liq * 0.80:
+                if ("liquidity" in ds_q) and ffloat(ds_q["liquidity"]) < (eff_min_liq_r if is_early_dq else min_liq) * 0.80:
                     return
-                if ds_q.get("vol_1h", 0) < min_watch_vol:
+                min_wv_dq = min(min_watch_vol, 2000.0) if is_early_dq else min_watch_vol
+                if ds_q.get("vol_1h", 0) < min_wv_dq:
                     with self._state_lock:
                         self._session_filtered += 1
                     return
@@ -2283,13 +2394,13 @@ class RadarEngine:
         vol_5m = ffloat(price_obj.get("volume_5m"))
         vol_6h = ffloat(price_obj.get("volume_6h"))
 
-        if not (mc_min <= mc <= mc_max):
+        if not (eff_mc_min_r <= mc <= mc_max):
             self._mark_watch_passive(addr, 1800.0)
             pre_oob = self.db.get_audit(addr)
-            if pre_oob and pre_oob.get("verdict") == "WATCHLIST" and mc > 0 and (mc > mc_max * 1.25 or mc < mc_min * 0.65):
+            if pre_oob and pre_oob.get("verdict") in ("WATCHLIST", "EARLY_DISCOVERY") and mc > 0 and (mc > mc_max * 1.25 or mc < eff_mc_min_r * 0.65):
                 ct_oob = parse_ct_watchlist(str(settings.get("ct_alpha_watchlist") or ""))
                 if not matches_ct_watchlist(ct_oob, addr, str(pre_oob.get("symbol") or "")):
-                    if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC di luar rentang Mid-Cap (${mc:,.0f})", expected_verdict="WATCHLIST", expected_updated_ts=base_ts):
+                    if self.db.expire_audit(addr, f"Watchlist kedaluwarsa: MC di luar rentang (${mc:,.0f})", expected_verdict=str(pre_oob.get("verdict")), expected_updated_ts=base_ts):
                         self._mark_watch_passive(addr, 3600.0)
                         self._bump_state_rev()
             return
@@ -2332,7 +2443,7 @@ class RadarEngine:
             ):
                 return
             self._apply_reject_cooldown(addr, fast_reds)
-            if base_verdict in ("SCOUT_PASS", "WATCHLIST"):
+            if base_verdict in ("SCOUT_PASS", "WATCHLIST", "EARLY_DISCOVERY"):
                 if self.db.expire_audit(
                     addr,
                     f"Dicoret saat audit ulang: {fast_reds[0]}",
@@ -2353,6 +2464,12 @@ class RadarEngine:
         sell_v1h = ffloat(price_obj.get("sell_volume_1h"))
         buys_1h = fint(price_obj.get("buys_1h"))
         sells_1h = fint(price_obj.get("sells_1h"))
+        buys_5m_pre = fint(price_obj.get("buys_5m") or live_pre.get("buys_5m"))
+        sells_5m_pre = fint(price_obj.get("sells_5m") or live_pre.get("sells_5m"))
+        ts_c_pre = fint(live_pre.get("pair_created_ts") or info.get("creation_timestamp") or info.get("open_timestamp"))
+        age_hours_pre = max(0.0, (time.time() - ts_c_pre) / 3600.0) if ts_c_pre > 0 else None
+        is_early_band = early_on_r and (eff_mc_min_r <= mc < mc_min)
+        disc_phase = "early" if is_early_band else "confirmed"
         sell_heavy_pre = (
             (sell_v1h > 0 and (buy_v1h <= 0 or sell_v1h > buy_v1h * 1.45))
             or (sell_v1h <= 0 and buy_v1h <= 0 and sells_1h >= 12 and sells_1h > buys_1h * 1.6)
@@ -2364,9 +2481,20 @@ class RadarEngine:
         ct_hit = matches_ct_watchlist(ct_set, addr, str(info.get("symbol") or ""))
         existing_has_cex = bool(existing_db and ((existing_db.get("detail") or {}).get("cex_names")))
         cex_fuel_pre = existing_has_cex and (sm_w >= 5 or vis_c >= 15)
-        holders_pre_ok = holders_c >= 800
-        has_fuel_pre = ((sm_w >= 15) or (kol_w >= 2) or (vis_c >= 40) or ct_hit or cex_fuel_pre) and holders_pre_ok
-        vol_ok_pre, _, _ = passes_volume_gate(vol_1h, vol_5m, eff_vol_6h, liq, buy_v1h, sell_v1h, settings)
+        holders_pre_ok = holders_c >= (200 if is_early_band else 800)
+        has_fuel_pre = (
+            (
+                (sm_w >= 2 or kol_w >= 1 or vis_c >= 15 or ct_hit or (buys_5m_pre >= 6 and buys_5m_pre >= sells_5m_pre))
+                if is_early_band
+                else ((sm_w >= 15) or (kol_w >= 2) or (vis_c >= 40) or ct_hit or cex_fuel_pre)
+            )
+            and holders_pre_ok
+        )
+        vol_ok_pre, _, _ = passes_volume_gate(
+            vol_1h, vol_5m, eff_vol_6h, liq, buy_v1h, sell_v1h, settings,
+            age_hours=age_hours_pre, mc=mc, discovery_phase=disc_phase,
+            buys_5m=buys_5m_pre, sells_5m=sells_5m_pre,
+        )
         low_vol_pre = not vol_ok_pre
 
         # B-M2: Break Quota-Turbo Catch-22 for established $1M+ CEX mid-caps with healthy volume & activity (reused in step 4!)
@@ -2416,7 +2544,7 @@ class RadarEngine:
                 why_r = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch"
                 self.log("warn", f"DISARING {audit['symbol']} (${mc:,.0f}): {why_r}")
                 return
-            audit["verdict"] = "WATCHLIST"
+            audit["verdict"] = "EARLY_DISCOVERY" if is_early_band else "WATCHLIST"
             audit["entry_stage"] = "NONE"
             self.db.upsert_audit(audit, preserve_signal_on_reaudit=False, preserve_updated_ts=True)
             self._mark_watch_passive(addr, 1800.0)
@@ -2491,7 +2619,7 @@ class RadarEngine:
                 return
             why = audit["reasons"][0] if audit["reasons"] else "Gagal kill-switch"
             self._apply_reject_cooldown(addr, list(audit.get("reasons") or []))
-            if base_verdict in ("SCOUT_PASS", "WATCHLIST"):
+            if base_verdict in ("SCOUT_PASS", "WATCHLIST", "EARLY_DISCOVERY"):
                 if self.db.expire_audit(
                     addr,
                     f"Dicoret saat audit ulang: {why}",
@@ -2509,7 +2637,7 @@ class RadarEngine:
         if cur_up and cur_up.get("verdict") in ("SCOUT_PASS", "ENTERED") and base_verdict not in ("SCOUT_PASS", "ENTERED"):
             return
         is_new_pass = self.db.upsert_audit(
-            audit, preserve_signal_on_reaudit=False, preserve_updated_ts=(audit["verdict"] == "WATCHLIST")
+            audit, preserve_signal_on_reaudit=False, preserve_updated_ts=(audit["verdict"] in ("WATCHLIST", "EARLY_DISCOVERY"))
         )
         with self._state_lock:
             self._manual_cache.pop(addr, None)
@@ -2570,6 +2698,9 @@ class RadarEngine:
                     if audit["score"] >= min_alert_sc:
                         msg = format_scout_message(audit, stage_label="ENTRY MID-CAP TERKONFIRMASI")
                         self._send_alert_async(settings, msg)
+        elif audit["verdict"] == "EARLY_DISCOVERY":
+            self._mark_watch_passive(addr, 1800.0)
+            self.log("info", f"🌱 Early Discovery {sym} (${audit['mc']:,.0f}, LP ${audit['liquidity']:,.0f}, Aman {audit['safety_score']}/Bensin {audit['fuel_score']})")
         else:
             self._mark_watch_passive(addr, 1800.0)
             self.log("info", f"Watchlist {sym} (${audit['mc']:,.0f}, {audit.get('hold_tag') or 'PANTAU'}, Aman {audit['safety_score']}/Bensin {audit['fuel_score']})")
@@ -2758,9 +2889,14 @@ class RadarEngine:
             for a in self._get_watchlist_prioritized(settings, limit=40)
             if a["address"] not in open_addrs
         ]
+        early_disc = [
+            self._enrich_audit_live(a, settings, open_addrs)
+            for a in self.db.list_audits("EARLY_DISCOVERY", limit=40)
+            if a["address"] not in open_addrs
+        ]
         hist = [self._enrich_audit_live(a, settings, open_addrs) for a in self.db.list_history(limit=60)]
         manuals = {a["address"]: self._enrich_audit_live(a, settings, open_addrs) for a in manuals_copy}
-        present_addrs = {a["address"] for a in (sigs + armed + watch + hist)} | set(manuals.keys())
+        present_addrs = {a["address"] for a in (sigs + armed + watch + early_disc + hist)} | set(manuals.keys())
         missing_pa = [pt["address"] for pt in all_paper if pt["address"] not in present_addrs]
         batch_pa = self.db.get_audits_by_addresses(missing_pa)
         paper_audits: dict[str, Any] = {
@@ -2772,9 +2908,10 @@ class RadarEngine:
         pipe["signals"] = len(sigs)
         pipe["armed"] = len(armed)
         pipe["watchlist"] = len(watch)
+        pipe["early_discovery"] = len(early_disc)
         pipe["paper_open"] = len(opens)
         pipe["filtered"] = filtered_cnt
-        pipe["scanned"] = pipe["watchlist"] + pipe["armed"] + pipe["signals"] + pipe["history"] + len(opens) + filtered_cnt
+        pipe["scanned"] = pipe["watchlist"] + pipe["early_discovery"] + pipe["armed"] + pipe["signals"] + pipe["history"] + len(opens) + filtered_cnt
 
         return {
             "version": APP_VERSION,
@@ -2797,6 +2934,8 @@ class RadarEngine:
             "signals": sigs,
             "armed": armed,
             "watchlist": watch,
+            "early_discovery": early_disc,
+            "discovery_metrics": self.db.discovery_metrics(settings),
             "history": hist,
             "manual_audits": manuals,
             "paper_audits": paper_audits,

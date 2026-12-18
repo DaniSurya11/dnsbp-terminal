@@ -795,7 +795,8 @@ def test_v41_brain_and_timing_upgrades() -> None:
 
 
 def test_v42_exit_retention_and_analytics() -> None:
-    cfg = dict(DEFAULT_SETTINGS)
+    # Disable V4.3.4 daily/DD CB inside this V4.2 unit suite so -13h close_ts shifts remain time-of-day invariant across 13:00 UTC!
+    cfg = dict(DEFAULT_SETTINGS, cb_daily_loss_usd=0.0, cb_max_drawdown_pct=0.0)
 
     # 1. Adaptive TP by Mid-Cap Tier & 12h Resistance Ceiling
     p_small = build_trade_plan(0.0010, 800_000.0, cfg)
@@ -4300,6 +4301,260 @@ def test_phase4_http_security_ui_and_docs() -> None:
     print("[TEST 17] V4.3.4 Phase 4 Security (Float ID, Settings 400, Exp Lockout, CSP), UI/F-25b & HTTP Contracts PASSED")
 
 
+def test_discovery_v21_pipeline() -> None:
+    """Discovery V2.1: Lower-MC Early Discovery tier, Age/Phase Adaptive Vol Gate, Hard Safety Guards & Controlled Scoring V2."""
+    from auditor import evaluate_kill_switches
+
+    cfg_v21 = dict(
+        DEFAULT_SETTINGS,
+        early_discovery_enabled=True,
+        early_mc_min=80_000,
+        early_min_liquidity=15_000,
+        adaptive_vol_by_phase=True,
+        scoring_v2_clean=True,
+        cto_early_exemption=True,
+        cex_transfer_in_exemption=True,
+    )
+
+    # 1. Age/Phase Adaptive Volume Gate
+    # Young token (<2h) at $300K MC with strong 5m velocity ($1.6K) & buyer flow ($8K buy vs $4K sell) passes confirmed adaptive gate
+    ok_y, is_ad_y, note_y = passes_volume_gate(
+        12_000.0, 1_600.0, 12_000.0, 45_000.0, 8_000.0, 4_000.0, cfg_v21,
+        age_hours=0.6, mc=300_000.0, discovery_phase="confirmed", buys_5m=14, sells_5m=6,
+    )
+    assert ok_y and is_ad_y and "Adaptive" in note_y, f"Young <2h token wrongly rejected: {ok_y}, {note_y}"
+    # Stale 20h token with identical thin $12K vol / $45K LP MUST NOT pass confirmed gate
+    ok_old, _, _ = passes_volume_gate(
+        12_000.0, 1_600.0, 12_000.0, 45_000.0, 8_000.0, 4_000.0, cfg_v21,
+        age_hours=20.0, mc=300_000.0, discovery_phase="confirmed", buys_5m=14, sells_5m=6,
+    )
+    assert not ok_old, "Stale 20h low-vol token bypassed confirmed volume gate!"
+    # Early Discovery (<2h, $120K MC) accepts $2.5K 1h / $500 5m young launch flow
+    ok_e, _, _ = passes_volume_gate(
+        2_500.0, 500.0, 2_500.0, 20_000.0, 1_600.0, 900.0, cfg_v21,
+        age_hours=0.4, mc=120_000.0, discovery_phase="early", buys_5m=8, sells_5m=3,
+    )
+    assert ok_e, "Young early-discovery token ($120K MC, $2.5K 1h, $500 5m) should pass early volume gate"
+
+    # 2. Early Discovery vs Confirmed Separation & Hard Safety Preservation at $120K MC
+    cand_early = {
+        "mc": 120_000.0, "liq": 20_000.0, "vol_1h": 2_400.0, "vol_5m": 550.0,
+        "bundler": 7.0, "top10": 18.0, "dev_hold": 0.05, "rug_ratio": 0.0,
+        "creator_created_count": 2, "holders": 420, "age_hours": 0.5,
+    }
+    ok_q_early, reds_qe = quick_screen_candidate(cand_early, cfg_v21)
+    assert ok_q_early, f"V2.1 quick_screen dropped clean $120K early candidate: {reds_qe}"
+    ok_q_base, _ = quick_screen_candidate(cand_early, dict(DEFAULT_SETTINGS))
+    assert not ok_q_base, "Baseline (early_discovery_enabled=False) must still reject $120K MC"
+
+    early_info = _sample_midcap_info(addr="EARL111111111111111111111111111111111111111", sym="EARL", price=0.00012, mc=120_000.0, liq=20_000.0, vol_1h=6_500.0, vol_5m=900.0, holders=500, buy_1h=4_500.0, sell_1h=2_000.0)
+    early_info["creation_timestamp"] = int(time.time()) - 2700  # 45m old
+    h_early = _sample_holders()
+    aud_early = evaluate_deep_audit(early_info, _sample_sec(lp_burned=0.98), h_early, cfg_v21)
+    assert aud_early["verdict"] == "EARLY_DISCOVERY", f"Expected EARLY_DISCOVERY, got {aud_early['verdict']}: {aud_early['reasons']}"
+    assert aud_early["entry_stage"] == "NONE"
+    assert aud_early["detail"]["discovery_tier"] == "early_discovery"
+    assert aud_early["detail"]["scoring_version"] == "v2"
+
+    # Hard Safety Filters MUST STILL REJECT dangerous $120K early tokens!
+    assert evaluate_deep_audit(early_info, dict(_sample_sec(), renounced_mint=False), h_early, cfg_v21)["verdict"] == "REJECTED"
+    assert evaluate_deep_audit(early_info, _sample_sec(lp_burned=0.40), h_early, cfg_v21)["verdict"] == "REJECTED"
+    bad_rug = dict(early_info)
+    bad_rug["stat"] = dict(early_info["stat"], creator_created_count=90)
+    assert evaluate_deep_audit(bad_rug, _sample_sec(lp_burned=0.98), h_early, cfg_v21)["verdict"] == "REJECTED"
+    reds_kill, _, _ = evaluate_kill_switches(
+        stage="fast", mc=120_000.0, liq=20_000.0, vol_1h=6_000.0, bundler_pct=28.0, bot_pct=0.0,
+        top10_pct=18.0, dev_hold_pct=0.0, rug_ratio_pct=0.0, cre_cnt=1, del_post=0, renames=0,
+        holders=500, settings=cfg_v21, holders_missing=False,
+    )
+    assert reds_kill, "High bundler 28% at $120K must still HARD REJECT"
+
+    # 3. DB Schema, EARLY_DISCOVERY Separation, Pre-Pump Telemetry & discovery_metrics() (Task 2 RED)
+    with tempfile.TemporaryDirectory() as tmp_d2:
+        t_clk = [1_760_800_000]
+        db21 = RadarDB(os.path.join(tmp_d2, "v21.db"), clock_fn=lambda: float(t_clk[0]))
+        s21 = db21.update_settings({
+            "early_discovery_enabled": True,
+            "early_mc_min": 5000,   # clamped to 20000
+            "early_min_liquidity": 1000,  # clamped to 5000
+            "adaptive_vol_by_phase": True,
+            "scoring_v2_clean": True,
+        })
+        assert s21["early_discovery_enabled"] is True and s21["early_mc_min"] == 20000 and s21["early_min_liquidity"] == 5000
+        s21 = db21.update_settings({"early_mc_min": 80_000, "early_min_liquidity": 15_000})
+
+        # Insert EARLY_DISCOVERY at MC $120K (price $0.00012), then simulate rally to $300K ($0.00030 -> 2.50x pre-pump!)
+        db21.upsert_audit(aud_early)
+        row_e0 = db21.get_audit(aud_early["address"])
+        assert row_e0 and row_e0["verdict"] == "EARLY_DISCOVERY"
+        assert abs(row_e0["discovery_mc"] - 120_000.0) < 1.0 and abs(row_e0["discovery_price"] - 0.00012) < 1e-9
+        assert row_e0["scoring_version"] == "v2" and row_e0["discovery_tier"] == "early_discovery"
+
+        t_clk[0] += 900
+        db21.update_peak_mult(aud_early["address"], 0.00030)  # 2.50x pre-pump!
+        prom_info = _sample_midcap_info(addr=aud_early["address"], sym="EARL", price=0.00030, mc=300_000.0, liq=55_000.0, vol_1h=40_000.0, vol_5m=3_500.0, holders=1000)
+        aud_prom = evaluate_deep_audit(prom_info, _sample_sec(lp_burned=0.98), _sample_holders(), s21)
+        db21.upsert_audit(aud_prom)
+        row_p1 = db21.get_audit(aud_early["address"])
+        assert row_p1 and abs(row_p1["discovery_mc"] - 120_000.0) < 1.0, "discovery_mc overwritten on promotion!"
+        assert row_p1["pre_pump_peak_mult"] >= 2.49, f"pre_pump_peak_mult lost: {row_p1['pre_pump_peak_mult']}"
+
+        # Also insert a baseline V1 confirmed watchlist item at $600K MC (no pump)
+        conf_info = _sample_midcap_info(addr="CONF111111111111111111111111111111111111111", sym="CONF", price=0.00060, mc=600_000.0, liq=50_000.0, vol_1h=10_000.0, vol_5m=500.0, holders=900)
+        aud_conf_v1 = evaluate_deep_audit(conf_info, _sample_sec(), _sample_holders(), dict(DEFAULT_SETTINGS))
+        assert aud_conf_v1["verdict"] == "WATCHLIST"
+        db21.upsert_audit(aud_conf_v1)
+
+        pc = db21.pipeline_counts()
+        assert pc["watchlist"] == 1 and "early_discovery" in pc
+        dm = db21.discovery_metrics(s21)
+        assert dm["early_discovered_count"] == 1
+        assert dm["pre_pump_1_5x_count"] == 1 and dm["pre_pump_2x_count"] == 1
+        assert dm["by_scoring_version"]["v2"]["count"] == 1 and dm["by_scoring_version"]["v1"]["count"] == 1
+
+    # 4. RadarEngine Discovery V2.1 Integration: DexScreener latest/profiles, 1h trending, EARLY_DISCOVERY graduation & snapshot (Task 3 RED)
+    with tempfile.TemporaryDirectory() as tmp_d3:
+        t_clk3 = [1_760_900_000]
+        db3 = RadarDB(os.path.join(tmp_d3, "eng21.db"), clock_fn=lambda: float(t_clk3[0]))
+        s3 = db3.update_settings({
+            "early_discovery_enabled": True,
+            "early_mc_min": 80_000,
+            "early_min_liquidity": 15_000,
+            "adaptive_vol_by_phase": True,
+            "scoring_v2_clean": True,
+            "auto_paper_trade": True,
+        })
+        cli3 = GmgnClient()
+        cli3.market_hot_searches = lambda *a, **kw: []  # type: ignore[method-assign]
+        cli3.track_kol = lambda *a, **kw: {"list": []}  # type: ignore[method-assign]
+        cli3.track_smartmoney = lambda *a, **kw: {"list": []}  # type: ignore[method-assign]
+        eng3 = RadarEngine(db3, cli3)
+        early_ca = "ED21111111111111111111111111111111111111111"
+        trend_calls: list[dict[str, Any]] = []
+
+        def _fake_trending(interval: str, mc_min: int = 0, mc_max: int = 0, min_liq: int = 0, filters=None, limit: int = 60):
+            trend_calls.append({"interval": interval, "mc_min": mc_min, "min_liq": min_liq})
+            return {"data": {"rank": []}}
+
+        cli3.market_trending = _fake_trending  # type: ignore[method-assign]
+        eng3._tick()
+        assert trend_calls and trend_calls[0]["interval"] == "1h", f"Expected 1h trending first under V2.1, got {trend_calls}"
+        assert trend_calls[0]["mc_min"] == 80_000 and trend_calls[0]["min_liq"] == 15_000
+
+        seen_dexs_urls: list[str] = []
+
+        def _fake_dexs_json(url: str, timeout: int = 6):
+            seen_dexs_urls.append(url)
+            if "token-boosts" in url or "token-profiles" in url:
+                return [{"chainId": "solana", "tokenAddress": early_ca}]
+            if "tokens/v1/solana/" in url:
+                return [{
+                    "chainId": "solana",
+                    "baseToken": {"address": early_ca, "symbol": "E21"},
+                    "marketCap": 120_000.0,
+                    "liquidity": {"usd": 20_000.0},
+                    "volume": {"h1": 4_500.0, "m5": 700.0, "h6": 6_000.0},
+                    "txns": {"m5": {"buys": 9, "sells": 3}, "h1": {"buys": 40, "sells": 15}},
+                    "pairCreatedAt": int((time.time() - 1800) * 1000),
+                }]
+            return []
+
+        eng3.price_feed.fetch_dexs_json = _fake_dexs_json  # type: ignore[method-assign]
+        eng3._fetch_dexs_midcap_boosts(s3)
+        assert any(("token-boosts/latest/v1" in u or "token-profiles/latest/v1" in u) for u in seen_dexs_urls), f"No latest/profiles fetch: {seen_dexs_urls}"
+        queued_e = eng3._pop_highest_priority()
+        assert queued_e and queued_e[0] == early_ca, f"Early $120K DexScreener candidate not queued: {queued_e}"
+
+        # Run auto-audit in early band -> must produce EARLY_DISCOVERY, NEVER open Paper Trade!
+        cli3.token_info = lambda ca: _sample_midcap_info(  # type: ignore[method-assign]
+            addr=ca, sym="E21", price=0.00012, mc=120_000.0, liq=20_000.0, vol_1h=6_500.0, vol_5m=900.0, holders=450, buy_1h=4_500.0, sell_1h=2_000.0
+        )
+        cli3.token_security = lambda ca: _sample_sec(lp_burned=0.98)  # type: ignore[method-assign]
+        cli3.token_holders = lambda ca, limit=15: _sample_holders()  # type: ignore[method-assign]
+        eng3._run_auto_audit(early_ca, queued_e[1], s3)
+        aud_db = db3.get_audit(early_ca)
+        assert aud_db and aud_db["verdict"] == "EARLY_DISCOVERY", f"Expected EARLY_DISCOVERY in DB, got {aud_db}"
+        assert len(db3.get_open_paper_trades()) == 0, "EARLY_DISCOVERY must NEVER auto-open a Paper Trade!"
+
+        # Simulate climb to $270K MC ($0.00027 -> 2.25x) in live price feed -> _price_tick updates pre_pump_peak_mult, _lifecycle_tick graduates to early:wakeup
+        eng3.price_feed.prices[early_ca] = {
+            "price": 0.00027, "mc": 270_000.0, "liquidity": 48_000.0,
+            "vol_1h": 36_000.0, "vol_5m": 3_200.0, "vol_6h": 45_000.0,
+            "buys_5m": 18, "sells_5m": 6, "ts": int(time.time()), "dexs_ts": int(time.time()), "source": "DexScreener",
+        }
+        eng3.price_feed.fetch_batch = lambda addrs_arg: {early_ca: dict(eng3.price_feed.prices[early_ca])} if early_ca in addrs_arg else {}  # type: ignore[method-assign]
+        eng3._price_tick()
+        aud_climbed = db3.get_audit(early_ca)
+        assert aud_climbed and aud_climbed["pre_pump_peak_mult"] >= 2.24, f"pre_pump_peak_mult not updated on price tick: {aud_climbed}"
+
+        with eng3._queue_lock:
+            eng3._audited_ts.pop(early_ca, None)
+            eng3._watch_passive_until.pop(early_ca, None)
+        eng3._lifecycle_tick([], [], [], {early_ca: 1_000_000_000.0}, s3)
+        pop_wk = eng3._pop_highest_priority()
+        assert pop_wk and pop_wk[0] == early_ca and "early:wakeup" in pop_wk[1], f"Expected early:wakeup graduation, got {pop_wk}"
+
+        snap3 = eng3.snapshot()
+        assert "early_discovery" in snap3 and len(snap3["early_discovery"]) == 1
+        assert "discovery_metrics" in snap3 and snap3["discovery_metrics"]["pre_pump_2x_count"] == 1
+        assert snap3["pipeline"]["early_discovery"] == 1
+
+        # 5. Task 4 UI, Telemetry Panel & HTTP /api/state + /api/settings V2.1 Round-Trip (Task 4 RED)
+        import http.client
+        httpd21 = RadarHTTPServer(("127.0.0.1", 0), RadarHandler, eng3, db3, auth_user="admin", auth_pass="v21secret")
+        port21 = httpd21.server_address[1]
+        t21 = threading.Thread(target=httpd21.serve_forever, daemon=True)
+        t21.start()
+        try:
+            auth21 = "Basic " + base64.b64encode(b"admin:v21secret").decode()
+            hdr21 = {
+                "Authorization": auth21,
+                "Content-Type": "application/json",
+                "Origin": f"http://127.0.0.1:{port21}",
+                "Host": f"127.0.0.1:{port21}",
+                "X-DNSBP-Req": "1",
+            }
+            c21 = http.client.HTTPConnection("127.0.0.1", port21, timeout=5)
+            c21.request("POST", "/api/settings", body=json.dumps({
+                "early_discovery_enabled": True,
+                "early_mc_min": 85_000,
+                "early_min_liquidity": 18_000,
+                "adaptive_vol_by_phase": True,
+                "scoring_v2_clean": True,
+            }).encode("utf-8"), headers=hdr21)
+            r_post = c21.getresponse()
+            d_post = json.loads(r_post.read().decode("utf-8") or "{}")
+            assert r_post.status == 200 and d_post.get("ok") is True
+            assert d_post["settings"]["early_mc_min"] == 85_000 and d_post["settings"]["early_discovery_enabled"] is True
+
+            c21.request("GET", "/api/state", headers=hdr21)
+            r_get = c21.getresponse()
+            st21 = json.loads(r_get.read().decode("utf-8") or "{}")
+            c21.close()
+            assert r_get.status == 200
+            assert "early_discovery" in st21 and "discovery_metrics" in st21
+        finally:
+            httpd21.shutdown()
+            httpd21.server_close()
+
+        idx_html = open(os.path.join(os.path.dirname(__file__), "static", "index.html"), encoding="utf-8").read()
+        for tok in (
+            'data-tab="early"',
+            "cntEarly",
+            "EARLY DISCOVERY",
+            "discovery_metrics",
+            "Pre-Pump",
+            "set_early_discovery_enabled",
+            "'early_mc_min'",
+            "'early_min_liquidity'",
+            "set_adaptive_vol_by_phase",
+            "set_scoring_v2_clean",
+        ):
+            assert tok in idx_html, f"Missing V2.1 UI element in static/index.html: {tok}"
+
+    print("[TEST 18] Discovery V2.1 Early MC Band, Age/Phase Adaptive Gate, Hard Safety & Scoring V2 PASSED")
+
+
 if __name__ == "__main__":
     test_secret_migration_and_env_lock()
     test_circuit_breaker_and_limiter()
@@ -4320,4 +4575,5 @@ if __name__ == "__main__":
     test_phase2_runtime_data_and_sqlite_resilience()
     test_phase3_strategy_ssot_and_experiments()
     test_phase4_http_security_ui_and_docs()
+    test_discovery_v21_pipeline()
     print(f"\nALL 16 V{APP_VERSION} PURE MID-CAP TEST SUITES PASSED!")

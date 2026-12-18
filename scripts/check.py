@@ -196,7 +196,7 @@ function mkEl(id) {
     querySelectorAll(){ return []; }, closest(){ return null; }, getBoundingClientRect(){ return {top: 0}; },
   };
 }
-['sseDot','feedTxt','connBanner','quotaLabel','quotaTxt','liveDot','pauseBtn','soundBtn','cntSignals','cntArmed','cntPaper','cntWatch','cntHistory','leftBody','sortWrap','globalSearch','sortBy','marqueeTrack','pkLocked','pkEquity','pkPnl','pkPnlPct','pkBestMult','eqLiveBadge'].forEach(k => els.set(k, mkEl(k)));
+['sseDot','feedTxt','connBanner','quotaLabel','quotaTxt','liveDot','pauseBtn','soundBtn','cntSignals','cntArmed','cntPaper','cntWatch','cntEarly','cntHistory','leftBody','sortWrap','globalSearch','sortBy','marqueeTrack','pkLocked','pkEquity','pkPnl','pkPnlPct','pkBestMult','eqLiveBadge'].forEach(k => els.set(k, mkEl(k)));
 const sandbox = {
   console, Math, Date, Number, String, Boolean, Array, Object, Map, Set, JSON, RegExp, Error, Promise, parseFloat, parseInt, isNaN, isFinite, encodeURIComponent, decodeURIComponent,
   document: {
@@ -220,7 +220,8 @@ const testHarness = `
   const tStr = fmtBarTime(1734500000, false);
   if (!tStr || !tStr.includes(':')) throw new Error('fmtBarTime failed: ' + tStr);
   STATE = {
-    state_rev: 1, alert_seq: 0, trending_1h: [], signals: [], armed: [], watchlist: [], history: [],
+    state_rev: 1, alert_seq: 0, trending_1h: [], signals: [], armed: [], watchlist: [], early_discovery: [], history: [],
+    discovery_metrics: { total_discovered: 2, early_discovered_count: 1, graduated_from_early_count: 1, pre_pump_1_5x_count: 1, pre_pump_1_5x_rate_pct: 50.0, pre_pump_2x_count: 1, pre_pump_2x_rate_pct: 50.0, by_scoring_version: { v1: { count: 1 }, v2: { count: 1, pre_pump_2x_count: 1, pre_pump_2x_rate_pct: 100.0 } }, top_pre_pump: [] },
     manual_audits: {}, paper_audits: {}, logs: [], rate_limit: { used: 0, limit: 10 },
     price_feed: { source: 'Jupiter', sol_usd: 200 },
     circuit_breaker: { tripped: true, reasons: ['Daily loss'] },
@@ -231,8 +232,12 @@ const testHarness = `
   };
   CLOSED_PNL_BASELINE = 0;
   const pHtml = renderPaperView();
-  if (!pHtml.includes('cbAlertBanner') || !pHtml.includes('paperTruncNote') || !pHtml.includes('+$6.65')) {
-    throw new Error('renderPaperView missing CB banner / trunc note / live KPI!');
+  if (!pHtml.includes('cbAlertBanner') || !pHtml.includes('paperTruncNote') || !pHtml.includes('+$6.65') || !pHtml.includes('Pre-Pump Discovery')) {
+    throw new Error('renderPaperView missing CB banner / trunc note / live KPI / Pre-Pump Discovery!');
+  }
+  const eHtml = renderTokenTable([{ address: 'ED111', symbol: 'ERL', mc: 120000, liquidity: 20000, score: 78, detail: { scoring_v2: true, hold_tag: 'PANTAU' }, reasons: ['Breakout'] }], 'early');
+  if (!eHtml.includes('ERL') || !eHtml.includes('PANTAU')) {
+    throw new Error('renderTokenTable(early) failed: ' + eHtml);
   }
   applyDeltaPacket({ state_rev: 1, rate_limit: { used: 1, limit: 10 }, price_feed: { source: 'Jupiter', sol_usd: 205 }, prices: { TOK1111111111111111111111111111111111111111: { p: 1.3, mc: 1300000 } } });
   if (Math.abs(STATE.paper_trades[0].current_price - 1.3) > 1e-9) throw new Error('applyDeltaPacket failed');

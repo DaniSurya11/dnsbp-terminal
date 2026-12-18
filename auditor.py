@@ -179,6 +179,7 @@ def evaluate_kill_switches(
     dexscr_upd: bool = False,
     bundler_top15_cnt: int = 0,
     defer_cto_check: bool = False,
+    age_hours: Optional[float] = None,
 ) -> tuple[list[str], list[str], dict[str, bool]]:
     """Single Source of Truth kill-switch evaluation shared by quick_screen, _run_auto_audit, and evaluate_deep_audit."""
     red_flags: list[str] = []
@@ -187,31 +188,42 @@ def evaluate_kill_switches(
     mc_min = ffloat(settings.get("mc_min", 250000))
     mc_max = ffloat(settings.get("mc_max", 15000000))
     min_liq = ffloat(settings.get("min_liquidity", 30000))
+    early_disc_on = bool(settings.get("early_discovery_enabled", False))
+    early_mc_min = ffloat(settings.get("early_mc_min", 80000))
+    early_min_liq = ffloat(settings.get("early_min_liquidity", 15000))
+    in_early_band = bool(early_disc_on and mc > 0 and early_mc_min <= mc < mc_min)
+    eff_mc_min = min(mc_min, early_mc_min) if early_disc_on else mc_min
+    eff_min_liq = early_min_liq if in_early_band else min_liq
     max_bnd = ffloat(settings.get("max_bundler_pct", 25.0))
     max_t10 = ffloat(settings.get("max_top10_pct", 24.0))
     max_bot = ffloat(settings.get("max_bot_pct", 70.0))
     max_dev = ffloat(settings.get("max_dev_hold_pct", 3.0))
     min_watch_vol = ffloat(settings.get("min_watchlist_vol_1h", 3000))
+    eff_watch_vol = min_watch_vol
+    if in_early_band:
+        eff_watch_vol = 1200.0 if (age_hours is not None and age_hours < 2.0) else min(min_watch_vol, 2000.0)
+    elif bool(settings.get("adaptive_vol_by_phase", False)) and age_hours is not None and age_hours < 2.0:
+        eff_watch_vol = min(min_watch_vol, 2000.0)
 
     max_ratio = max_mc_lp_for(mc, liq) + (3.0 if stage == "quick" else 0.0)
     if stage == "quick":
-        if mc > 0 and not (mc_min <= mc <= mc_max):
-            return [f"MC di luar rentang Mid-Cap (${mc:,.0f})"], [], {"mature_mid": False, "early_cto_used": False, "exempt_cre_rug": False}
-        if liq > 0 and liq < (min_liq * 0.90):
-            red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f})")
+        if mc > 0 and not (eff_mc_min <= mc <= mc_max):
+            return [f"MC di luar rentang Mid-Cap (${mc:,.0f})"], [], {"mature_mid": False, "early_cto_used": False, "exempt_cre_rug": False, "early_mode": False}
+        if liq > 0 and liq < (eff_min_liq * 0.90):
+            red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${eff_min_liq:,.0f})")
         if liq > 0 and mc > 0 and (mc / liq) > max_ratio:
             red_flags.append(f"Rasio MC/LP ekstrem ({mc/liq:.1f}x > {max_ratio:.0f}x)")
         if vol_1h is not None:
-            floor_v = (min_watch_vol * 0.4) if vol_is_avg else min_watch_vol
+            floor_v = (eff_watch_vol * 0.4) if vol_is_avg else eff_watch_vol
             if vol_1h < floor_v:
-                red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${min_watch_vol:,.0f})")
+                red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${eff_watch_vol:,.0f})")
     else:
-        if liq < min_liq:
-            red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f} — rawan rug)")
+        if liq < eff_min_liq:
+            red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${eff_min_liq:,.0f} — rawan rug)")
         elif liq > 0 and mc > 0 and (mc / liq) > max_ratio:
             red_flags.append(f"Rasio MC/LP bahaya ({mc/liq:.1f}x > {max_ratio:.0f}x — illiquid)")
-        if min_watch_vol > 0 and vol_1h is not None and vol_1h < min_watch_vol:
-            red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${min_watch_vol:,.0f} — pasar tidak aktif)")
+        if eff_watch_vol > 0 and vol_1h is not None and vol_1h < eff_watch_vol:
+            red_flags.append(f"Volume 1j terlalu mati (${vol_1h:,.0f} < ${eff_watch_vol:,.0f} — pasar tidak aktif)")
 
     if bundler_pct >= max_bnd:
         red_flags.append(f"Bundler {bundler_pct:.1f}% melanggar batas < {max_bnd:.0f}%")
@@ -277,6 +289,7 @@ def evaluate_kill_switches(
         "mature_mid": is_exempt,
         "early_cto_used": early_cto_used,
         "exempt_cre_rug": bool(is_exempt and (cre_cnt >= 50 or rug_ratio_pct >= 70.0)),
+        "early_mode": in_early_band,
     }
 
 
@@ -400,24 +413,76 @@ def passes_volume_gate(
     buy_vol_1h: float,
     sell_vol_1h: float,
     settings: dict[str, Any],
+    *,
+    age_hours: Optional[float] = None,
+    mc: float = 0.0,
+    discovery_phase: str = "",
+    buys_5m: int = 0,
+    sells_5m: int = 0,
 ) -> tuple[bool, bool, str]:
-    """V4.1 Adaptive Volume Gate for Pure Mid-Cap Swing.
+    """V4.1+V2.1 Adaptive Volume Gate by Token Age & Discovery Phase.
 
     Returns (passed, is_adaptive_pass, reason):
     - Standard pass: vol_1h >= min_vol_1h and vol_5m >= min_vol_5m
-    - Adaptive Mid-Cap pass: established liquid Mid-Cap (LP >= $150K or Vol 6h >= $120K)
-      with vol_1h >= adaptive_min_vol_1h ($15K), vol_5m >= max($750, 50% min_vol_5m),
-      and healthy 1h buy-flow (buy_1h >= 0.95 * sell_1h).
+    - Early phase ($80K..$250K): age-calibrated floors (young <2h, emerging <12h, mature >=12h)
+    - Confirmed adaptive_vol_by_phase: young launch (<2h) & emerging (2-12h) with positive buy flow
+    - Legacy Established Mid-Cap fallback: LP >= $150K or Vol 6h >= $120K with vol_1h >= adaptive_min_vol_1h
     """
     min_v1 = ffloat(settings.get("min_vol_1h", 25000.0))
     min_v5 = ffloat(settings.get("min_vol_5m", 2000.0))
     if vol_1h >= min_v1 and vol_5m >= min_v5:
         return True, False, ""
 
+    flow_known = (buy_vol_1h > 0 or sell_vol_1h > 0)
+    txns_known = (buys_5m + sells_5m) > 0
+    mc_min = ffloat(settings.get("mc_min", 250000.0))
+    early_disc_on = bool(settings.get("early_discovery_enabled", False))
+    early_mc_min = ffloat(settings.get("early_mc_min", 80000.0))
+    eff_phase = discovery_phase or (
+        "early" if (early_disc_on and mc > 0 and early_mc_min <= mc < mc_min) else "confirmed"
+    )
+
+    if eff_phase == "early":
+        healthy_early = (buy_vol_1h >= sell_vol_1h * 0.90) if flow_known else (
+            (buys_5m >= sells_5m) if txns_known else True
+        )
+        if not healthy_early:
+            return False, False, ""
+        if age_hours is not None and age_hours < 2.0:
+            if vol_1h >= 2_000.0 and vol_5m >= 400.0:
+                return True, True, f"Adaptive Early (<2j): Vol 1h ${vol_1h:,.0f}, 5m ${vol_5m:,.0f}"
+            return False, False, ""
+        if age_hours is None or age_hours < 12.0:
+            if vol_1h >= 5_000.0 and vol_5m >= 750.0:
+                return True, True, f"Adaptive Early (<12j): Vol 1h ${vol_1h:,.0f}, 5m ${vol_5m:,.0f}"
+            return False, False, ""
+        if vol_1h >= 12_000.0 and vol_5m >= 1_200.0:
+            return True, True, f"Adaptive Early (>=12j): Vol 1h ${vol_1h:,.0f}, 5m ${vol_5m:,.0f}"
+        return False, False, ""
+
+    if bool(settings.get("adaptive_vol_by_phase", False)) and age_hours is not None:
+        if age_hours < 2.0:
+            pos_flow = (buy_vol_1h >= sell_vol_1h * 1.05) if flow_known else (
+                (buys_5m > sells_5m) if txns_known else True
+            )
+            if pos_flow and vol_1h >= max(8_000.0, min_v1 * 0.40) and vol_5m >= max(1_200.0, min_v5 * 0.75):
+                return (
+                    True,
+                    True,
+                    f"Adaptive Launch (<2j, {age_hours:.1f}j): Vol 5m ${vol_5m:,.0f} & arus beli aktif",
+                )
+        elif age_hours < 12.0:
+            healthy_em = (buy_vol_1h >= sell_vol_1h * 0.98) if flow_known else True
+            if healthy_em and vol_1h >= max(15_000.0, min_v1 * 0.70) and vol_5m >= min_v5:
+                return (
+                    True,
+                    True,
+                    f"Adaptive Emerging (2-12j, {age_hours:.1f}j): Vol 1h ${vol_1h:,.0f}",
+                )
+
     adapt_v1 = ffloat(settings.get("adaptive_min_vol_1h", 15000.0))
     min_v5_adapt = min(min_v5, max(750.0, min_v5 * 0.50)) if min_v5 > 0 else 0.0
     established = (liq >= 150_000.0) or (vol_6h >= 120_000.0)
-    flow_known = (buy_vol_1h > 0 or sell_vol_1h > 0)
     healthy_flow = (buy_vol_1h >= sell_vol_1h * 0.95) if flow_known else True
     if adapt_v1 > 0 and vol_1h >= adapt_v1 and vol_5m >= min_v5_adapt and established and healthy_flow:
         return (
@@ -474,6 +539,13 @@ def quick_screen_candidate(cand: dict[str, Any], settings: dict[str, Any]) -> tu
         ("cto_flag" in cand and cand.get("cto_flag") is not None)
         or ("dexscr_update_link" in cand and cand.get("dexscr_update_link") is not None)
     )
+    cand_age_h: Optional[float] = None
+    if cand.get("age_hours") is not None:
+        cand_age_h = max(0.0, ffloat(cand.get("age_hours")))
+    else:
+        pts_raw = fint(cand.get("pair_created_ts"))
+        if pts_raw > 1_600_000_000:
+            cand_age_h = round(max(0.0, (time.time() - pts_raw) / 3600.0), 2)
     reds, _, _ = evaluate_kill_switches(
         stage="quick",
         mc=ffloat(cand.get("mc")),
@@ -494,6 +566,7 @@ def quick_screen_candidate(cand: dict[str, Any], settings: dict[str, Any]) -> tu
         cto_flag=bool(cand.get("cto_flag")),
         dexscr_upd=bool(cand.get("dexscr_update_link")),
         defer_cto_check=(not has_cto_meta),
+        age_hours=cand_age_h,
     )
     return (len(reds) == 0), reds
 
@@ -1119,19 +1192,31 @@ def evaluate_deep_audit(
     mc_min = ffloat(settings.get("mc_min", 250000))
     mc_max = ffloat(settings.get("mc_max", 15000000))
     min_liq = ffloat(settings.get("min_liquidity", 30000))
+    early_disc_on = bool(settings.get("early_discovery_enabled", False))
+    early_mc_min = ffloat(settings.get("early_mc_min", 80000))
+    early_min_liq = ffloat(settings.get("early_min_liquidity", 15000))
+    in_mc_band_pre = (mc_min <= mc <= mc_max)
+    in_early_band = bool(early_disc_on and mc > 0 and early_mc_min <= mc < mc_min)
+    eff_min_liq = early_min_liq if in_early_band else min_liq
     min_vol_1h = ffloat(settings.get("min_vol_1h", 25000))
     min_vol_5m = ffloat(settings.get("min_vol_5m", 2000))
     min_watch_vol_1h = ffloat(settings.get("min_watchlist_vol_1h", 3000))
 
-    # V4.1 Adaptive Mid-Cap Volume Gate (allows high-LP / high-6h-vol established coins cleanly!)
+    # V4.1+V2.1 Adaptive Age/Phase Volume Gate
     vol_ok, adaptive_vol_pass, adaptive_vol_note = passes_volume_gate(
-        vol_1h, vol_5m, vol_6h, liq, buy_vol_1h, sell_vol_1h, settings
+        vol_1h, vol_5m, vol_6h, liq, buy_vol_1h, sell_vol_1h, settings,
+        age_hours=age_hours, mc=mc,
+        discovery_phase=("early" if in_early_band else "confirmed"),
+        buys_5m=buys_5m, sells_5m=sells_5m,
     )
-    eff_min_vol_5m = (
-        (min(min_vol_5m, max(750.0, min_vol_5m * 0.50)) if min_vol_5m > 0 else 0.0)
-        if adaptive_vol_pass
-        else min_vol_5m
-    )
+    if in_early_band:
+        eff_min_vol_5m = max(400.0, min_vol_5m * 0.40) if min_vol_5m > 0 else 0.0
+    else:
+        eff_min_vol_5m = (
+            (min(min_vol_5m, max(750.0, min_vol_5m * 0.50)) if min_vol_5m > 0 else 0.0)
+            if adaptive_vol_pass
+            else min_vol_5m
+        )
 
     timing_status, timing_note = classify_entry_timing(
         price, price_5m, ath_price, buy_vol_5m, sell_vol_5m,
@@ -1167,8 +1252,8 @@ def evaluate_deep_audit(
 
     if holders_missing and not deferred_security:
         priority_yellows.append("Data Top 15 holder gagal dimuat (fail-closed — wajib cek ulang)")
-    if liq < min_liq:
-        red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${min_liq:,.0f})")
+    if liq < eff_min_liq:
+        red_flags.append(f"LP terlalu tipis (${liq:,.0f} < ${eff_min_liq:,.0f})")
     max_mc_lp = max_mc_lp_for(mc, liq)
     if mc_lp_ratio > max_mc_lp:
         red_flags.append(f"Rasio MC/LP bahaya ({mc_lp_ratio:.1f}x > {max_mc_lp:.0f}x — illiquid)")
@@ -1196,6 +1281,7 @@ def evaluate_deep_audit(
         cto_flag=cto_flag,
         dexscr_upd=dexscr_upd,
         bundler_top15_cnt=h_audit["bundler_top15_cnt"],
+        age_hours=age_hours,
     )
     red_flags.extend(ks_reds)
     yellow_flags.extend(ks_yellows)
@@ -1260,8 +1346,12 @@ def evaluate_deep_audit(
     if narr.get("ct_confluence"):
         positives.append("Lapis 5: CT ALPHA CONFLUENCE — cocok dengan daftar X Alpha kamu!")
 
-    in_mc_band = (mc_min <= mc <= mc_max)
-    if not in_mc_band:
+    in_mc_band = in_mc_band_pre
+    if in_early_band:
+        priority_yellows.append(
+            f"Early Discovery (<${mc_min:,.0f} MC: ${mc:,.0f}, LP ${liq:,.0f}) — pantau pertumbuhan sebelum konfirmasi Mid-Cap"
+        )
+    elif not in_mc_band:
         priority_yellows.append(f"MC ${mc:,.0f} di luar zona Mid-Cap (${mc_min:,.0f}-${mc_max:,.0f})")
 
     # 1h Sell-Flow Pressure Guard (V4.0): hold if sellers dominate 1h volume by > 1.45x
@@ -1521,7 +1611,9 @@ def evaluate_deep_audit(
     if trend_12h == "UPTREND":
         fuel_score += 6
     if scoring_v2 and age_hours is not None:
-        if age_hours >= 24.0 and vol_1h < 80_000.0:
+        if age_hours < 6.0 and buy_velocity_1h >= 1.25 and vol_5m >= 1000.0:
+            fuel_score += 6
+        elif age_hours >= 24.0 and vol_1h < 80_000.0:
             fuel_score -= 10
         elif age_hours >= 12.0 and vol_1h < 50_000.0:
             fuel_score -= 6
@@ -1546,6 +1638,8 @@ def evaluate_deep_audit(
     fail_closed = sec_missing or holders_missing
     if red_flags:
         verdict = "REJECTED"
+    elif in_early_band:
+        verdict = "EARLY_DISCOVERY"
     elif (
         (not fail_closed)
         and (not low_momentum)
@@ -1573,9 +1667,26 @@ def evaluate_deep_audit(
     else:
         entry_stage = "NONE"
 
-    # Compute explicit Watchlist hold_tag & guarantee non-empty Watchlist reason (NEVER mask DOWNTREND/ARUS JUAL!)
+    discovery_tier = (
+        "scout_pass" if verdict == "SCOUT_PASS"
+        else ("early_discovery" if verdict == "EARLY_DISCOVERY" else "confirmed_watchlist")
+    )
+    scoring_ver = "v2" if scoring_v2 else "v1"
+
+    # Compute explicit Watchlist / Early Discovery hold_tag & guarantee non-empty reason
     hold_tag = ""
-    if verdict == "WATCHLIST":
+    if verdict == "EARLY_DISCOVERY":
+        if midcap_downtrend:
+            hold_tag = "DOWNTREND"
+        elif sell_flow_heavy:
+            hold_tag = "ARUS JUAL"
+        elif timing_status == "PISAU_JATUH":
+            hold_tag = "PISAU JATUH"
+        elif deferred_security:
+            hold_tag = "EARLY LITE"
+        else:
+            hold_tag = "EARLY DISCOVERY"
+    elif verdict == "WATCHLIST":
         if midcap_downtrend:
             hold_tag = "DOWNTREND"
         elif severe_distribution:
@@ -1640,7 +1751,9 @@ def evaluate_deep_audit(
         "source_tag": source_tag,
         "timing_status": timing_status,
         "hold_tag": hold_tag,
-        "reasons": red_flags if red_flags else (yellow_flags if verdict == "WATCHLIST" else positives[:4]),
+        "discovery_tier": discovery_tier,
+        "scoring_version": scoring_ver,
+        "reasons": red_flags if red_flags else (yellow_flags if verdict in ("WATCHLIST", "EARLY_DISCOVERY") else positives[:4]),
         "detail": {
             "gmgn_url": f"https://gmgn.ai/sol/token/{addr}",
             "pool_address": pool_address,
@@ -1663,6 +1776,8 @@ def evaluate_deep_audit(
             "cto_early_exempt": bool(ks_meta.get("early_cto_used")),
             "cex_ti_exempt": bool(cex_ti_exempt),
             "scoring_v2": bool(scoring_v2),
+            "scoring_version": scoring_ver,
+            "discovery_tier": discovery_tier,
             "sl_source": plan.get("sl_source", "FIXED"),
             "vol_6h": round(vol_6h, 2),
             "vol_24h": round(vol_24h, 2),

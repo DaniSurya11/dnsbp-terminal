@@ -63,6 +63,10 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "soft_bep_mode": "legacy_minus3",
     "cto_early_exemption": False,
     "cex_transfer_in_exemption": False,
+    "early_discovery_enabled": False,
+    "early_mc_min": 80000,
+    "early_min_liquidity": 15000,
+    "adaptive_vol_by_phase": False,
     "scoring_v2_clean": False,
     "watchlist_grace_mins": 15.0,
     "max_active_watchlist": 60,
@@ -463,7 +467,13 @@ class RadarDB:
                     detail_json TEXT,
                     first_seen_ts INTEGER,
                     updated_ts INTEGER,
-                    quote_ts INTEGER DEFAULT 0
+                    quote_ts INTEGER DEFAULT 0,
+                    discovery_mc REAL DEFAULT 0,
+                    discovery_price REAL DEFAULT 0,
+                    discovery_ts INTEGER DEFAULT 0,
+                    pre_pump_peak_mult REAL DEFAULT 1.0,
+                    discovery_tier TEXT DEFAULT '',
+                    scoring_version TEXT DEFAULT 'v1'
                 );
 
                 CREATE TABLE IF NOT EXISTS paper_trades (
@@ -527,11 +537,37 @@ class RadarDB:
                 ("peak_mult", "REAL DEFAULT 1.0"),
                 ("expired_reason", "TEXT DEFAULT ''"),
                 ("quote_ts", "INTEGER DEFAULT 0"),
+                ("discovery_mc", "REAL DEFAULT 0"),
+                ("discovery_price", "REAL DEFAULT 0"),
+                ("discovery_ts", "INTEGER DEFAULT 0"),
+                ("pre_pump_peak_mult", "REAL DEFAULT 1.0"),
+                ("discovery_tier", "TEXT DEFAULT ''"),
+                ("scoring_version", "TEXT DEFAULT 'v1'"),
             ]:
                 if col_name not in audit_cols:
                     conn.execute(f"ALTER TABLE audits ADD COLUMN {col_name} {col_def}")
             if "quote_ts" not in audit_cols:
                 conn.execute("UPDATE audits SET quote_ts = COALESCE(updated_ts, first_seen_ts, 0) WHERE quote_ts = 0")
+            if "discovery_price" not in audit_cols:
+                conn.execute(
+                    """
+                    UPDATE audits SET
+                        discovery_mc = COALESCE(NULLIF(mc, 0), signal_mc, 0),
+                        discovery_price = COALESCE(NULLIF(price, 0), signal_price, 0),
+                        discovery_ts = COALESCE(NULLIF(first_seen_ts, 0), updated_ts, 0),
+                        pre_pump_peak_mult = CASE
+                            WHEN COALESCE(NULLIF(price, 0), signal_price, 0) > 0 AND COALESCE(peak_price, 0) > 0
+                            THEN MAX(1.0, ROUND(peak_price / COALESCE(NULLIF(price, 0), signal_price), 2))
+                            ELSE MAX(1.0, COALESCE(peak_mult, 1.0))
+                        END,
+                        discovery_tier = CASE
+                            WHEN verdict = 'SCOUT_PASS' OR verdict = 'ENTERED' THEN 'scout_pass'
+                            WHEN verdict = 'EARLY_DISCOVERY' THEN 'early_discovery'
+                            ELSE 'confirmed_watchlist'
+                        END
+                    WHERE COALESCE(discovery_price, 0) = 0
+                    """
+                )
 
             paper_cols = {r["name"] for r in conn.execute("PRAGMA table_info(paper_trades)").fetchall()}
             for col_name, col_def in [
@@ -698,6 +734,8 @@ class RadarDB:
             "mc_min": (50_000.0, 50_000_000.0),
             "mc_max": (100_000.0, 500_000_000.0),
             "min_liquidity": (5_000.0, 50_000_000.0),
+            "early_mc_min": (20_000.0, 500_000.0),
+            "early_min_liquidity": (5_000.0, 100_000.0),
             "max_bundler_pct": (1.0, 99.0),
             "max_top10_pct": (5.0, 99.0),
             "max_bot_pct": (5.0, 99.0),
@@ -893,7 +931,8 @@ class RadarDB:
             prev = conn.execute(
                 """
                 SELECT verdict, entry_stage, first_seen_ts, updated_ts, archived, signal_price, signal_mc,
-                       peak_price, peak_mult, armed_ts, triggered_ts, expired_reason
+                       peak_price, peak_mult, armed_ts, triggered_ts, expired_reason,
+                       discovery_mc, discovery_price, discovery_ts, pre_pump_peak_mult
                 FROM audits WHERE address = ?
                 """,
                 (addr,),
@@ -994,11 +1033,41 @@ class RadarDB:
                 armed_ts = now
             elif entry_stage == "ENTRY_TRIGGERED" and (triggered_ts == 0 or is_new_pass):
                 triggered_ts = now
-            # Prevent passive Watchlist Hemat re-audits from resetting updated_ts and creating immortal Watchlist zombies
+            # Prevent passive Watchlist / Early Discovery re-audits from resetting updated_ts
             eff_updated_ts = (
                 int(prev["updated_ts"] or now)
-                if (preserve_updated_ts and prev is not None and prev["verdict"] == "WATCHLIST" and verdict == "WATCHLIST" and archived == 0 and int(prev["updated_ts"] or 0) > 0)
+                if (
+                    preserve_updated_ts
+                    and prev is not None
+                    and prev["verdict"] in ("WATCHLIST", "EARLY_DISCOVERY")
+                    and prev["verdict"] == verdict
+                    and archived == 0
+                    and int(prev["updated_ts"] or 0) > 0
+                )
                 else now
+            )
+            prev_disc_mc = float(prev["discovery_mc"] or 0) if (prev and "discovery_mc" in prev.keys()) else 0.0
+            prev_disc_p = float(prev["discovery_price"] or 0) if (prev and "discovery_price" in prev.keys()) else 0.0
+            prev_disc_ts = int(prev["discovery_ts"] or 0) if (prev and "discovery_ts" in prev.keys()) else 0
+            disc_mc = prev_disc_mc if prev_disc_mc > 0 else float(audit.get("mc", 0))
+            disc_p = prev_disc_p if prev_disc_p > 0 else cur_p
+            disc_ts = prev_disc_ts if prev_disc_ts > 0 else (first_seen or now)
+            prev_pre_m = float(prev["pre_pump_peak_mult"] or 1.0) if (prev and "pre_pump_peak_mult" in prev.keys()) else 1.0
+            cur_pre_m = round(max(prev_pre_m, (peak_p / disc_p) if (disc_p > 0 and peak_p > 0) else 1.0), 2)
+            raw_det_v = audit.get("detail")
+            det_obj: dict[str, Any] = raw_det_v if isinstance(raw_det_v, dict) else {}
+            disc_tier = str(
+                audit.get("discovery_tier")
+                or det_obj.get("discovery_tier")
+                or (
+                    "scout_pass" if verdict in ("SCOUT_PASS", "ENTERED")
+                    else ("early_discovery" if verdict == "EARLY_DISCOVERY" else "confirmed_watchlist")
+                )
+            )
+            sc_ver = str(
+                audit.get("scoring_version")
+                or det_obj.get("scoring_version")
+                or ("v2" if bool(det_obj.get("scoring_v2")) else "v1")
             )
             conn.execute(
                 """
@@ -1009,8 +1078,10 @@ class RadarDB:
                     visiting_count, smart_wallets, kol_wallets, transfer_in_cnt, transfer_in_pct,
                     source_tag, timing_status, archived, signal_price, signal_mc,
                     peak_price, peak_mult, expired_reason, armed_ts, triggered_ts,
-                    reasons_json, detail_json, first_seen_ts, updated_ts, quote_ts
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    reasons_json, detail_json, first_seen_ts, updated_ts, quote_ts,
+                    discovery_mc, discovery_price, discovery_ts, pre_pump_peak_mult,
+                    discovery_tier, scoring_version
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     addr,
@@ -1055,12 +1126,24 @@ class RadarDB:
                     first_seen,
                     eff_updated_ts,
                     now,
+                    disc_mc,
+                    disc_p,
+                    disc_ts,
+                    cur_pre_m,
+                    disc_tier,
+                    sc_ver,
                 ),
             )
             audit["signal_price"] = sig_price
             audit["signal_mc"] = sig_mc
             audit["peak_price"] = peak_p
             audit["peak_mult"] = round(peak_m, 2)
+            audit["discovery_mc"] = disc_mc
+            audit["discovery_price"] = disc_p
+            audit["discovery_ts"] = disc_ts
+            audit["pre_pump_peak_mult"] = cur_pre_m
+            audit["discovery_tier"] = disc_tier
+            audit["scoring_version"] = sc_ver
             audit["entry_stage"] = entry_stage
             audit["armed_ts"] = armed_ts
             audit["triggered_ts"] = triggered_ts
@@ -1073,19 +1156,27 @@ class RadarDB:
             return
         with self._lock, self._conn() as conn:
             row = conn.execute(
-                "SELECT signal_price, price, peak_price, peak_mult FROM audits WHERE address = ?",
+                "SELECT signal_price, price, peak_price, peak_mult, discovery_price, pre_pump_peak_mult FROM audits WHERE address = ?",
                 (address,),
             ).fetchone()
             if not row:
                 return
             base_p = float(row["signal_price"] or row["price"] or 0)
             prev_peak = float(row["peak_price"] or 0)
+            disc_p = float(row["discovery_price"] or base_p or 0)
+            prev_pre_m = float(row["pre_pump_peak_mult"] or 1.0)
+            new_pre_m = max(prev_pre_m, round(live_price / disc_p, 2)) if disc_p > 0 else prev_pre_m
             if live_price <= prev_peak:
+                if new_pre_m > prev_pre_m:
+                    conn.execute(
+                        "UPDATE audits SET pre_pump_peak_mult = ? WHERE address = ?",
+                        (new_pre_m, address),
+                    )
                 return
             new_mult = round(live_price / base_p, 2) if base_p > 0 else float(row["peak_mult"] or 1.0)
             conn.execute(
-                "UPDATE audits SET peak_price = ?, peak_mult = ? WHERE address = ?",
-                (live_price, max(new_mult, float(row["peak_mult"] or 1.0)), address),
+                "UPDATE audits SET peak_price = ?, peak_mult = ?, pre_pump_peak_mult = ? WHERE address = ?",
+                (live_price, max(new_mult, float(row["peak_mult"] or 1.0)), new_pre_m, address),
             )
 
     def promote_armed_to_triggered(
@@ -1346,6 +1437,7 @@ class RadarDB:
 
     def pipeline_counts(self) -> dict[str, int]:
         with self._lock, self._conn() as conn:
+            early = conn.execute("SELECT COUNT(*) FROM audits WHERE verdict = 'EARLY_DISCOVERY' AND archived = 0").fetchone()[0]
             watch = conn.execute("SELECT COUNT(*) FROM audits WHERE verdict = 'WATCHLIST' AND archived = 0").fetchone()[0]
             armed = conn.execute(
                 "SELECT COUNT(*) FROM audits WHERE verdict = 'SCOUT_PASS' AND entry_stage = 'ARMED' AND archived = 0"
@@ -1357,14 +1449,123 @@ class RadarDB:
                 "SELECT COUNT(*) FROM audits WHERE verdict = 'EXPIRED' OR (archived = 1 AND verdict NOT IN ('REJECTED', 'ENTERED'))"
             ).fetchone()[0]
             winners_2x = conn.execute(
-                "SELECT COUNT(*) FROM audits WHERE peak_mult >= 2.0 AND verdict IN ('SCOUT_PASS','WATCHLIST','ENTERED','EXPIRED')"
+                "SELECT COUNT(*) FROM audits WHERE COALESCE(NULLIF(pre_pump_peak_mult, 0), peak_mult, 1.0) >= 2.0 AND verdict IN ('EARLY_DISCOVERY','SCOUT_PASS','WATCHLIST','ENTERED','EXPIRED')"
             ).fetchone()[0]
         return {
+            "early_discovery": early,
             "watchlist": watch,
             "armed": armed,
             "signals": sigs,
             "history": hist,
             "winners_2x": winners_2x,
+        }
+
+    def discovery_metrics(self, settings: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        """Pre-pump discovery recall & Scoring V1 vs V2 telemetry (not vanity Watchlist size!)."""
+        cfg = settings or {}
+        mc_min = float(cfg.get("mc_min", 250000.0))
+        with self._lock, self._conn() as conn:
+            rows = conn.execute(
+                """
+                SELECT address, symbol, verdict, score, mc, peak_price, peak_mult,
+                       discovery_mc, discovery_price, discovery_ts,
+                       pre_pump_peak_mult, discovery_tier, scoring_version, archived, first_seen_ts
+                FROM audits
+                WHERE verdict IN ('EARLY_DISCOVERY','WATCHLIST','SCOUT_PASS','ENTERED','EXPIRED')
+                  AND COALESCE(NULLIF(discovery_price, 0), price, 0) > 0
+                """
+            ).fetchall()
+
+        total = len(rows)
+        early_disc = 0
+        early_active = 0
+        conf_wl = 0
+        graduated = 0
+        pre_15 = 0
+        pre_20 = 0
+        mc_sum = 0.0
+        mc_cnt = 0
+        ver_acc: dict[str, dict[str, Any]] = {
+            "v1": {"count": 0, "score_sum": 0, "disc_mc_sum": 0.0, "disc_mc_cnt": 0, "mult_sum": 0.0, "pre_15": 0, "pre_20": 0},
+            "v2": {"count": 0, "score_sum": 0, "disc_mc_sum": 0.0, "disc_mc_cnt": 0, "mult_sum": 0.0, "pre_15": 0, "pre_20": 0},
+        }
+        catches: list[dict[str, Any]] = []
+        for r in rows:
+            verdict = str(r["verdict"] or "")
+            archived = int(r["archived"] or 0)
+            d_mc = float(r["discovery_mc"] or r["mc"] or 0.0)
+            d_p = float(r["discovery_price"] or 0.0)
+            pk_p = float(r["peak_price"] or 0.0)
+            pre_m = float(r["pre_pump_peak_mult"] or r["peak_mult"] or 1.0)
+            if d_p > 0 and pk_p > 0:
+                pre_m = max(pre_m, round(pk_p / d_p, 2))
+            if d_mc > 0:
+                mc_sum += d_mc
+                mc_cnt += 1
+            if 0.0 < d_mc < mc_min:
+                early_disc += 1
+                if verdict in ("WATCHLIST", "SCOUT_PASS", "ENTERED"):
+                    graduated += 1
+            if verdict == "EARLY_DISCOVERY" and archived == 0:
+                early_active += 1
+            elif verdict == "WATCHLIST" and archived == 0:
+                conf_wl += 1
+            if pre_m >= 1.5:
+                pre_15 += 1
+            if pre_m >= 2.0:
+                pre_20 += 1
+            sv = "v2" if str(r["scoring_version"] or "v1") == "v2" else "v1"
+            b = ver_acc[sv]
+            b["count"] += 1
+            b["score_sum"] += int(r["score"] or 0)
+            b["mult_sum"] += pre_m
+            if d_mc > 0:
+                b["disc_mc_sum"] += d_mc
+                b["disc_mc_cnt"] += 1
+            if pre_m >= 1.5:
+                b["pre_15"] += 1
+            if pre_m >= 2.0:
+                b["pre_20"] += 1
+            if pre_m >= 1.25:
+                pk_mc = round(d_mc * pre_m, 2) if d_mc > 0 else round(float(r["mc"] or 0.0), 2)
+                catches.append({
+                    "symbol": str(r["symbol"] or "?"),
+                    "address": str(r["address"] or ""),
+                    "discovery_mc": round(d_mc, 2),
+                    "peak_mc": pk_mc,
+                    "pre_pump_peak_mult": round(pre_m, 2),
+                    "discovery_tier": str(r["discovery_tier"] or ""),
+                    "scoring_version": sv,
+                })
+
+        by_ver: dict[str, dict[str, Any]] = {}
+        for sv, b in ver_acc.items():
+            cnt = b["count"]
+            by_ver[sv] = {
+                "count": cnt,
+                "avg_score": round(b["score_sum"] / cnt, 1) if cnt > 0 else 0.0,
+                "avg_discovery_mc": round(b["disc_mc_sum"] / b["disc_mc_cnt"], 0) if b["disc_mc_cnt"] > 0 else 0.0,
+                "pre_pump_1_5x_count": b["pre_15"],
+                "pre_pump_1_5x_rate_pct": round((b["pre_15"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+                "pre_pump_2x_count": b["pre_20"],
+                "pre_pump_2x_rate_pct": round((b["pre_20"] / cnt) * 100.0, 1) if cnt > 0 else 0.0,
+                "avg_pre_pump_mult": round(b["mult_sum"] / cnt, 2) if cnt > 0 else 1.0,
+            }
+
+        catches.sort(key=lambda x: (-x["pre_pump_peak_mult"], x["discovery_mc"]))
+        return {
+            "total_discovered": total,
+            "early_discovered_count": early_disc,
+            "early_active_count": early_active,
+            "confirmed_watchlist_count": conf_wl,
+            "graduated_from_early_count": graduated,
+            "pre_pump_1_5x_count": pre_15,
+            "pre_pump_1_5x_rate_pct": round((pre_15 / total) * 100.0, 1) if total > 0 else 0.0,
+            "pre_pump_2x_count": pre_20,
+            "pre_pump_2x_rate_pct": round((pre_20 / total) * 100.0, 1) if total > 0 else 0.0,
+            "avg_discovery_mc": round(mc_sum / mc_cnt, 0) if mc_cnt > 0 else 0.0,
+            "by_scoring_version": by_ver,
+            "top_pre_pump": catches[:5],
         }
 
     def _row_to_audit(self, row: sqlite3.Row) -> dict[str, Any]:
@@ -2554,10 +2755,16 @@ class RadarDB:
                             CASE WHEN COALESCE(NULLIF(signal_price, 0), price, 0) > 0
                                  THEN ROUND(MAX(COALESCE(peak_price, 0), ?) / COALESCE(NULLIF(signal_price, 0), price), 2)
                                  ELSE ? END
+                        ),
+                        pre_pump_peak_mult = MAX(
+                            COALESCE(pre_pump_peak_mult, 1.0),
+                            CASE WHEN COALESCE(NULLIF(discovery_price, 0), price, 0) > 0
+                                 THEN ROUND(MAX(COALESCE(peak_price, 0), ?) / COALESCE(NULLIF(discovery_price, 0), price), 2)
+                                 ELSE ? END
                         )
                     WHERE address = ?
                     """,
-                    (peak_p, peak_p, round(peak_m, 2), t["address"]),
+                    (peak_p, peak_p, round(peak_m, 2), peak_p, round(peak_m, 2), t["address"]),
                 )
             if status != "OPEN":
                 self._mark_audit_closed_tx(conn, t["address"], close_reason or status, now)
