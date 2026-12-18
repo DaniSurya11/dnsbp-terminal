@@ -14,7 +14,7 @@ import sqlite3
 import tempfile
 import threading
 import time
-from typing import Any
+from typing import Any, Optional
 import urllib.error
 import urllib.request
 
@@ -4003,7 +4003,6 @@ def test_phase2_runtime_data_and_sqlite_resilience() -> None:
 def test_phase3_strategy_ssot_and_experiments() -> None:
     import glob
     from auditor import (
-        check_mature_cto_exemption,
         compute_position_size_usd,
         compute_post_tp1_trailing_trigger,
         compute_soft_bep_trigger_pct,
