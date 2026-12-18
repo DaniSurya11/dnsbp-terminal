@@ -735,6 +735,10 @@ class RadarDB:
             "min_alert_score": (40.0, 99.0),
             "watchlist_expire_mins": (10.0, 720.0),
             "entry_expire_hours": (0.5, 48.0),
+            "lp_exposure_cap_pct": (0.0, 5.0),
+            "watchlist_grace_mins": (0.0, 120.0),
+            "max_active_watchlist": (10.0, 200.0),
+            "ca_max_loss_entries": (0.0, 10.0),
         }
         clean: dict[str, Any] = {}
         for k, v in (updates or {}).items():
@@ -782,6 +786,10 @@ class RadarDB:
                         )
                 if k == "solana_rpc_url":
                     sv = normalize_helius_url(sv)
+                if k == "soft_bep_mode":
+                    sv = sv.lower()
+                    if sv not in ("legacy_minus3", "net_plus3"):
+                        raise ValueError("soft_bep_mode harus 'legacy_minus3' atau 'net_plus3'.")
                 clean[k] = sv[:2000]
 
         # Atomic read-validate-write under self._lock (eliminates concurrent POST /api/settings TOCTOU!)

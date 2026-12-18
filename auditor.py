@@ -178,6 +178,7 @@ def evaluate_kill_switches(
     cto_flag: bool = False,
     dexscr_upd: bool = False,
     bundler_top15_cnt: int = 0,
+    defer_cto_check: bool = False,
 ) -> tuple[list[str], list[str], dict[str, bool]]:
     """Single Source of Truth kill-switch evaluation shared by quick_screen, _run_auto_audit, and evaluate_deep_audit."""
     red_flags: list[str] = []
@@ -234,11 +235,16 @@ def evaluate_kill_switches(
         red_flags.append(f"Dev masih pegang {dev_hold_pct:.2f}% (batas < {dev_limit:.1f}%)")
 
     early_cto_enabled = bool(settings.get("cto_early_exemption", False))
-    eff_lp_safe = lp_safe_pct if stage == "full" else (100.0 if (stage != "quick" and early_cto_enabled and cto_flag) else 0.0)
+    eff_cto_flag = bool(cto_flag or (stage == "quick" and early_cto_enabled and defer_cto_check))
+    eff_lp_safe = (
+        lp_safe_pct
+        if stage == "full"
+        else (100.0 if (early_cto_enabled and (eff_cto_flag or dexscr_upd)) else 0.0)
+    )
     is_exempt, early_cto_used = check_mature_cto_exemption(
         holders, liq, dev_hold_pct,
         bundler_pct=bundler_pct, lp_safe_pct=eff_lp_safe,
-        cto_flag=cto_flag, dexscr_upd=dexscr_upd,
+        cto_flag=eff_cto_flag, dexscr_upd=dexscr_upd,
         bundler_top15_cnt=bundler_top15_cnt,
         early_cto_enabled=early_cto_enabled,
     )
@@ -464,6 +470,10 @@ def quick_screen_candidate(cand: dict[str, Any], settings: dict[str, Any]) -> tu
     """Stage 1 zero-API-cost kill-switch on raw Mid-Cap radar rows before spending GMGN audit calls."""
     cre_cnt = fint(cand.get("creator_created_count")) if cand.get("creator_created_count") is not None else 0
     has_vol = "vol_1h" in cand and cand.get("vol_1h") is not None
+    has_cto_meta = (
+        ("cto_flag" in cand and cand.get("cto_flag") is not None)
+        or ("dexscr_update_link" in cand and cand.get("dexscr_update_link") is not None)
+    )
     reds, _, _ = evaluate_kill_switches(
         stage="quick",
         mc=ffloat(cand.get("mc")),
@@ -483,6 +493,7 @@ def quick_screen_candidate(cand: dict[str, Any], settings: dict[str, Any]) -> tu
         holders_missing=True,
         cto_flag=bool(cand.get("cto_flag")),
         dexscr_upd=bool(cand.get("dexscr_update_link")),
+        defer_cto_check=(not has_cto_meta),
     )
     return (len(reds) == 0), reds
 

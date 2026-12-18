@@ -2007,6 +2007,8 @@ class RadarEngine:
                 "visiting": fint(t.get("visiting_count")),
                 "smart": fint(t.get("smart_degen_count")),
                 "kol": fint(t.get("renowned_count")),
+                "cto_flag": t.get("cto_flag"),
+                "dexscr_update_link": t.get("dexscr_update_link"),
             }
             if self._enqueue_candidate(a, f"trending:{interval}:midcap", cand, settings, base_prio=20.0, open_addrs=open_addrs):
                 added += 1
@@ -2058,6 +2060,8 @@ class RadarEngine:
                 "visiting": fint(t.get("visiting_count")),
                 "smart": fint(t.get("smart_degen_count")),
                 "kol": fint(t.get("renowned_count")),
+                "cto_flag": t.get("cto_flag"),
+                "dexscr_update_link": t.get("dexscr_update_link"),
             }
             if self._enqueue_candidate(addr, f"hot_search:{interval}", cand, settings, base_prio=18.0, open_addrs=open_addrs):
                 added += 1

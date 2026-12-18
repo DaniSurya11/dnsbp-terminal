@@ -4008,6 +4008,7 @@ def test_phase3_strategy_ssot_and_experiments() -> None:
         compute_post_tp1_trailing_trigger,
         compute_soft_bep_trigger_pct,
         evaluate_kill_switches,
+        quick_screen_candidate,
     )
     from narrative import matches_ct_watchlist, parse_ct_watchlist
 
@@ -4051,6 +4052,30 @@ def test_phase3_strategy_ssot_and_experiments() -> None:
     laura_bad_dev["stat"]["dev_team_hold_rate"] = 0.005
     laura_bad_dev["dev"]["cto_flag"] = True
     assert evaluate_deep_audit(laura_bad_dev, _sample_sec(lp_burned=0.98), _sample_holders(), cfg_exp_a)["verdict"] == "REJECTED"
+    # Stage-full LP guard: unburned/unlocked LP (50% < 95%) MUST still reject even with cto_flag=True
+    assert evaluate_deep_audit(laura_info, _sample_sec(lp_burned=0.50), _sample_holders(), cfg_exp_a)["verdict"] == "REJECTED"
+    # Stage-quick & stage-fast passthrough for clean early CTO when Exp A is enabled
+    cand_early_cto = {
+        "mc": 450_000.0, "liq": 45_000.0, "vol_1h": 35_000.0, "bundler": 8.0, "top10": 18.0,
+        "dev_hold": 0.05, "rug_ratio": 0.85, "creator_created_count": 80, "holders": 750, "cto_flag": True,
+    }
+    ok_q_base, _ = quick_screen_candidate(cand_early_cto, cfg_base)
+    assert ok_q_base is False, "Baseline must keep rejecting early CTO at stage=quick"
+    ok_q_exp, reds_q_exp = quick_screen_candidate(cand_early_cto, cfg_exp_a)
+    assert ok_q_exp is True, f"Exp A stage=quick must let clean early CTO reach full audit, got {reds_q_exp}"
+    cand_no_cto_meta = dict(cand_early_cto)
+    cand_no_cto_meta.pop("cto_flag")
+    ok_q_nometa, reds_q_nometa = quick_screen_candidate(cand_no_cto_meta, cfg_exp_a)
+    assert ok_q_nometa is True, f"Exp A stage=quick must defer clean early CTO when leaderboard omits cto_flag, got {reds_q_nometa}"
+    ok_q_bad_dev, _ = quick_screen_candidate(dict(cand_early_cto, dev_hold=0.5), cfg_exp_a)
+    assert ok_q_bad_dev is False, "Exp A stage=quick must still reject unsafe dev_hold=0.5"
+    reds_fast, _, flags_fast = evaluate_kill_switches(
+        stage="fast", mc=450_000.0, liq=45_000.0, vol_1h=35_000.0, bundler_pct=8.0, bot_pct=0.0,
+        top10_pct=18.0, dev_hold_pct=0.05, rug_ratio_pct=85.0, cre_cnt=80, del_post=0, renames=0,
+        holders=750, settings=cfg_exp_a, vol_is_avg=False, holders_missing=False,
+        cto_flag=False, dexscr_upd=True,
+    )
+    assert reds_fast == [] and flags_fast.get("early_cto_used") is True, f"Exp A stage=fast must accept dexscr_upd=True, got {reds_fast}, {flags_fast}"
 
     # F-05: CEX transfer_in context (PINO style: CEX present, 1400 holders, bundler 9%, 7/14 transfer_in)
     pino_info = _sample_midcap_info(addr="PINO111111111111111111111111111111111111111", sym="PINO", mc=950_000.0, liq=90_000.0, holders=1400)
@@ -4224,6 +4249,18 @@ def test_phase4_http_security_ui_and_docs() -> None:
             assert st_mc == 400, f"Expected 400 for mc_min >= mc_max, got {st_mc}"
             st_bg, _ = _req("POST", "/api/settings", {"paper_starting_budget": 0})
             assert st_bg == 400, f"Expected 400 for budget=0, got {st_bg}"
+            st_sb, _ = _req("POST", "/api/settings", {"soft_bep_mode": "invalid_mode"})
+            assert st_sb == 400, f"Expected 400 for invalid soft_bep_mode, got {st_sb}"
+            clamped_p3 = db4.update_settings({
+                "lp_exposure_cap_pct": -1.0,
+                "watchlist_grace_mins": -10.0,
+                "max_active_watchlist": 5,
+                "ca_max_loss_entries": 99,
+            })
+            assert clamped_p3["lp_exposure_cap_pct"] == 0.0
+            assert clamped_p3["watchlist_grace_mins"] == 0.0
+            assert clamped_p3["max_active_watchlist"] == 10
+            assert clamped_p3["ca_max_loss_entries"] == 10
 
             # CB resume validation + valid round-trip
             st_cbr0, _ = _req("POST", "/api/paper/circuit-breaker/resume", {"reason": ""})
